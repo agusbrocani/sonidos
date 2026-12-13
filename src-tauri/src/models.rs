@@ -1,0 +1,229 @@
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum OutputMode {
+    SoloYo,
+    SoloOtros,
+    #[default]
+    Todos,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AudioSettings {
+    pub input_device: Option<String>,
+    pub local_output_device: Option<String>,
+    pub virtual_output_device: Option<String>,
+    pub output_mode: OutputMode,
+    pub local_volume: f32,
+    pub transmit_volume: f32,
+}
+
+impl Default for AudioSettings {
+    fn default() -> Self {
+        Self {
+            input_device: None,
+            local_output_device: None,
+            virtual_output_device: None,
+            output_mode: OutputMode::Todos,
+            local_volume: 0.8,
+            transmit_volume: 0.8,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AppSettings {
+    pub root: Option<String>,
+    pub audio: AudioSettings,
+    pub shortcuts_enabled: bool,
+    pub action_shortcuts: BTreeMap<String, String>,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        let action_shortcuts = BTreeMap::from([
+            ("playPause".into(), "Control+Shift+Space".into()),
+            ("stop".into(), "Control+Shift+Backspace".into()),
+        ]);
+        Self {
+            root: None,
+            audio: AudioSettings::default(),
+            shortcuts_enabled: true,
+            action_shortcuts,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct Fingerprint {
+    pub size: u64,
+    pub modified_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SoundIndexRecord {
+    pub id: String,
+    pub absolute_path: String,
+    pub fingerprint: Fingerprint,
+    #[serde(default)]
+    pub shortcut: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Sound {
+    pub id: String,
+    pub name: String,
+    pub relative_path: String,
+    pub category_path: String,
+    pub duration_ms: u64,
+    pub shortcut: Option<String>,
+    pub size: u64,
+    pub modified_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Category {
+    pub name: String,
+    pub relative_path: String,
+    pub child_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LibrarySnapshot {
+    pub root: Option<String>,
+    pub categories: Vec<Category>,
+    pub sounds: Vec<Sound>,
+    pub warnings: Vec<String>,
+    pub revision: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrashEntry {
+    pub id: String,
+    pub name: String,
+    pub original_path: String,
+    pub trashed_path: String,
+    pub deleted_at: String,
+    #[serde(flatten)]
+    pub contents: TrashContents,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged, rename_all_fields = "camelCase")]
+pub enum TrashContents {
+    Category {
+        category_sounds: Vec<SoundIndexRecord>,
+    },
+    Sound {
+        sound_id: String,
+        fingerprint: Fingerprint,
+        shortcut: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioDevice {
+    pub id: String,
+    pub name: String,
+    pub is_default: bool,
+    pub is_virtual: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioDevices {
+    pub inputs: Vec<AudioDevice>,
+    pub outputs: Vec<AudioDevice>,
+    pub virtual_available: bool,
+    pub recommended_virtual_output: Option<String>,
+    pub recommended_chat_input: Option<String>,
+}
+
+impl AudioDevices {
+    pub fn virtual_output_for_chat(&self, saved: Option<&str>) -> Option<&str> {
+        saved
+            .and_then(|id| {
+                self.outputs
+                    .iter()
+                    .find(|device| device.is_virtual && device.id == id)
+            })
+            .map(|device| device.id.as_str())
+            .or(self.recommended_virtual_output.as_deref())
+    }
+
+    pub fn chat_input_for_default(&self) -> Option<&str> {
+        self.recommended_chat_input.as_deref()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum PlaybackStatus {
+    #[default]
+    Detenido,
+    Reproduciendo,
+    Pausado,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaybackState {
+    pub status: PlaybackStatus,
+    pub sound_id: Option<String>,
+    pub title: Option<String>,
+    pub position_ms: u64,
+    pub duration_ms: u64,
+    pub output_mode: OutputMode,
+    pub virtual_output_active: bool,
+    pub local_volume: f32,
+    pub transmit_volume: f32,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "status", rename_all = "camelCase")]
+pub enum OutputChange {
+    Applied {
+        audio: AudioSettings,
+        playback: PlaybackState,
+    },
+    SetupRequired {
+        devices: AudioDevices,
+    },
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BootstrapData {
+    pub greeting: String,
+    pub library: LibrarySnapshot,
+    pub settings: AppSettings,
+    pub playback: PlaybackState,
+    pub devices: AudioDevices,
+    pub trash: Vec<TrashEntry>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EmptyTrashFailure {
+    pub name: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EmptyTrashResult {
+    pub recycled: Vec<String>,
+    pub failed: Vec<EmptyTrashFailure>,
+}

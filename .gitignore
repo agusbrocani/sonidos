@@ -1,0 +1,42 @@
+# Dependencias y compilaciones
+node_modules/
+dist/
+.vite/
+/src-tauri/target/
+/src-tauri/gen/schemas/
+
+# Contexto local de planificación y herramientas
+/.context/
+/.tools/
+
+# Bibliotecas de audio, datos de usuario e instaladores locales
+*.mp3
+*.exe
+*.msi
+*.sys
+VBCABLE*.zip
+sonidos.json
+sonidos.json.bak
+
+# Configuración local, secretos y certificados
+.env
+.env.*
+!.env.example
+*.p12
+*.pfx
+*.pem
+*.key
+.npmrc
+
+# IDE, cobertura y archivos temporales
+.vs/
+.vscode/
+.idea/
+coverage/
+*.log
+*.tmp
+
+# Sistema operativo
+.DS_Store
+Thumbs.db
+Desktop.ini

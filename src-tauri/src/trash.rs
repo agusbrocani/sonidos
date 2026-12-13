@@ -1,0 +1,363 @@
+use crate::{
+    library::{LibraryManager, is_reparse_point},
+    models::{
+        EmptyTrashFailure, EmptyTrashResult, LibrarySnapshot, SoundIndexRecord, TrashContents,
+        TrashEntry,
+    },
+    settings::SettingsStore,
+};
+use anyhow::{Context, Result, bail};
+use chrono::Utc;
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+use uuid::Uuid;
+
+pub fn move_sound_to_trash(
+    library: &LibraryManager,
+    store: &mut SettingsStore,
+    sound_id: &str,
+) -> Result<LibrarySnapshot> {
+    let source = library.sound_path(sound_id)?;
+    check_ancestors(&source)?;
+    if !fs::symlink_metadata(&source)?.is_file() {
+        bail!("El sonido ya no está disponible");
+    }
+    let sound = library
+        .sound(sound_id)
+        .context("El sonido ya no está en la biblioteca")?;
+    let record = store
+        .data
+        .sounds
+        .iter()
+        .find(|item| item.id == sound_id)
+        .cloned()
+        .context("No se encontraron los metadatos del sonido")?;
+    put_in_trash(
+        library,
+        store,
+        source,
+        sound.name,
+        TrashContents::Sound {
+            sound_id: sound_id.to_owned(),
+            fingerprint: record.fingerprint,
+            shortcut: record.shortcut,
+        },
+    )
+}
+
+pub fn move_category_to_trash(
+    library: &LibraryManager,
+    store: &mut SettingsStore,
+    relative_path: &str,
+) -> Result<LibrarySnapshot> {
+    let source = library.category_for_trash(store, relative_path)?;
+    let name = source
+        .file_name()
+        .context("La categoría no tiene nombre")?
+        .to_string_lossy()
+        .into_owned();
+    let category_sounds = store
+        .data
+        .sounds
+        .iter()
+        .filter(|record| Path::new(&record.absolute_path).starts_with(&source))
+        .cloned()
+        .collect();
+    put_in_trash(
+        library,
+        store,
+        source,
+        name,
+        TrashContents::Category { category_sounds },
+    )
+}
+
+fn put_in_trash(
+    library: &LibraryManager,
+    store: &mut SettingsStore,
+    source: PathBuf,
+    name: String,
+    contents: TrashContents,
+) -> Result<LibrarySnapshot> {
+    let trash_dir = store.data_dir().join("trash");
+    check_ancestors(&trash_dir)?;
+    fs::create_dir_all(&trash_dir)?;
+    let entry_id = Uuid::new_v4().to_string();
+    let target = trash_dir.join(format!(
+        "{}-{}",
+        entry_id,
+        source.file_name().unwrap_or_default().to_string_lossy()
+    ));
+    let previous_data = store.data.clone();
+    move_without_replace(&source, &target).context("No se pudo mover a la papelera de Sonidos")?;
+    match &contents {
+        TrashContents::Sound { sound_id, .. } => {
+            store.data.sounds.retain(|item| item.id != *sound_id)
+        }
+        TrashContents::Category { .. } => store
+            .data
+            .sounds
+            .retain(|item| !Path::new(&item.absolute_path).starts_with(&source)),
+    }
+    store.data.trash.push(TrashEntry {
+        id: entry_id,
+        name,
+        original_path: source.to_string_lossy().into_owned(),
+        trashed_path: target.to_string_lossy().into_owned(),
+        deleted_at: Utc::now().to_rfc3339(),
+        contents,
+    });
+    if let Err(error) = store.save() {
+        store.data = previous_data;
+        move_without_replace(&target, &source).with_context(|| {
+            format!(
+                "No se guardó el registro ({error:#}). El contenido sigue recuperable en {}",
+                target.display()
+            )
+        })?;
+        return Err(error);
+    }
+    library.scan(store)
+}
+
+pub fn restore(
+    library: &LibraryManager,
+    store: &mut SettingsStore,
+    entry_id: &str,
+) -> Result<LibrarySnapshot> {
+    let previous_data = store.data.clone();
+    let index = store
+        .data
+        .trash
+        .iter()
+        .position(|item| item.id == entry_id)
+        .context("La entrada de papelera no existe")?;
+    let entry = store.data.trash[index].clone();
+    let source = PathBuf::from(&entry.trashed_path);
+    let target = PathBuf::from(&entry.original_path);
+    check_ancestors(&source)?;
+    check_ancestors(&target)?;
+    let metadata = fs::symlink_metadata(&source)
+        .context("El contenido de la papelera ya no está disponible")?;
+    let expected_kind = match &entry.contents {
+        TrashContents::Category { .. } => metadata.is_dir(),
+        TrashContents::Sound { .. } => metadata.is_file(),
+    };
+    if !expected_kind {
+        bail!("El contenido de la papelera cambió de tipo");
+    }
+    if target.try_exists()? {
+        bail!("No se restauró: ya existe un archivo en la ruta original");
+    }
+    let parent = target.parent().context("La ruta original no es válida")?;
+    fs::create_dir_all(parent).context("No se pudo recrear la categoría original")?;
+    move_without_replace(&source, &target).context("No se pudo restaurar el contenido")?;
+    store.data.trash.remove(index);
+    match entry.contents {
+        TrashContents::Category { category_sounds } => store.data.sounds.extend(category_sounds),
+        TrashContents::Sound {
+            sound_id,
+            fingerprint,
+            shortcut,
+        } => {
+            store.data.sounds.push(SoundIndexRecord {
+                id: sound_id,
+                absolute_path: target.to_string_lossy().into_owned(),
+                fingerprint,
+                shortcut,
+            });
+        }
+    }
+    if let Err(error) = store.save() {
+        store.data = previous_data;
+        move_without_replace(&target, &source).with_context(|| {
+            format!(
+                "No se guardó el registro ({error:#}). El contenido quedó en {}",
+                target.display()
+            )
+        })?;
+        return Err(error);
+    }
+    library.scan(store)
+}
+
+fn check_ancestors(path: &Path) -> Result<()> {
+    for ancestor in path.ancestors() {
+        match fs::symlink_metadata(ancestor) {
+            Ok(metadata) if is_reparse_point(&metadata) => {
+                bail!("No se puede mover contenido de la papelera a través de enlaces");
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn move_without_replace(source: &Path, target: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+
+    let source = source
+        .as_os_str()
+        .encode_wide()
+        .chain([0])
+        .collect::<Vec<_>>();
+    let target = target
+        .as_os_str()
+        .encode_wide()
+        .chain([0])
+        .collect::<Vec<_>>();
+    // Keep the move on the same volume and fail if the destination exists.
+    if unsafe { MoveFileExW(source.as_ptr(), target.as_ptr(), 0) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn move_without_replace(source: &Path, target: &Path) -> std::io::Result<()> {
+    if target.try_exists()? {
+        return Err(std::io::ErrorKind::AlreadyExists.into());
+    }
+    fs::rename(source, target)
+}
+
+pub fn empty(store: &mut SettingsStore) -> Result<EmptyTrashResult> {
+    let mut recycled = Vec::new();
+    let mut failed = Vec::new();
+    let entries = store.data.trash.clone();
+    for entry in entries {
+        let path = Path::new(&entry.trashed_path);
+        match ::trash::delete(path) {
+            Ok(()) => {
+                recycled.push(entry.name.clone());
+                store.data.trash.retain(|item| item.id != entry.id);
+            }
+            Err(_error) if !path.exists() => {
+                recycled.push(entry.name.clone());
+                store.data.trash.retain(|item| item.id != entry.id);
+            }
+            Err(error) => failed.push(EmptyTrashFailure {
+                name: entry.name,
+                reason: error.to_string(),
+            }),
+        }
+    }
+    store.save()?;
+    Ok(EmptyTrashResult { recycled, failed })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::library::write_test_mp3;
+
+    #[test]
+    fn category_moves_to_trash_and_restores_mp3_with_same_id() {
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path().join("library");
+        let category = root.join("category");
+        let nested = category.join("nested");
+        fs::create_dir_all(&nested).unwrap();
+        let sound_path = nested.join("sound.mp3");
+        write_test_mp3(&sound_path);
+        let mut store = SettingsStore::load(&scratch.path().join("settings")).unwrap();
+        store.data.settings.root = Some(root.to_string_lossy().into_owned());
+        let library = LibraryManager::default();
+        let initial = library.scan(&mut store).unwrap();
+        let id = initial.sounds[0].id.clone();
+        store.data.sounds[0].shortcut = Some("Control+Numpad1".into());
+
+        let after_delete = move_category_to_trash(&library, &mut store, "category").unwrap();
+        assert!(!category.exists());
+        assert!(after_delete.categories.is_empty() && after_delete.sounds.is_empty());
+        let entry = store.data.trash[0].clone();
+        assert!(
+            Path::new(&entry.trashed_path)
+                .join("nested")
+                .join("sound.mp3")
+                .is_file()
+        );
+
+        let mut reloaded = SettingsStore::load(store.data_dir()).unwrap();
+        let restored = restore(&library, &mut reloaded, &entry.id).unwrap();
+        assert!(sound_path.is_file());
+        assert_eq!(restored.sounds[0].id, id);
+        assert_eq!(
+            restored.sounds[0].shortcut.as_deref(),
+            Some("Control+Numpad1")
+        );
+        assert!(reloaded.data.trash.is_empty());
+    }
+
+    #[test]
+    fn category_with_other_files_stays_in_place() {
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path().join("library");
+        let category = root.join("category");
+        fs::create_dir_all(&category).unwrap();
+        let other = category.join("notas.txt");
+        fs::write(&other, b"keep").unwrap();
+        let mut store = SettingsStore::load(&scratch.path().join("settings")).unwrap();
+        store.data.settings.root = Some(root.to_string_lossy().into_owned());
+        let library = LibraryManager::default();
+        assert!(move_category_to_trash(&library, &mut store, "category").is_err());
+        assert_eq!(fs::read(&other).unwrap(), b"keep");
+        assert!(store.data.trash.is_empty());
+    }
+
+    #[test]
+    fn loads_legacy_sound_trash_entries() {
+        let entry: TrashEntry = serde_json::from_str(
+            r#"{
+            "id": "entry",
+            "soundId": "sound",
+            "name": "old",
+            "originalPath": "old.mp3",
+            "trashedPath": "trash/old.mp3",
+            "deletedAt": "2026-12-12",
+            "fingerprint": {"size": 7, "modifiedMs": 0},
+            "shortcut": "Control+Numpad1"
+        }"#,
+        )
+        .unwrap();
+        assert!(
+            matches!(entry.contents, TrashContents::Sound { sound_id, .. } if sound_id == "sound")
+        );
+    }
+    #[test]
+    fn conflict_never_overwrites() {
+        let dir = std::env::temp_dir().join(format!("sonidos-trash-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let original = dir.join("sound.mp3");
+        let trashed = dir.join("trash.mp3");
+        fs::write(&original, b"existing").unwrap();
+        fs::write(&trashed, b"trashed").unwrap();
+        let mut store = SettingsStore::load(&dir).unwrap();
+        store.data.trash.push(TrashEntry {
+            id: "entry".into(),
+            name: "sound.mp3".into(),
+            original_path: original.to_string_lossy().into_owned(),
+            trashed_path: trashed.to_string_lossy().into_owned(),
+            deleted_at: Utc::now().to_rfc3339(),
+            contents: TrashContents::Sound {
+                sound_id: "sound".into(),
+                fingerprint: crate::models::Fingerprint {
+                    size: 7,
+                    modified_ms: 0,
+                },
+                shortcut: None,
+            },
+        });
+        let error = restore(&LibraryManager::default(), &mut store, "entry").unwrap_err();
+        assert!(error.to_string().contains("ya existe"));
+        assert_eq!(fs::read(&original).unwrap(), b"existing");
+        assert_eq!(fs::read(&trashed).unwrap(), b"trashed");
+        fs::remove_dir_all(dir).unwrap();
+    }
+}

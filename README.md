@@ -1,0 +1,60 @@
+# Sonidos
+
+Sonidos es un soundboard de escritorio para Windows 10 y 11. Elegí una carpeta con tus MP3 y la app refleja sus subcarpetas como categorías. Podés buscar sonidos, asignarles atajos globales y reproducir un archivo a la vez. La biblioteca se actualiza cuando cambiás archivos desde el Explorador.
+
+Funciona como reproductor local sin controlador adicional. Para compartir un MP3 en un chat de voz, Sonidos mezcla el sonido con tu micrófono y manda la mezcla a VB-CABLE. Discord recibe esa mezcla como entrada de audio. Sonidos es un proyecto independiente de Discord y VB-Audio.
+
+## Primer uso
+
+1. Abrí Sonidos, elegí la carpeta de tu biblioteca y reproducí un MP3. Si querés usar otros auriculares o parlantes, elegilos en **Configurar audio** y guardá la salida local.
+2. Para compartir en un chat, usá **Instalar VB-CABLE** en **Configurar audio** si Windows todavía no lo detecta. El asistente descarga el paquete oficial, verifica el SHA-256 del ZIP y la firma del instalador, y abre la instalación interactiva. Aceptá el permiso de administrador, pulsá **Install Driver** y reiniciá Windows. VB-CABLE es *donationware* de VB-Audio. Podés descargarlo y apoyar al proveedor desde su [sitio oficial](https://vb-audio.com/Cable/).
+3. En Discord, dejá **Micrófono** en **Predeterminado de Windows**. Podés dejar también **Altavoces** en **Predeterminado de Windows** o elegir tus auriculares. Sonidos sólo cambia la entrada predeterminada de Windows.
+4. En Sonidos, seleccioná **Todos**. Con el VB-CABLE estándar, la app detecta **CABLE Input**, abre el micrófono físico y pone temporalmente **CABLE Output** como entrada predeterminada. Podés revisar el micrófono elegido en **Configurar audio**.
+
+Si ya tenés el chat configurado, Sonidos intenta reabrirlo al iniciar. La entrada de Windows es compartida, así que el cambio también puede afectar a otras apps que usan el micrófono predeterminado. Al cerrar con la **X**, elegir **Salir** en la bandeja o pulsar **Usar solo salida local** en la configuración, Sonidos intenta restaurar la entrada anterior si sigue apuntando al cable. Minimizar la ventana mantiene la ruta activa. Tras un cierre inesperado, la recuperación guardada queda disponible en el siguiente inicio. Si necesitás recuperar el micrófono de inmediato, seleccioná tu entrada habitual en **Configuración de Windows → Sistema → Sonido**.
+
+**Cable activo** indica que Sonidos abrió la ruta local de mezcla. Probá con otro participante para confirmar que Discord la recibe. Si la voz llega pero el MP3 se recorta, probá ajustar la sensibilidad o la supresión de ruido en el chat. La compatibilidad depende del cliente de voz y los dispositivos. La selección automática de la entrada corresponde al VB-CABLE estándar.
+
+## Modos de reproducción
+
+| Modo | Lo que escuchás | Lo que se envía al chat si está activo |
+| --- | --- | --- |
+| **Solo yo** | MP3 | Sólo tu voz |
+| **Solo los demás** | Sin escucha local del MP3 | Voz + MP3 |
+| **Todos** | MP3 | Voz + MP3 |
+
+Los volúmenes **Yo** y **Chat** ajustan el MP3 por separado. La voz del micrófono queda fuera de la escucha local y sigue pasando al chat al pausar o detener el MP3. Para desconectar el chat por completo, elegí **Usar solo salida local** en **Configurar audio**.
+
+La app permite renombrar y mover sonidos dentro de la biblioteca. **Enviar a papelera** mueve los archivos al área privada de Sonidos. Podés restaurarlos si la ubicación original está libre. **Vaciar** los envía a la Papelera de reciclaje de Windows. La configuración guarda rutas, atajos y preferencias de audio en el directorio de datos local de la app. Sonidos trabaja con tus archivos en el equipo y no trae una biblioteca de sonidos.
+
+## Desarrollo en Windows
+
+- Windows 10 22H2 o Windows 11 y [WebView2 Evergreen Runtime](https://developer.microsoft.com/microsoft-edge/webview2/).
+- [Node.js](https://nodejs.org/en/download) 22.12 o posterior de la rama 22, o una rama LTS posterior, con npm.
+- [Rust estable](https://www.rust-lang.org/tools/install) para MSVC. El manifiesto declara Rust 1.94 como mínimo y las dependencias se instalan desde el lockfile.
+- [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) con **Desarrollo de escritorio con C++**, MSVC y el SDK de Windows. Si la consola no encuentra `link.exe`, usá la consola de desarrollador de Visual Studio.
+
+```powershell
+npm ci
+npm run tauri dev
+```
+
+Para verificar el proyecto y compilar un instalador NSIS x64 desde Windows x64:
+
+```powershell
+npm run check
+npm run build
+cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
+cargo test --manifest-path src-tauri/Cargo.toml --locked
+npx --no-install tauri build --bundles nsis
+```
+
+El instalador se genera en `src-tauri/target/release/bundle/nsis/`. Las pruebas normales no cambian la entrada de Windows. Las dos pruebas de audio que requieren VB-CABLE están marcadas como ignoradas. Una de ellas cambia temporalmente la entrada predeterminada y comprueba su restauración.
+
+`src/` contiene la interfaz React y la comunicación con Tauri. `src-tauri/` contiene el motor Rust, la integración con Windows, los iconos y la configuración del instalador. Conservá `package-lock.json` y `src-tauri/Cargo.lock` para reproducir las dependencias.
+
+## Licencias y distribución
+
+El código propio de Sonidos no tiene una licencia de código abierto declarada. Los componentes de terceros se rigen por sus propias licencias. Este repositorio distribuye el código de Sonidos sin el driver de VB-Audio ni los MP3 de los usuarios. Usá y compartí únicamente audio que tengas derecho a usar de esa forma.
+
+Si vas a publicar binarios en GitHub Releases, revisá los [avisos de terceros](THIRD_PARTY_NOTICES.md) y adjuntá los avisos y el acceso a las fuentes que correspondan a esa compilación.

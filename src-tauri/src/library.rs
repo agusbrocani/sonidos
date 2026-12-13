@@ -1,0 +1,642 @@
+use crate::{
+    models::{Category, Fingerprint, LibrarySnapshot, Sound, SoundIndexRecord},
+    settings::SettingsStore,
+};
+use anyhow::{Context, Result, bail};
+use parking_lot::Mutex;
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    fs,
+    path::{Component, Path, PathBuf},
+    time::UNIX_EPOCH,
+};
+use symphonia::core::{
+    codecs::audio::AudioDecoderOptions,
+    formats::{FormatOptions, TrackType, probe::Hint},
+    io::MediaSourceStream,
+    meta::MetadataOptions,
+};
+use uuid::Uuid;
+use walkdir::WalkDir;
+
+#[derive(Default)]
+pub struct LibraryManager {
+    snapshot: Mutex<LibrarySnapshot>,
+}
+
+impl LibraryManager {
+    pub fn snapshot(&self) -> LibrarySnapshot {
+        self.snapshot.lock().clone()
+    }
+
+    pub fn snapshot_after(&self, revision: u64) -> Option<LibrarySnapshot> {
+        let snapshot = self.snapshot.lock();
+        (snapshot.revision > revision).then(|| snapshot.clone())
+    }
+
+    pub fn scan(&self, store: &mut SettingsStore) -> Result<LibrarySnapshot> {
+        let Some(root_value) = store.data.settings.root.clone() else {
+            return Ok(self.publish(LibrarySnapshot::default()));
+        };
+        let root = Path::new(&root_value)
+            .canonicalize()
+            .ok()
+            .filter(|path| path.is_dir());
+        let Some(root) = root else {
+            return Ok(self.publish(LibrarySnapshot {
+                root: Some(root_value),
+                warnings: vec!["La carpeta raíz no está disponible. Podés conectarla nuevamente o elegir otra sin perder metadatos.".into()],
+                ..Default::default()
+            }));
+        };
+        let previous = self.snapshot();
+        let cached: HashMap<&str, &Sound> = if previous.root.as_deref() == root.to_str() {
+            previous
+                .sounds
+                .iter()
+                .map(|sound| (sound.relative_path.as_str(), sound))
+                .collect()
+        } else {
+            HashMap::new()
+        };
+        let trash_root = store.data_dir().join("trash");
+        if root.starts_with(&trash_root) {
+            bail!("La papelera de Sonidos no se puede usar como biblioteca");
+        }
+        let known = store.data.sounds.clone();
+        let exact: HashMap<String, &SoundIndexRecord> = known
+            .iter()
+            .map(|item| (path_key(Path::new(&item.absolute_path)), item))
+            .collect();
+        let mut fingerprint_matches: HashMap<Fingerprint, Vec<&SoundIndexRecord>> = HashMap::new();
+        for item in &known {
+            fingerprint_matches
+                .entry(item.fingerprint.clone())
+                .or_default()
+                .push(item);
+        }
+
+        let mut dirs = BTreeMap::<String, usize>::new();
+        let mut candidates = Vec::new();
+        let mut warnings = Vec::new();
+        for entry in WalkDir::new(&root)
+            .follow_links(false)
+            .into_iter()
+            .filter_entry(|entry| entry.path() != trash_root && !is_link(entry.path()))
+        {
+            let entry = match entry {
+                Ok(value) => value,
+                Err(error) => {
+                    warnings.push(format!("No se pudo leer una ruta: {error}"));
+                    continue;
+                }
+            };
+            if entry.path() == root {
+                continue;
+            }
+            if entry.file_type().is_dir() {
+                if let Ok(relative) = entry.path().strip_prefix(&root) {
+                    dirs.entry(relative_string(relative)).or_default();
+                }
+                continue;
+            }
+            if !entry.file_type().is_file() || !is_mp3(entry.path()) {
+                continue;
+            }
+            match candidate(entry.path(), &root, &cached) {
+                Ok(value) => candidates.push(value),
+                Err(error) if temporarily_unavailable(&error) => continue,
+                Err(error) => warnings.push(format!("{}: {error:#}", entry.path().display())),
+            }
+        }
+
+        let candidate_counts =
+            candidates
+                .iter()
+                .fold(HashMap::<Fingerprint, usize>::new(), |mut map, item| {
+                    *map.entry(item.fingerprint.clone()).or_default() += 1;
+                    map
+                });
+        let mut current_records = Vec::new();
+        let mut sounds = Vec::new();
+        for item in candidates {
+            let key = path_key(&item.absolute);
+            let relative_path = relative_string(&item.relative);
+            let chosen = exact.get(&key).copied().or_else(|| {
+                let matches = fingerprint_matches.get(&item.fingerprint)?;
+                if matches.len() == 1
+                    && candidate_counts.get(&item.fingerprint) == Some(&1)
+                    && !Path::new(&matches[0].absolute_path).exists()
+                {
+                    Some(matches[0])
+                } else {
+                    None
+                }
+            });
+            let id = chosen
+                .map(|known| known.id.clone())
+                .or_else(|| {
+                    cached
+                        .get(relative_path.as_str())
+                        .map(|sound| sound.id.clone())
+                })
+                .unwrap_or_else(|| Uuid::new_v4().to_string());
+            let shortcut = chosen.and_then(|known| known.shortcut.clone());
+            let category = item
+                .relative
+                .parent()
+                .filter(|path| !path.as_os_str().is_empty())
+                .map(relative_string)
+                .unwrap_or_default();
+            if !category.is_empty() {
+                *dirs.entry(category.clone()).or_default() += 1;
+            }
+            sounds.push(Sound {
+                id: id.clone(),
+                name: item
+                    .absolute
+                    .file_stem()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned(),
+                relative_path,
+                category_path: category,
+                duration_ms: item.duration_ms,
+                shortcut: shortcut.clone(),
+                size: item.fingerprint.size,
+                modified_ms: item.fingerprint.modified_ms,
+            });
+            current_records.push(SoundIndexRecord {
+                id,
+                absolute_path: item.absolute.to_string_lossy().into_owned(),
+                fingerprint: item.fingerprint,
+                shortcut,
+            });
+        }
+        sounds.sort_by(|a, b| {
+            a.name
+                .to_lowercase()
+                .cmp(&b.name.to_lowercase())
+                .then(a.relative_path.cmp(&b.relative_path))
+        });
+        let current_root_records: HashSet<String> = current_records
+            .iter()
+            .map(|record| record.id.clone())
+            .collect();
+        store.data.sounds.retain(|record| {
+            !Path::new(&record.absolute_path).starts_with(&root)
+                || current_root_records.contains(&record.id)
+        });
+        for record in current_records {
+            if let Some(existing) = store
+                .data
+                .sounds
+                .iter_mut()
+                .find(|known| known.id == record.id)
+            {
+                *existing = record;
+            } else {
+                store.data.sounds.push(record);
+            }
+        }
+        if store.data.sounds != known
+            && let Err(error) = store.save()
+        {
+            store.data.sounds = known;
+            // Explorer changes still need to be shown when the index cannot
+            // be saved. Keep the previous saved IDs so the next scan can retry.
+            warnings.push(format!(
+                "No se pudo guardar el índice de Sonidos: {error:#}"
+            ));
+        }
+        let categories = dirs
+            .into_iter()
+            .map(|(relative_path, child_count)| Category {
+                name: Path::new(&relative_path)
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned(),
+                relative_path,
+                child_count,
+            })
+            .collect();
+        Ok(self.publish(LibrarySnapshot {
+            root: Some(root.to_string_lossy().into_owned()),
+            categories,
+            sounds,
+            warnings,
+            ..Default::default()
+        }))
+    }
+
+    pub fn sound_path(&self, id: &str) -> Result<PathBuf> {
+        let snapshot = self.snapshot.lock();
+        let root = snapshot
+            .root
+            .as_deref()
+            .context("No hay una carpeta raíz activa")?;
+        let sound = snapshot
+            .sounds
+            .iter()
+            .find(|item| item.id == id)
+            .context("El sonido ya no existe en la biblioteca")?;
+        Ok(Path::new(root).join(&sound.relative_path))
+    }
+
+    pub fn sound(&self, id: &str) -> Option<Sound> {
+        self.snapshot
+            .lock()
+            .sounds
+            .iter()
+            .find(|item| item.id == id)
+            .cloned()
+    }
+
+    pub fn create_category(
+        &self,
+        store: &mut SettingsStore,
+        parent: &str,
+        name: &str,
+    ) -> Result<LibrarySnapshot> {
+        validate_name(name)?;
+        let root = active_root(store)?;
+        let parent = safe_relative(parent)?;
+        let target = root.join(parent).join(name);
+        if target.exists() {
+            bail!("Ya existe una categoría con ese nombre");
+        }
+        fs::create_dir_all(&target)
+            .with_context(|| format!("No se pudo crear {}", target.display()))?;
+        self.scan(store)
+    }
+
+    pub fn rename_category(
+        &self,
+        store: &mut SettingsStore,
+        relative: &str,
+        name: &str,
+    ) -> Result<LibrarySnapshot> {
+        validate_name(name)?;
+        let root = active_root(store)?;
+        let source = root.join(safe_relative(relative)?);
+        if source == root {
+            bail!("No se puede renombrar la carpeta raíz desde Sonidos");
+        }
+        let target = source.parent().context("Categoría inválida")?.join(name);
+        if target.exists() {
+            bail!("Ya existe una categoría con ese nombre");
+        }
+        fs::rename(&source, &target).with_context(
+            || "No se pudo renombrar la categoría; verificá permisos o archivos en uso",
+        )?;
+        rewrite_known_prefix(store, &source, &target);
+        self.scan(store)
+    }
+
+    pub fn category_for_trash(&self, store: &SettingsStore, relative: &str) -> Result<PathBuf> {
+        let root = active_root(store)?;
+        let relative = safe_relative(relative)?;
+        if relative.as_os_str().is_empty() {
+            bail!("No se puede eliminar la carpeta raíz");
+        }
+        let mut source = root.clone();
+        for part in relative.components() {
+            source.push(part);
+            let metadata = fs::symlink_metadata(&source)
+                .context("La carpeta ya no existe o no se puede abrir")?;
+            if !metadata.is_dir() || is_reparse_point(&metadata) {
+                bail!("La categoría debe ser una carpeta sin enlaces dentro de la biblioteca");
+            }
+        }
+        for entry in WalkDir::new(&source).follow_links(false) {
+            let entry = entry.context("No se pudo verificar todo el contenido de la categoría")?;
+            let metadata = fs::symlink_metadata(entry.path())?;
+            if is_reparse_point(&metadata)
+                || (!metadata.is_dir() && (!metadata.is_file() || !is_mp3(entry.path())))
+            {
+                bail!(
+                    "La categoría contiene enlaces o archivos que no son MP3. Separalos antes de enviarla a la papelera."
+                );
+            }
+        }
+        let source = source.canonicalize()?;
+        if source == root || !source.starts_with(&root) {
+            bail!("La categoría quedó fuera de la biblioteca");
+        }
+        Ok(source)
+    }
+
+    pub fn rename_sound(
+        &self,
+        store: &mut SettingsStore,
+        id: &str,
+        name: &str,
+    ) -> Result<LibrarySnapshot> {
+        validate_name(name)?;
+        let source = self.sound_path(id)?;
+        let extension = source.extension().unwrap_or_default();
+        let target = source
+            .parent()
+            .context("Ruta de sonido inválida")?
+            .join(name)
+            .with_extension(extension);
+        move_file_preserving_id(store, id, &source, &target)?;
+        self.scan(store)
+    }
+
+    pub fn move_sound(
+        &self,
+        store: &mut SettingsStore,
+        id: &str,
+        category: &str,
+    ) -> Result<LibrarySnapshot> {
+        let source = self.sound_path(id)?;
+        let root = active_root(store)?;
+        let target_dir = root.join(safe_relative(category)?);
+        if !target_dir.is_dir() {
+            bail!("La categoría de destino no existe");
+        }
+        let target = target_dir.join(source.file_name().context("Nombre de sonido inválido")?);
+        move_file_preserving_id(store, id, &source, &target)?;
+        self.scan(store)
+    }
+
+    fn publish(&self, mut next: LibrarySnapshot) -> LibrarySnapshot {
+        let mut current = self.snapshot.lock();
+        next.revision = current.revision;
+        if next != *current {
+            next.revision += 1;
+            *current = next;
+        }
+        current.clone()
+    }
+}
+
+struct Candidate {
+    absolute: PathBuf,
+    relative: PathBuf,
+    fingerprint: Fingerprint,
+    duration_ms: u64,
+}
+
+fn temporarily_unavailable(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<std::io::Error>().is_some_and(|io| {
+        io.kind() == std::io::ErrorKind::NotFound
+            || (cfg!(windows) && matches!(io.raw_os_error(), Some(32 | 33)))
+    })
+}
+
+fn candidate(path: &Path, root: &Path, cached: &HashMap<&str, &Sound>) -> Result<Candidate> {
+    let metadata = fs::metadata(path)?;
+    let modified_ms = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0);
+    let relative = path.strip_prefix(root)?.to_path_buf();
+    let duration_ms = match cached.get(relative_string(&relative).as_str()) {
+        Some(sound) if sound.size == metadata.len() && sound.modified_ms == modified_ms => {
+            sound.duration_ms
+        }
+        _ => mp3_duration(path).context("MP3 inválido o todavía en proceso de copia")?,
+    };
+    Ok(Candidate {
+        absolute: path.to_path_buf(),
+        relative,
+        fingerprint: Fingerprint {
+            size: metadata.len(),
+            modified_ms,
+        },
+        duration_ms,
+    })
+}
+
+pub fn mp3_duration(path: &Path) -> Result<u64> {
+    let source = fs::File::open(path)?;
+    let stream = MediaSourceStream::new(Box::new(source), Default::default());
+    let mut hint = Hint::new();
+    hint.with_extension("mp3");
+    let format = symphonia::default::get_probe()
+        .probe(
+            &hint,
+            stream,
+            FormatOptions::default(),
+            MetadataOptions::default(),
+        )
+        .context("el contenido no es un MP3 compatible")?;
+    let track = format
+        .default_track(TrackType::Audio)
+        .context("el archivo no contiene una pista de audio")?;
+    let params = track
+        .codec_params
+        .as_ref()
+        .and_then(|params| params.audio())
+        .context("faltan parámetros de audio")?;
+    symphonia::default::get_codecs()
+        .make_audio_decoder(params, &AudioDecoderOptions::default())
+        .context("no hay decodificador para esta pista")?;
+    let seconds = track
+        .time_base
+        .zip(track.duration)
+        .and_then(|(base, duration)| base.calc_duration(duration))
+        .map(|time| time.as_secs_f64())
+        .unwrap_or(0.0);
+    Ok((seconds.max(0.0) * 1000.0).round() as u64)
+}
+
+pub fn is_mp3(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.to_string_lossy().eq_ignore_ascii_case("mp3"))
+}
+fn is_link(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|meta| is_reparse_point(&meta))
+        .unwrap_or(false)
+}
+
+#[cfg(windows)]
+pub(crate) fn is_reparse_point(metadata: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+
+    metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+#[cfg(not(windows))]
+pub(crate) fn is_reparse_point(metadata: &fs::Metadata) -> bool {
+    metadata.file_type().is_symlink()
+}
+fn path_key(path: &Path) -> String {
+    path.to_string_lossy().replace('/', "\\").to_lowercase()
+}
+fn relative_string(path: &Path) -> String {
+    path.components()
+        .filter_map(|part| match part {
+            Component::Normal(value) => Some(value.to_string_lossy()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\\")
+}
+
+fn safe_relative(value: &str) -> Result<PathBuf> {
+    let path = Path::new(value);
+    if path.is_absolute()
+        || (!value.is_empty()
+            && path
+                .components()
+                .any(|part| !matches!(part, Component::Normal(_))))
+    {
+        bail!("La ruta relativa no es segura");
+    }
+    for part in path.components() {
+        if let Component::Normal(name) = part {
+            validate_name(
+                name.to_str()
+                    .context("La ruta contiene un nombre inválido")?,
+            )?;
+        }
+    }
+    Ok(path.to_path_buf())
+}
+
+fn validate_name(name: &str) -> Result<()> {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || trimmed != name
+        || name
+            .chars()
+            .any(|value| ['/', '\\', ':', '*', '?', '"', '<', '>', '|'].contains(&value))
+        || name.ends_with('.')
+        || name.ends_with(' ')
+    {
+        bail!("El nombre contiene caracteres no permitidos por Windows");
+    }
+    let upper = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_uppercase();
+    if [
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+        "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    ]
+    .contains(&upper.as_str())
+    {
+        bail!("Ese nombre está reservado por Windows");
+    }
+    Ok(())
+}
+
+fn active_root(store: &SettingsStore) -> Result<PathBuf> {
+    let root = store
+        .data
+        .settings
+        .root
+        .as_deref()
+        .context("No hay una carpeta raíz activa")?;
+    let root = PathBuf::from(root);
+    if !root.is_dir() {
+        bail!("La carpeta raíz no está disponible");
+    }
+    root.canonicalize()
+        .context("No se pudo resolver la carpeta raíz")
+}
+
+fn rewrite_known_prefix(store: &mut SettingsStore, source: &Path, target: &Path) {
+    for record in &mut store.data.sounds {
+        let path = Path::new(&record.absolute_path);
+        if let Ok(suffix) = path.strip_prefix(source) {
+            record.absolute_path = target.join(suffix).to_string_lossy().into_owned();
+        }
+    }
+}
+
+fn move_file_preserving_id(
+    store: &mut SettingsStore,
+    id: &str,
+    source: &Path,
+    target: &Path,
+) -> Result<()> {
+    if target.exists() {
+        bail!("Ya existe un archivo con ese nombre en el destino");
+    }
+    fs::rename(source, target)
+        .with_context(|| "No se pudo mover el archivo; verificá permisos o si está en uso")?;
+    let previous_path = {
+        let record = store
+            .data
+            .sounds
+            .iter_mut()
+            .find(|item| item.id == id)
+            .context("No se encontraron los metadatos del sonido")?;
+        std::mem::replace(
+            &mut record.absolute_path,
+            target.to_string_lossy().into_owned(),
+        )
+    };
+    if let Err(error) = store.save() {
+        if let Some(record) = store.data.sounds.iter_mut().find(|item| item.id == id) {
+            record.absolute_path = previous_path;
+        }
+        let _ = fs::rename(target, source);
+        return Err(error);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn write_test_mp3(path: &Path) {
+    // MPEG-1 Layer III, 128 kb/s at 44.1 kHz. Empty audio data in each frame.
+    let mut frame = [0; 417];
+    frame[..4].copy_from_slice(&[0xff, 0xfb, 0x90, 0x64]);
+    fs::write(path, frame.repeat(6)).unwrap();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn extension_is_case_insensitive() {
+        assert!(is_mp3(Path::new("ok.Mp3")));
+        assert!(!is_mp3(Path::new("no.wav")));
+    }
+    #[test]
+    fn rejects_traversal_and_reserved_names() {
+        assert!(safe_relative("..\\fuera").is_err());
+        assert!(validate_name("CON").is_err());
+        assert!(validate_name("válido").is_ok());
+    }
+
+    #[test]
+    fn move_keeps_the_stable_id() {
+        let dir = std::env::temp_dir().join(format!("sonidos-move-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("before.mp3");
+        let target = dir.join("after.mp3");
+        fs::write(&source, b"test only").unwrap();
+        let mut store = SettingsStore::load(&dir).unwrap();
+        store.data.sounds.push(SoundIndexRecord {
+            id: "stable-id".into(),
+            absolute_path: source.to_string_lossy().into_owned(),
+            fingerprint: Fingerprint {
+                size: 9,
+                modified_ms: 0,
+            },
+            shortcut: Some("Control+Numpad1".into()),
+        });
+        move_file_preserving_id(&mut store, "stable-id", &source, &target).unwrap();
+        let record = store
+            .data
+            .sounds
+            .iter()
+            .find(|item| item.id == "stable-id")
+            .unwrap();
+        assert_eq!(record.absolute_path, target.to_string_lossy());
+        assert_eq!(record.shortcut.as_deref(), Some("Control+Numpad1"));
+        assert!(target.exists() && !source.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+}

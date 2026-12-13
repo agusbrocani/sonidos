@@ -1,0 +1,67 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { open } from "@tauri-apps/plugin-dialog";
+import type {
+  AppSettings,
+  AudioDevices,
+  AudioSettings,
+  BootstrapData,
+  EmptyTrashResult,
+  LibrarySnapshot,
+  OutputChange,
+  OutputMode,
+  PlaybackState,
+  TrashEntry,
+} from "../types";
+
+export const api = {
+  bootstrap: () => invoke<BootstrapData>("bootstrap"),
+  chooseRoot: async () => {
+    const selected = await open({ directory: true, multiple: false, title: "Elegí la carpeta de sonidos" });
+    return typeof selected === "string" ? invoke<LibrarySnapshot>("set_library_root", { path: selected }) : null;
+  },
+  rescan: () => invoke<LibrarySnapshot>("rescan_library"),
+  librarySnapshot: (afterRevision: number) =>
+    invoke<LibrarySnapshot | null>("library_snapshot", { afterRevision }),
+  createCategory: (parent: string, name: string) =>
+    invoke<LibrarySnapshot>("create_category", { parent, name }),
+  renameCategory: (path: string, name: string) =>
+    invoke<LibrarySnapshot>("rename_category", { path, name }),
+  trashCategory: (path: string) => invoke<LibrarySnapshot>("delete_category", { path }),
+  moveSound: (soundId: string, category: string) =>
+    invoke<LibrarySnapshot>("move_sound", { soundId, category }),
+  renameSound: (soundId: string, name: string) =>
+    invoke<LibrarySnapshot>("rename_sound", { soundId, name }),
+  play: (soundId: string) => invoke<PlaybackState>("play_sound", { soundId }),
+  togglePause: () => invoke<PlaybackState>("toggle_pause"),
+  stop: () => invoke<PlaybackState>("stop_playback"),
+  seek: (positionMs: number) => invoke<PlaybackState>("seek_playback", { positionMs }),
+  playbackState: () => invoke<PlaybackState>("get_playback_state"),
+  setOutput: (outputMode: OutputMode, localVolume: number, transmitVolume: number) =>
+    invoke<OutputChange>("set_output", { outputMode, localVolume, transmitVolume }),
+  devices: () => invoke<AudioDevices>("list_audio_devices"),
+  installCable: () => invoke<AudioDevices>("install_vb_cable"),
+  configureAudio: (audio: AudioSettings) => invoke<AppSettings>("configure_audio", { audio }),
+  openCableDownload: () => invoke<void>("open_vb_cable_download"),
+  setShortcut: (target: string, accelerator?: string) =>
+    invoke<AppSettings>("set_shortcut", { target, accelerator: accelerator || null }),
+  setShortcutsEnabled: (enabled: boolean) =>
+    invoke<AppSettings>("set_shortcuts_enabled", { enabled }),
+  trashSound: (soundId: string) => invoke<LibrarySnapshot>("trash_sound", { soundId }),
+  restoreTrash: (entryId: string) => invoke<LibrarySnapshot>("restore_trash", { entryId }),
+  emptyTrash: () => invoke<EmptyTrashResult>("empty_trash"),
+  trash: () => invoke<TrashEntry[]>("get_trash"),
+};
+
+export async function listenForBackend(
+  onLibrary: (value: LibrarySnapshot) => void,
+  onPlayback: (value: PlaybackState) => void,
+  onError: (message: string) => void,
+): Promise<UnlistenFn> {
+  const unlisteners = await Promise.all([
+    listen<LibrarySnapshot>("library-changed", (event) => onLibrary(event.payload)),
+    listen<PlaybackState>("playback-changed", (event) => onPlayback(event.payload)),
+    listen<string>("backend-error", (event) => onError(event.payload)),
+  ]);
+  return () => unlisteners.forEach((unlisten) => unlisten());
+}

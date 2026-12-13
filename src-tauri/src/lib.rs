@@ -1,0 +1,156 @@
+mod audio;
+mod cable_setup;
+mod commands;
+mod default_audio;
+mod library;
+mod models;
+mod settings;
+mod shortcuts;
+mod trash;
+mod watcher;
+
+use audio::AudioEngine;
+use library::LibraryManager;
+use parking_lot::Mutex;
+use settings::SettingsStore;
+use shortcuts::{PressedShortcuts, ShortcutBindings};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::atomic::AtomicU64,
+};
+use tauri::{
+    Manager,
+    menu::{Menu, MenuItem},
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+};
+
+pub struct AppState {
+    settings: Mutex<SettingsStore>,
+    library: LibraryManager,
+    audio: AudioEngine,
+    shortcut_bindings: ShortcutBindings,
+    pressed_shortcuts: PressedShortcuts,
+    watcher_generation: AtomicU64,
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let builder = tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            show_window(app);
+        }))
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(shortcuts::plugin())
+        .setup(|app| {
+            let data_dir = app.path().app_local_data_dir()?;
+            let store = SettingsStore::load(&data_dir)?;
+            let audio = AudioEngine::new(&store.data.settings.audio);
+            if let Some(warning) = store.recovery_warning.as_deref() {
+                commands::emit_error(app.handle(), warning);
+            }
+            app.manage(AppState {
+                settings: Mutex::new(store),
+                library: LibraryManager::default(),
+                audio,
+                shortcut_bindings: Mutex::new(HashMap::new()),
+                pressed_shortcuts: Mutex::new(HashSet::new()),
+                watcher_generation: AtomicU64::new(0),
+            });
+            build_tray(app)?;
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            commands::greet,
+            commands::bootstrap,
+            commands::set_library_root,
+            commands::rescan_library,
+            commands::library_snapshot,
+            commands::create_category,
+            commands::rename_category,
+            commands::delete_category,
+            commands::rename_sound,
+            commands::move_sound,
+            commands::play_sound,
+            commands::toggle_pause,
+            commands::stop_playback,
+            commands::get_playback_state,
+            commands::seek_playback,
+            commands::set_output,
+            commands::list_audio_devices,
+            commands::configure_audio,
+            commands::open_vb_cable_download,
+            commands::install_vb_cable,
+            commands::set_shortcut,
+            commands::set_shortcuts_enabled,
+            commands::trash_sound,
+            commands::restore_trash,
+            commands::empty_trash,
+            commands::get_trash
+        ]);
+    let app = builder
+        .build(tauri::generate_context!())
+        .expect("No se pudo construir Sonidos");
+    app.run(|handle, event| {
+        if matches!(
+            event,
+            tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit
+        ) && let Some(state) = handle.try_state::<AppState>()
+        {
+            let _ = default_audio::restore(&mut state.settings.lock());
+        }
+        if let tauri::RunEvent::WindowEvent {
+            label,
+            event: tauri::WindowEvent::CloseRequested { api, .. },
+            ..
+        } = event
+            && label == "main"
+        {
+            api.prevent_close();
+            handle.exit(0);
+        }
+    });
+}
+
+fn build_tray(app: &tauri::App) -> tauri::Result<()> {
+    let show = MenuItem::with_id(app, "show", "Mostrar Sonidos", true, None::<&str>)?;
+    let stop = MenuItem::with_id(app, "stop", "Detener reproducción", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "Salir", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&show, &stop, &quit])?;
+    let mut tray = TrayIconBuilder::new()
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .tooltip("Sonidos");
+    if let Some(icon) = app.default_window_icon() {
+        tray = tray.icon(icon.clone());
+    }
+    tray.on_menu_event(|app, event| match event.id.as_ref() {
+        "show" => show_window(app),
+        "stop" => {
+            let state = app.state::<AppState>();
+            let playback = state.audio.stop();
+            let _ = tauri::Emitter::emit(app, "playback-changed", playback);
+        }
+        "quit" => app.exit(0),
+        _ => {}
+    })
+    .on_tray_icon_event(|tray, event| {
+        if let TrayIconEvent::Click {
+            button: MouseButton::Left,
+            button_state: MouseButtonState::Up,
+            ..
+        } = event
+        {
+            show_window(tray.app_handle());
+        }
+    })
+    .build(app)?;
+    Ok(())
+}
+
+fn show_window(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+}
