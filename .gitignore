@@ -15,6 +15,7 @@ dist/
 *.msi
 *.sys
 VBCABLE*.zip
+!/src-tauri/vendor/VBCABLE_Driver_Pack46.zip
 sonidos.json
 sonidos.json.bak
 

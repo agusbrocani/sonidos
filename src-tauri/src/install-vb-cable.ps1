@@ -1,13 +1,11 @@
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 try {
-    $source = 'https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack46.zip'
     $expectedHash = 'BC44E8974191A5A2427D6C979E2DAB08DBB09925F3F435DFA2F0BA3E45B6EB90'
     $archive = Join-Path $PWD.ProviderPath 'driver.zip'
     $extracted = Join-Path $PWD.ProviderPath 'driver'
-    Invoke-WebRequest -Uri $source -UseBasicParsing -TimeoutSec 40 -OutFile $archive
     if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $expectedHash) {
-        throw 'La descarga no coincide con la version de VB-CABLE verificada.'
+        throw 'El paquete incluido no coincide con la version de VB-CABLE verificada.'
     }
     Expand-Archive -LiteralPath $archive -DestinationPath $extracted
     $setupName = if ([Environment]::Is64BitOperatingSystem) { 'VBCABLE_Setup_x64.exe' } else { 'VBCABLE_Setup.exe' }

@@ -119,12 +119,12 @@ export function SettingsPanel({
           {cables.length === 0 ? (
             <div className="setup-notice">
               <strong>Instalá VB-CABLE para enviar sonidos al chat</strong>
-              <p>Es un dispositivo virtual de Windows. Sonidos descarga el paquete de VB-Audio y abre el instalador. Confirmá el permiso de administrador, pulsá <strong>Install Driver</strong> y reiniciá Windows al terminar.</p>
+              <p>Es un dispositivo virtual de Windows. Sonidos incluye el paquete de VB-Audio. Confirmá el permiso de administrador, pulsá <strong>Install Driver</strong> y reiniciá Windows al terminar.</p>
               <div className="setup-actions">
                 <button type="button" className="accent" disabled={busy || installing} onClick={installCable}>
                   {installing ? "Instalador en curso…" : "Instalar VB-CABLE"}
                 </button>
-                <button type="button" className="secondary" onClick={onOpenCableDownload}>Sitio de VB-Audio</button>
+                <button type="button" className="secondary" onClick={onOpenCableDownload}>Apoyar a VB-Audio</button>
               </div>
               <p>VB-CABLE es donationware de VB-Audio.</p>
             </div>

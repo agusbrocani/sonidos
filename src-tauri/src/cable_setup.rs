@@ -1,6 +1,34 @@
 use anyhow::Result;
 
 #[cfg(windows)]
+pub fn handle_installer_args() -> Option<i32> {
+    use crate::audio::AudioEngine;
+
+    match std::env::args_os().nth(1)?.to_str()? {
+        "--needs-vb-cable" => Some(match AudioEngine::list_devices() {
+            Ok(devices) if !devices.virtual_available => 0,
+            _ => 1,
+        }),
+        "--install-vb-cable" => Some(
+            match AudioEngine::list_devices().and_then(|devices| {
+                if devices.virtual_available {
+                    Ok(())
+                } else {
+                    open_installer()
+                }
+            }) {
+                Ok(()) => 0,
+                Err(error) => {
+                    eprintln!("{error:#}");
+                    1
+                }
+            },
+        ),
+        _ => None,
+    }
+}
+
+#[cfg(windows)]
 pub fn open_installer() -> Result<()> {
     use anyhow::{Context, bail};
     use std::{os::windows::process::CommandExt, path::PathBuf, process::Command};
@@ -11,12 +39,17 @@ pub fn open_installer() -> Result<()> {
     let _guard = INSTALLING
         .try_lock()
         .context("Ya está abierto el asistente de VB-CABLE")?;
-    let temporary = tempfile::tempdir().context("No se pudo preparar la descarga")?;
+    let temporary = tempfile::tempdir().context("No se pudo preparar el paquete de VB-CABLE")?;
+    std::fs::write(
+        temporary.path().join("driver.zip"),
+        include_bytes!("../vendor/VBCABLE_Driver_Pack46.zip"),
+    )
+    .context("No se pudo preparar el archivo de instalación de VB-CABLE")?;
     let system_root = std::env::var_os("SystemRoot").context("No se encontró Windows")?;
     let powershell =
         PathBuf::from(system_root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
 
-    // The downloaded archive is pinned and the setup executable is checked
+    // The bundled archive is pinned and the setup executable is checked
     // again with Authenticode before Windows shows its elevation prompt.
     let output = Command::new(powershell)
         .current_dir(temporary.path())

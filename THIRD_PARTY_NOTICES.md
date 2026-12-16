@@ -1,12 +1,13 @@
 # Componentes de terceros
 
-Este documento identifica componentes relevantes y cómo preparar sus avisos para una release. Las versiones completas se resuelven desde `package-lock.json` y `src-tauri/Cargo.lock`.
+Este documento identifica los componentes de terceros que se distribuyen con Sonidos. El archivo `Sonidos_<versión>_avisos-de-terceros.zip` de cada versión reúne los textos de licencia y los avisos de esa compilación. Los archivos `package-lock.json` y `src-tauri/Cargo.lock` registran las versiones de las dependencias del proyecto.
 
 ## VB-CABLE y servicios externos
 
-- **VB-CABLE**, de VB-Audio (Vincent Burel), es *donationware*. El usuario puede descargarlo y apoyar al proveedor en el [sitio de VB-CABLE](https://vb-audio.com/Cable/). Sonidos obtiene el ZIP estándar del servidor oficial cuando el usuario solicita instalarlo. El repositorio y el instalador de Sonidos no incluyen el ZIP ni el controlador. Si cambia la forma de distribuirlo, revisá las condiciones para el paquete estándar, las ediciones A+B y C+D y el uso profesional. [Licencias de VB-Audio](https://vb-audio.com/Services/licensing.htm) · [Condiciones generales](https://shop.vb-audio.com/en/content/3-Terms-of-use)
+- **VB-CABLE**, de VB-Audio (Vincent Burel), es *donationware*. Sonidos incluye el ZIP estándar `VBCABLE_Driver_Pack46.zip` tal como lo publica el proveedor, con sus avisos originales. El instalador de Sonidos ofrece el controlador como opción para el chat de voz. También está disponible en **Configurar audio**, donde se puede apoyar a VB-Audio. La autorización de integración corresponde al paquete estándar y está sujeta a las condiciones de VB-Audio. Para despliegues profesionales, consultá también las condiciones de licenciamiento por volumen. [Sitio de VB-CABLE](https://vb-audio.com/Cable/) · [Licencias de VB-Audio](https://vb-audio.com/Services/licensing.htm) · [Condiciones generales](https://shop.vb-audio.com/en/content/3-Terms-of-use)
 - **Discord** se menciona para explicar la configuración de audio del cliente. Sonidos usa los dispositivos de Windows para esa compatibilidad. [Directrices de marca de Discord](https://discord.com/branding)
-- **Microsoft Edge WebView2** es el runtime de la interfaz en Windows. El instalador usa la descarga a demanda de WebView2 cuando hace falta, según la configuración predeterminada de Tauri. [Distribución de WebView2](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/distribution) · [Instaladores de Tauri](https://v2.tauri.app/distribute/windows-installer/)
+- **Microsoft Edge WebView2** es el runtime de la interfaz en Windows. El instalador de Sonidos incluye el instalador autónomo de Microsoft y lo ejecuta si WebView2 falta en el equipo. El ZIP de avisos incluye la licencia y el `NOTICE` del SDK 1.0.3800.47, que provee el cargador enlazado a Sonidos. [Distribución de WebView2](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/distribution) · [SDK de Microsoft en NuGet](https://www.nuget.org/packages/Microsoft.Web.WebView2/1.0.3800.47)
+- **NSIS 3.13** y **nsis-tauri-utils 0.6.1** forman parte del instalador para Windows. El archivo de avisos incluye los textos que acompañan sus paquetes. [Licencias de NSIS](https://nsis.sourceforge.io/Docs/AppendixI.html) · [Fuente de NSIS 3.13](https://sourceforge.net/projects/nsis/files/NSIS%203/3.13/) · [Fuente de nsis-tauri-utils 0.6.1](https://github.com/tauri-apps/nsis-tauri-utils/tree/nsis_tauri_utils-v0.6.1)
 
 ## Dependencias de software
 
@@ -30,4 +31,4 @@ Los paquetes MPL-2.0 del grafo de compilación Windows x64 de esta versión incl
 2. Adjuntá los textos de licencia, avisos de copyright y archivos `NOTICE` que correspondan a los componentes incluidos. Tomalos de las versiones originales de cada paquete. Publicalos junto al binario de forma accesible para sus destinatarios.
 3. Para los componentes MPL-2.0 incluidos en el binario, indicá en la release dónde obtener el código fuente correspondiente bajo MPL-2.0, con las modificaciones si las hubiera. Actualizá los enlaces con cada versión. [MPL 2.0, sección 3](https://www.mozilla.org/en-US/MPL/2.0/#distribution-responsibilities) · [Preguntas frecuentes de Mozilla](https://www.mozilla.org/en-US/MPL/2.0/FAQ/)
 
-Este documento es una referencia para preparar la publicación. Los textos y avisos completos deben acompañar la release según las licencias de sus componentes.
+La sección **Assets** de la release contiene el ZIP de avisos junto al instalador. [Versiones de Sonidos en GitHub](https://github.com/agusbrocani/sonidos/releases)
