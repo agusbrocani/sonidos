@@ -1,10 +1,15 @@
 import type { OutputMode, PlaybackState } from "../types";
+import { Icon } from "./Icon";
 import { formatTime } from "./SoundTable";
 
 interface Props {
   state: PlaybackState;
   audioStatus: string;
   connectingAudio: boolean;
+  canPlay: boolean;
+  shuffle: boolean;
+  settingShuffle: boolean;
+  onShuffle: () => void;
   onConfigureAudio: () => void;
   onToggle: () => void;
   onStop: () => void;
@@ -14,20 +19,24 @@ interface Props {
   onOutput: (mode: OutputMode, local: number, transmit: number) => void;
 }
 
-export function Player({ state, audioStatus, connectingAudio, onConfigureAudio, onToggle, onStop, onPrevious, onNext, onSeek, onOutput }: Props) {
+export function Player({ state, audioStatus, connectingAudio, canPlay, shuffle, settingShuffle, onShuffle, onConfigureAudio, onToggle, onStop, onPrevious, onNext, onSeek, onOutput }: Props) {
   const active = state.status !== "detenido";
+  const playing = state.status === "reproduciendo";
+  const toggleLabel = playing ? "Pausar" : active ? "Reanudar" : "Reproducir";
   return (
     <footer className="player">
       <div className="now-playing">
         <div className="cover">♫</div>
-        <div><small>REPRODUCIENDO</small><strong>{state.title || "Ningún sonido"}</strong></div>
+        <div><small>{playing ? "REPRODUCIENDO" : active ? "EN PAUSA" : "DETENIDO"}</small><strong title={state.title}>{state.title || "Ningún sonido"}</strong></div>
       </div>
       <div className="transport">
         <div className="transport-buttons">
-          <button onClick={onPrevious} disabled={!active}>│◀</button>
-          <button className="primary-play" onClick={onToggle} disabled={!active}>{state.status === "reproduciendo" ? "Ⅱ" : "▶"}</button>
-          <button onClick={onStop} disabled={!active}>■</button>
-          <button onClick={onNext} disabled={!active}>▶│</button>
+          <button onClick={onPrevious} disabled={!canPlay} aria-label="Anterior" title="Anterior"><Icon name="previous" /></button>
+          <button className="primary-play" onClick={onToggle} disabled={!active && !canPlay} aria-label={toggleLabel} title={toggleLabel}><Icon name={playing ? "pause" : "play"} size={18} /></button>
+          <button onClick={onStop} disabled={!active} aria-label="Detener" title="Detener"><Icon name="stop" /></button>
+          <button onClick={onNext} disabled={!canPlay} aria-label="Siguiente" title="Siguiente"><Icon name="next" /></button>
+          <button className="shuffle-button" onClick={onShuffle} disabled={settingShuffle} aria-label="Reproducción aleatoria"
+            aria-pressed={shuffle} title={shuffle ? "Aleatorio activado" : "Aleatorio desactivado"}><Icon name="shuffle" /></button>
         </div>
         <div className="progress-row">
           <span>{formatTime(state.positionMs)}</span>

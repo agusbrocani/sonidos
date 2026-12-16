@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, listenForBackend } from "../api/tauri";
+import { sortSounds, type SortField, type SoundSort } from "../libraryDisplay";
 import type { BootstrapData, LibrarySnapshot, PlaybackState, TrashEntry } from "../types";
 
 export function useSonidos() {
   const [data, setData] = useState<BootstrapData>();
   const [categoryPath, setSelectedCategory] = useState("");
   const [query, setQuery] = useState("");
+  const [sort, setSort] = useState<SoundSort>(null);
   const [busy, setBusy] = useState(true);
   const [error, setError] = useState<string>();
   const latestLibrary = useRef<LibrarySnapshot | undefined>(undefined);
@@ -18,7 +20,9 @@ export function useSonidos() {
       : current);
   }, []);
   const replacePlayback = useCallback((playback: PlaybackState) => {
-    setData((current) => (current ? { ...current, playback } : current));
+    setData((current) => current && playback.revision > current.playback.revision
+      ? { ...current, playback }
+      : current);
     if (playback.error) setError(playback.error);
   }, []);
 
@@ -73,14 +77,15 @@ export function useSonidos() {
     if (categoryPath && !selectedCategory) setSelectedCategory("");
   }, [categoryPath, selectedCategory]);
 
+  const sounds = data?.library.sounds;
   const visibleSounds = useMemo(() => {
-    if (!data) return [];
+    if (!sounds) return [];
     const normalized = query.trim().toLocaleLowerCase("es");
-    return data.library.sounds
+    const filtered = sounds
       .filter((sound) => !selectedCategory || sound.categoryPath === selectedCategory || sound.categoryPath.startsWith(`${selectedCategory}\\`))
-      .filter((sound) => !normalized || sound.name.toLocaleLowerCase("es").includes(normalized))
-      .sort((a, b) => a.name.localeCompare(b.name, "es", { sensitivity: "base", numeric: true }));
-  }, [data, query, selectedCategory]);
+      .filter((sound) => !normalized || sound.name.toLocaleLowerCase("es").includes(normalized));
+    return sortSounds(filtered, sort);
+  }, [sounds, query, selectedCategory, sort]);
 
   const run = useCallback(async <T,>(operation: () => Promise<T>, apply?: (value: T) => void) => {
     setError(undefined);
@@ -105,6 +110,11 @@ export function useSonidos() {
     query,
     setQuery,
     visibleSounds,
+    sort,
+    cycleSort: (field: SortField) => setSort((current) => {
+      if (current?.field !== field) return { field, direction: "ascending" };
+      return current.direction === "ascending" ? { field, direction: "descending" } : null;
+    }),
     run,
     replaceLibrary,
     replacePlayback,

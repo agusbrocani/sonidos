@@ -173,12 +173,6 @@ impl LibraryManager {
                 shortcut,
             });
         }
-        sounds.sort_by(|a, b| {
-            a.name
-                .to_lowercase()
-                .cmp(&b.name.to_lowercase())
-                .then(a.relative_path.cmp(&b.relative_path))
-        });
         let current_root_records: HashSet<String> = current_records
             .iter()
             .map(|record| record.id.clone())
@@ -266,8 +260,7 @@ impl LibraryManager {
         if target.exists() {
             bail!("Ya existe una categoría con ese nombre");
         }
-        fs::create_dir_all(&target)
-            .with_context(|| format!("No se pudo crear {}", target.display()))?;
+        fs::create_dir(&target).context("No se pudo crear la categoría")?;
         self.scan(store)
     }
 
@@ -504,11 +497,14 @@ fn safe_relative(value: &str) -> Result<PathBuf> {
 
 fn validate_name(name: &str) -> Result<()> {
     let trimmed = name.trim();
+    if name.encode_utf16().count() > 255 {
+        bail!("El nombre supera los 255 caracteres");
+    }
     if trimmed.is_empty()
         || trimmed != name
-        || name
-            .chars()
-            .any(|value| ['/', '\\', ':', '*', '?', '"', '<', '>', '|'].contains(&value))
+        || name.chars().any(|value| {
+            value <= '\u{1f}' || ['/', '\\', ':', '*', '?', '"', '<', '>', '|'].contains(&value)
+        })
         || name.ends_with('.')
         || name.ends_with(' ')
     {
@@ -518,10 +514,12 @@ fn validate_name(name: &str) -> Result<()> {
         .split('.')
         .next()
         .unwrap_or_default()
+        .trim_end_matches(' ')
         .to_ascii_uppercase();
     if [
         "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
-        "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+        "COM9", "COM¹", "COM²", "COM³", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7",
+        "LPT8", "LPT9", "LPT¹", "LPT²", "LPT³",
     ]
     .contains(&upper.as_str())
     {
@@ -607,7 +605,13 @@ mod tests {
     fn rejects_traversal_and_reserved_names() {
         assert!(safe_relative("..\\fuera").is_err());
         assert!(validate_name("CON").is_err());
+        assert!(validate_name("com¹.txt").is_err());
+        assert!(validate_name("NUL .mp3").is_err());
+        assert!(validate_name("final.").is_err());
+        assert!(validate_name("carpeta\u{1f}inválida").is_err());
+        assert!(validate_name(&"🎵".repeat(128)).is_err());
         assert!(validate_name("válido").is_ok());
+        assert!(validate_name(".mezclas").is_ok());
     }
 
     #[test]

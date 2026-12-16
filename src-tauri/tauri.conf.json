@@ -15,9 +15,10 @@
         "title": "Sonidos",
         "width": 1180,
         "height": 740,
-        "minWidth": 880,
-        "minHeight": 600,
+        "minWidth": 640,
+        "minHeight": 470,
         "resizable": true,
+        "browserAcceleratorKeys": false,
         "fullscreen": false,
         "center": true
       }

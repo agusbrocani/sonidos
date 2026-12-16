@@ -32,7 +32,10 @@ export const api = {
     invoke<LibrarySnapshot>("move_sound", { soundId, category }),
   renameSound: (soundId: string, name: string) =>
     invoke<LibrarySnapshot>("rename_sound", { soundId, name }),
-  play: (soundId: string) => invoke<PlaybackState>("play_sound", { soundId }),
+  play: (soundId: string, toggleExisting = false) => invoke<PlaybackState>("play_sound", { soundId, toggleExisting }),
+  setPlaybackQueue: (soundIds: string[]) => invoke<void>("set_playback_queue", { soundIds }),
+  setShuffle: (soundIds: string[], enabled: boolean) => invoke<boolean>("set_shuffle", { soundIds, enabled }),
+  skip: (previous: boolean) => invoke<PlaybackState>("skip_playback", { previous }),
   togglePause: () => invoke<PlaybackState>("toggle_pause"),
   stop: () => invoke<PlaybackState>("stop_playback"),
   seek: (positionMs: number) => invoke<PlaybackState>("seek_playback", { positionMs }),
@@ -45,6 +48,7 @@ export const api = {
   openCableDownload: () => invoke<void>("open_vb_cable_download"),
   setShortcut: (target: string, accelerator?: string) =>
     invoke<AppSettings>("set_shortcut", { target, accelerator: accelerator || null }),
+  setShortcutCapture: (active: boolean) => invoke<boolean>("set_shortcut_capture", { active }),
   setShortcutsEnabled: (enabled: boolean) =>
     invoke<AppSettings>("set_shortcuts_enabled", { enabled }),
   trashSound: (soundId: string) => invoke<LibrarySnapshot>("trash_sound", { soundId }),

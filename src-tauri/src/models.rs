@@ -179,6 +179,7 @@ pub enum PlaybackStatus {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlaybackState {
+    pub revision: u64,
     pub status: PlaybackStatus,
     pub sound_id: Option<String>,
     pub title: Option<String>,
@@ -206,7 +207,6 @@ pub enum OutputChange {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BootstrapData {
-    pub greeting: String,
     pub library: LibrarySnapshot,
     pub settings: AppSettings,
     pub playback: PlaybackState,

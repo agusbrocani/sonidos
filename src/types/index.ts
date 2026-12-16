@@ -59,6 +59,7 @@ export interface AppSettings {
 }
 
 export interface PlaybackState {
+  revision: number;
   status: PlaybackStatus;
   soundId?: string;
   title?: string;
@@ -86,7 +87,6 @@ export interface TrashEntry {
 }
 
 export interface BootstrapData {
-  greeting: string;
   library: LibrarySnapshot;
   settings: AppSettings;
   playback: PlaybackState;

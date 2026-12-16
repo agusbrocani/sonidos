@@ -4,6 +4,7 @@ mod commands;
 mod default_audio;
 mod library;
 mod models;
+mod playback;
 mod settings;
 mod shortcuts;
 mod trash;
@@ -16,7 +17,7 @@ use settings::SettingsStore;
 use shortcuts::{PressedShortcuts, ShortcutBindings};
 use std::{
     collections::{HashMap, HashSet},
-    sync::atomic::AtomicU64,
+    sync::atomic::{AtomicBool, AtomicU64},
 };
 use tauri::{
     Manager,
@@ -28,6 +29,8 @@ pub struct AppState {
     settings: Mutex<SettingsStore>,
     library: LibraryManager,
     audio: AudioEngine,
+    playback_queue: Mutex<playback::PlaybackQueue>,
+    capturing_shortcut: AtomicBool,
     shortcut_bindings: ShortcutBindings,
     pressed_shortcuts: PressedShortcuts,
     watcher_generation: AtomicU64,
@@ -52,15 +55,17 @@ pub fn run() {
                 settings: Mutex::new(store),
                 library: LibraryManager::default(),
                 audio,
+                playback_queue: Mutex::default(),
+                capturing_shortcut: AtomicBool::new(false),
                 shortcut_bindings: Mutex::new(HashMap::new()),
                 pressed_shortcuts: Mutex::new(HashSet::new()),
                 watcher_generation: AtomicU64::new(0),
             });
             build_tray(app)?;
+            playback::monitor(app.handle().clone())?;
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            commands::greet,
             commands::bootstrap,
             commands::set_library_root,
             commands::rescan_library,
@@ -71,6 +76,9 @@ pub fn run() {
             commands::rename_sound,
             commands::move_sound,
             commands::play_sound,
+            commands::set_playback_queue,
+            commands::set_shuffle,
+            commands::skip_playback,
             commands::toggle_pause,
             commands::stop_playback,
             commands::get_playback_state,
@@ -81,6 +89,7 @@ pub fn run() {
             commands::open_vb_cable_download,
             commands::install_vb_cable,
             commands::set_shortcut,
+            commands::set_shortcut_capture,
             commands::set_shortcuts_enabled,
             commands::trash_sound,
             commands::restore_trash,
@@ -126,9 +135,7 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
     tray.on_menu_event(|app, event| match event.id.as_ref() {
         "show" => show_window(app),
         "stop" => {
-            let state = app.state::<AppState>();
-            let playback = state.audio.stop();
-            let _ = tauri::Emitter::emit(app, "playback-changed", playback);
+            let _ = commands::stop_playback(app.clone(), app.state::<AppState>());
         }
         "quit" => app.exit(0),
         _ => {}

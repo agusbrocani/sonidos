@@ -1,6 +1,9 @@
 use crate::{AppState, commands};
 use anyhow::{Context, Result, bail};
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::atomic::Ordering,
+};
 use tauri::{AppHandle, Manager};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 
@@ -11,7 +14,9 @@ pub fn plugin() -> tauri::plugin::TauriPlugin<tauri::Wry> {
             let key = shortcut.to_string();
             match event.state() {
                 ShortcutState::Pressed => {
-                    if !state.settings.lock().data.settings.shortcuts_enabled {
+                    if state.capturing_shortcut.load(Ordering::SeqCst)
+                        || !state.settings.lock().data.settings.shortcuts_enabled
+                    {
                         return;
                     }
                     if !state.pressed_shortcuts.lock().insert(key.clone()) {
@@ -39,7 +44,9 @@ pub fn register_all(app: &AppHandle) -> Result<()> {
         .context("No se pudieron liberar los atajos anteriores")?;
     state.shortcut_bindings.lock().clear();
     state.pressed_shortcuts.lock().clear();
-    if !state.settings.lock().data.settings.shortcuts_enabled {
+    if state.capturing_shortcut.load(Ordering::SeqCst)
+        || !state.settings.lock().data.settings.shortcuts_enabled
+    {
         return Ok(());
     }
     let store = state.settings.lock();
@@ -83,13 +90,52 @@ pub fn register_all(app: &AppHandle) -> Result<()> {
     Ok(())
 }
 
+pub fn set_capture(app: &AppHandle, active: bool) -> Result<()> {
+    let state = app.state::<AppState>();
+    state.capturing_shortcut.store(active, Ordering::SeqCst);
+    if let Err(error) = register_all(app) {
+        if active {
+            state.capturing_shortcut.store(false, Ordering::SeqCst);
+            let _ = register_all(app);
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
+pub fn check_available(app: &AppHandle, accelerator: Option<&str>) -> Result<()> {
+    let Some(accelerator) = accelerator else {
+        return Ok(());
+    };
+    let state = app.state::<AppState>();
+    if !state.settings.lock().data.settings.shortcuts_enabled {
+        return Ok(());
+    }
+    let shortcut: Shortcut = accelerator.parse()?;
+    if state
+        .shortcut_bindings
+        .lock()
+        .contains_key(&shortcut.to_string())
+    {
+        return Ok(());
+    }
+    let global = app.global_shortcut();
+    global
+        .register(shortcut)
+        .with_context(|| format!("Windows u otra aplicación ya usa el atajo {accelerator}"))?;
+    global
+        .unregister(shortcut)
+        .context("No se pudo liberar el atajo de prueba")?;
+    Ok(())
+}
+
 pub fn validate_unique(app: &AppHandle, target: &str, accelerator: Option<&str>) -> Result<()> {
     let Some(accelerator) = accelerator.filter(|value| !value.trim().is_empty()) else {
         return Ok(());
     };
-    let parsed: Shortcut = accelerator.parse().with_context(|| {
-        format!("Atajo inválido: {accelerator}. Usá modificadores como Control+Shift+Numpad1")
-    })?;
+    let parsed: Shortcut = accelerator
+        .parse()
+        .with_context(|| format!("Windows no admite el atajo {accelerator}"))?;
     let canonical = parsed.to_string();
     let state = app.state::<AppState>();
     let store = state.settings.lock();

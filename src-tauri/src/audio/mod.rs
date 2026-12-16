@@ -69,6 +69,8 @@ struct AudioShared {
     routing: Mutex<Routing>,
     paused: AtomicBool,
     generation: AtomicU64,
+    decoded_generation: AtomicU64,
+    failed_generation: AtomicU64,
     last_stream_error: Mutex<Option<String>>,
 }
 
@@ -88,6 +90,8 @@ impl AudioShared {
             }),
             paused: AtomicBool::new(false),
             generation: AtomicU64::new(0),
+            decoded_generation: AtomicU64::new(0),
+            failed_generation: AtomicU64::new(0),
             last_stream_error: Mutex::new(None),
         }
     }
@@ -124,6 +128,12 @@ struct Clock {
     status: PlaybackStatus,
     base_ms: u64,
     started: Option<Instant>,
+    drained_at: Option<Instant>,
+}
+
+pub enum TrackCompletion {
+    Finished,
+    Failed,
 }
 
 pub struct AudioEngine {
@@ -131,6 +141,7 @@ pub struct AudioEngine {
     streams: Mutex<AudioStreams>,
     current: Mutex<Option<CurrentTrack>>,
     clock: Mutex<Clock>,
+    state_revision: AtomicU64,
 }
 
 impl AudioEngine {
@@ -143,7 +154,9 @@ impl AudioEngine {
                 status: PlaybackStatus::Detenido,
                 base_ms: 0,
                 started: None,
+                drained_at: None,
             }),
+            state_revision: AtomicU64::new(0),
         }
     }
 
@@ -384,20 +397,36 @@ impl AudioEngine {
             },
             base_ms: position,
             started: (!paused).then(Instant::now),
+            drained_at: None,
         };
         let shared = self.shared.clone();
-        thread::Builder::new()
+        let decoder = thread::Builder::new()
             .name("sonidos-decoder".into())
             .spawn(move || {
-                if let Err(error) = decode_into_queues(&path, position, generation, &shared)
-                    && shared.generation.load(Ordering::SeqCst) == generation
-                {
-                    *shared.last_stream_error.lock() =
-                        Some(format!("No se pudo decodificar el MP3: {error:#}"));
+                let result = decode_into_queues(&path, position, generation, &shared);
+                if shared.generation.load(Ordering::SeqCst) == generation {
+                    if let Err(error) = result {
+                        *shared.last_stream_error.lock() =
+                            Some(format!("No se pudo reproducir el MP3: {error:#}"));
+                        shared
+                            .failed_generation
+                            .fetch_max(generation, Ordering::SeqCst);
+                    } else {
+                        shared
+                            .decoded_generation
+                            .fetch_max(generation, Ordering::SeqCst);
+                    }
                 }
-            })
-            .context("No se pudo iniciar el hilo de decodificación")?;
+            });
+        if let Err(error) = decoder {
+            self.reset_playback();
+            return Err(error).context("No se pudo iniciar el hilo de decodificación");
+        }
         Ok(())
+    }
+
+    pub fn current_sound_id(&self) -> Option<String> {
+        self.current.lock().as_ref().map(|track| track.id.clone())
     }
 
     pub fn toggle_pause(&self) -> PlaybackState {
@@ -407,6 +436,7 @@ impl AudioEngine {
                 clock.base_ms = clock_position(&clock);
                 clock.started = None;
                 clock.status = PlaybackStatus::Pausado;
+                clock.drained_at = None;
                 self.shared.paused.store(true, Ordering::Relaxed);
             }
             PlaybackStatus::Pausado => {
@@ -434,6 +464,7 @@ impl AudioEngine {
             status: PlaybackStatus::Detenido,
             base_ms: 0,
             started: None,
+            drained_at: None,
         };
     }
 
@@ -464,31 +495,48 @@ impl AudioEngine {
         self.state()
     }
 
+    pub fn completion(&self) -> Option<TrackCompletion> {
+        let mut clock = self.clock.lock();
+        if clock.status != PlaybackStatus::Reproduciendo {
+            return None;
+        }
+        let generation = self.shared.generation.load(Ordering::SeqCst);
+        if self.shared.failed_generation.load(Ordering::SeqCst) == generation {
+            return Some(TrackCompletion::Failed);
+        }
+        if self.shared.decoded_generation.load(Ordering::SeqCst) != generation {
+            return None;
+        }
+        let local_active = self
+            .shared
+            .local_config
+            .lock()
+            .as_ref()
+            .is_some_and(OutputRoute::is_active);
+        let virtual_active = self.has_virtual_output();
+        if (local_active && !self.shared.local.lock().is_empty())
+            || (virtual_active && !self.shared.virtual_out.lock().is_empty())
+        {
+            return None;
+        }
+        if local_active && virtual_active && self.shared.routing.lock().mode == OutputMode::Todos {
+            let drained_at = clock.drained_at.get_or_insert_with(Instant::now);
+            if drained_at.elapsed() < Duration::from_millis(LOCAL_MONITOR_DELAY_MS) {
+                return None;
+            }
+        }
+        Some(TrackCompletion::Finished)
+    }
+
     pub fn state(&self) -> PlaybackState {
         let current = self.current.lock();
-        let mut clock = self.clock.lock();
+        let clock = self.clock.lock();
         let routing = self.shared.routing.lock().clone();
         let virtual_output_active = self.has_virtual_output();
         let output_mode = effective_mode(routing.mode, virtual_output_active);
-        let monitor_delay = if output_mode == OutputMode::Todos {
-            LOCAL_MONITOR_DELAY_MS
-        } else {
-            0
-        };
-        let mut position = clock_position(&clock);
-        if let Some(track) = current.as_ref()
-            && track.duration_ms > 0
-            && position >= track.duration_ms.saturating_add(monitor_delay)
-            && clock.status == PlaybackStatus::Reproduciendo
-        {
-            position = track.duration_ms;
-            clock.base_ms = position;
-            clock.started = None;
-            clock.status = PlaybackStatus::Detenido;
-            self.shared.generation.fetch_add(1, Ordering::SeqCst);
-            self.shared.clear_sound();
-        }
+        let position = clock_position(&clock);
         PlaybackState {
+            revision: self.state_revision.fetch_add(1, Ordering::Relaxed) + 1,
             status: clock.status.clone(),
             sound_id: current.as_ref().map(|track| track.id.clone()),
             title: current.as_ref().map(|track| track.title.clone()),
@@ -910,9 +958,10 @@ fn decode_into_queues(
     }
     let mut local_resampler = Resampler::default();
     let mut virtual_resampler = Resampler::default();
+    let mut decoded_audio = false;
     loop {
         if shared.generation.load(Ordering::SeqCst) != generation {
-            break;
+            return Ok(());
         }
         if shared.paused.load(Ordering::Relaxed) {
             thread::sleep(Duration::from_millis(8));
@@ -937,6 +986,7 @@ fn decode_into_queues(
         let in_channels = spec.channels().count();
         let mut samples = Vec::<f32>::new();
         decoded.copy_to_vec_interleaved(&mut samples);
+        decoded_audio |= !samples.is_empty();
         let local_route = shared.local_config.lock().clone();
         let virtual_route = shared.virtual_config.lock().clone();
         let convert = |resampler: &mut Resampler, route: &OutputRoute| {
@@ -955,8 +1005,14 @@ fn decode_into_queues(
             }),
         ];
         if !push_outputs(&outputs, generation, shared) {
-            break;
+            if shared.generation.load(Ordering::SeqCst) == generation {
+                bail!("La salida de audio dejó de estar disponible");
+            }
+            return Ok(());
         }
+    }
+    if !decoded_audio && start_ms == 0 {
+        bail!("El archivo no contiene audio reproducible");
     }
     Ok(())
 }
@@ -1078,6 +1134,32 @@ impl Resampler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn playback_completes_after_the_decoder_and_output_have_finished() {
+        let engine = AudioEngine::new(&AudioSettings::default());
+        engine.clock.lock().status = PlaybackStatus::Reproduciendo;
+        engine.shared.generation.store(1, Ordering::SeqCst);
+        *engine.shared.local_config.lock() = Some(OutputRoute {
+            channels: 2,
+            rate: 48_000,
+            active: Arc::new(AtomicBool::new(true)),
+        });
+        assert!(engine.completion().is_none());
+        engine.shared.local.lock().push_back(0.5);
+        engine.shared.decoded_generation.store(1, Ordering::SeqCst);
+        assert!(engine.completion().is_none());
+        engine.toggle_pause();
+        engine.shared.local.lock().clear();
+        assert!(engine.completion().is_none());
+        engine.toggle_pause();
+        assert!(matches!(
+            engine.completion(),
+            Some(TrackCompletion::Finished)
+        ));
+        engine.stop();
+        assert!(engine.completion().is_none());
+    }
 
     fn device(id: &str, name: &str) -> AudioDevice {
         AudioDevice {

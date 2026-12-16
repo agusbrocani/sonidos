@@ -4,7 +4,7 @@ use crate::{
         AppSettings, AudioDevices, AudioSettings, BootstrapData, EmptyTrashResult, LibrarySnapshot,
         OutputChange, OutputMode, PlaybackState, TrashEntry,
     },
-    shortcuts, trash, watcher,
+    playback, shortcuts, trash, watcher,
 };
 use anyhow::{Context, Result, bail};
 use std::path::PathBuf;
@@ -13,11 +13,6 @@ use tauri::{AppHandle, Emitter, Manager, State};
 type CommandResult<T> = std::result::Result<T, String>;
 fn command<T>(result: Result<T>) -> CommandResult<T> {
     result.map_err(|error| format!("{error:#}"))
-}
-
-#[tauri::command]
-pub fn greet() -> String {
-    "Rust y React están conectados".into()
 }
 
 #[tauri::command]
@@ -48,7 +43,6 @@ pub fn bootstrap(app: AppHandle, state: State<AppState>) -> CommandResult<Bootst
         sync_default_input(&app, &state, &devices);
         let settings = state.settings.lock().data.settings.clone();
         Ok(BootstrapData {
-            greeting: greet(),
             library,
             settings,
             playback: state.audio.state(),
@@ -153,41 +147,78 @@ pub fn move_sound(
 #[tauri::command]
 pub fn play_sound(
     app: AppHandle,
-    _state: State<AppState>,
+    state: State<AppState>,
     sound_id: String,
+    toggle_existing: Option<bool>,
 ) -> CommandResult<PlaybackState> {
-    command(play_by_id(&app, &sound_id))
+    command((|| {
+        let mut queue = state.playback_queue.lock();
+        let playback = if toggle_existing.unwrap_or(false)
+            && state.audio.current_sound_id().as_deref() == Some(&sound_id)
+        {
+            state.audio.toggle_pause()
+        } else {
+            let playback = playback::play(&state, &sound_id)?;
+            queue.record_selection(&sound_id);
+            playback
+        };
+        app.emit("playback-changed", &playback)?;
+        Ok(playback)
+    })())
 }
 
-pub fn play_by_id(app: &AppHandle, sound_id: &str) -> Result<PlaybackState> {
-    let state = app.state::<AppState>();
-    let sound = state
-        .library
-        .sound(sound_id)
-        .context("El sonido no está en la biblioteca")?;
-    let path = state.library.sound_path(sound_id)?;
-    let settings = state.settings.lock().data.settings.audio.clone();
-    let playback = state
-        .audio
-        .play(sound.id, sound.name, path, sound.duration_ms, &settings, 0)?;
-    app.emit("playback-changed", &playback)?;
-    Ok(playback)
+#[tauri::command]
+pub fn set_playback_queue(state: State<AppState>, sound_ids: Vec<String>) {
+    let mut queue = state.playback_queue.lock();
+    let current = state.audio.current_sound_id();
+    queue.replace(sound_ids, current.as_deref());
+}
+
+#[tauri::command]
+pub fn set_shuffle(state: State<AppState>, sound_ids: Vec<String>, enabled: bool) -> bool {
+    let mut queue = state.playback_queue.lock();
+    let current = state.audio.current_sound_id();
+    queue.replace(sound_ids, current.as_deref());
+    queue.set_shuffle(enabled, current.as_deref());
+    enabled
+}
+
+#[tauri::command]
+pub fn skip_playback(
+    app: AppHandle,
+    state: State<AppState>,
+    previous: bool,
+) -> CommandResult<PlaybackState> {
+    command(skip(&app, &state, previous))
+}
+
+fn skip(app: &AppHandle, state: &AppState, previous: bool) -> Result<PlaybackState> {
+    let mut queue = state.playback_queue.lock();
+    if let Some(playback) = queue.skip(state, previous)? {
+        app.emit("playback-changed", &playback)?;
+        Ok(playback)
+    } else {
+        Ok(state.audio.state())
+    }
 }
 
 #[tauri::command]
 pub fn toggle_pause(app: AppHandle, state: State<AppState>) -> CommandResult<PlaybackState> {
+    let _queue = state.playback_queue.lock();
     let playback = state.audio.toggle_pause();
     let _ = app.emit("playback-changed", &playback);
     Ok(playback)
 }
 #[tauri::command]
 pub fn stop_playback(app: AppHandle, state: State<AppState>) -> CommandResult<PlaybackState> {
+    let _queue = state.playback_queue.lock();
     let playback = state.audio.stop();
     let _ = app.emit("playback-changed", &playback);
     Ok(playback)
 }
 #[tauri::command]
 pub fn get_playback_state(state: State<AppState>) -> PlaybackState {
+    let _queue = state.playback_queue.lock();
     state.audio.state()
 }
 #[tauri::command]
@@ -197,6 +228,7 @@ pub fn seek_playback(
     position_ms: u64,
 ) -> CommandResult<PlaybackState> {
     command((|| {
+        let _queue = state.playback_queue.lock();
         let settings = state.settings.lock().data.settings.audio.clone();
         let playback = state.audio.seek(position_ms, &settings)?;
         app.emit("playback-changed", &playback)?;
@@ -213,6 +245,7 @@ pub fn set_output(
     transmit_volume: f32,
 ) -> CommandResult<OutputChange> {
     command((|| {
+        let _queue = state.playback_queue.lock();
         if !local_volume.is_finite() || !transmit_volume.is_finite() {
             bail!("El volumen no es válido");
         }
@@ -264,6 +297,7 @@ pub fn configure_audio(
     mut audio: AudioSettings,
 ) -> CommandResult<AppSettings> {
     command((|| {
+        let _queue = state.playback_queue.lock();
         if !(0.0..=1.0).contains(&audio.local_volume)
             || !(0.0..=1.0).contains(&audio.transmit_volume)
         {
@@ -343,8 +377,10 @@ pub fn set_shortcut(
             .map(|value| value.trim().to_owned())
             .filter(|value| !value.is_empty());
         shortcuts::validate_unique(&app, &target, accelerator.as_deref())?;
+        shortcuts::check_available(&app, accelerator.as_deref())?;
         {
             let mut store = state.settings.lock();
+            let previous = store.data.clone();
             if let Some(id) = target.strip_prefix("sound:") {
                 let sound = store
                     .data
@@ -364,7 +400,10 @@ pub fn set_shortcut(
                     store.data.settings.action_shortcuts.remove(action);
                 }
             }
-            store.save()?;
+            if let Err(error) = store.save() {
+                store.data = previous;
+                return Err(error);
+            }
         }
         shortcuts::register_all(&app)?;
         let settings = state.settings.lock().data.settings.clone();
@@ -375,6 +414,11 @@ pub fn set_shortcut(
         app.emit("library-changed", snapshot)?;
         Ok(settings)
     })())
+}
+
+#[tauri::command]
+pub fn set_shortcut_capture(app: AppHandle, active: bool) -> CommandResult<bool> {
+    command(shortcuts::set_capture(&app, active).map(|()| active))
 }
 
 #[tauri::command]
@@ -449,37 +493,27 @@ where
 }
 
 pub fn dispatch_shortcut(app: &AppHandle, target: &str) -> Result<()> {
+    let state = app.state::<AppState>();
     if let Some(id) = target.strip_prefix("sound:") {
-        play_by_id(app, id)?;
+        let mut queue = state.playback_queue.lock();
+        let playback = playback::play(&state, id)?;
+        queue.record_selection(id);
+        app.emit("playback-changed", playback)?;
         return Ok(());
     }
-    let state = app.state::<AppState>();
     match target.strip_prefix("action:") {
         Some("playPause") => {
+            let _queue = state.playback_queue.lock();
             let playback = state.audio.toggle_pause();
             app.emit("playback-changed", playback)?;
         }
         Some("stop") => {
+            let _queue = state.playback_queue.lock();
             let playback = state.audio.stop();
             app.emit("playback-changed", playback)?;
         }
         Some("next") | Some("previous") => {
-            let snapshot = state.library.snapshot();
-            if snapshot.sounds.is_empty() {
-                return Ok(());
-            }
-            let playback = state.audio.state();
-            let current = snapshot
-                .sounds
-                .iter()
-                .position(|sound| Some(sound.id.as_str()) == playback.sound_id.as_deref())
-                .unwrap_or(0);
-            let next = if target.ends_with("next") {
-                (current + 1) % snapshot.sounds.len()
-            } else {
-                (current + snapshot.sounds.len() - 1) % snapshot.sounds.len()
-            };
-            play_by_id(app, &snapshot.sounds[next].id)?;
+            skip(app, &state, target.ends_with("previous"))?;
         }
         _ => bail!("Acción de atajo desconocida"),
     }
