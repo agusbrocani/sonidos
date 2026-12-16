@@ -25,31 +25,55 @@ Si ya tenés el chat configurado, Sonidos intenta reabrirlo al iniciar. La entra
 
 Los volúmenes **Yo** y **Chat** ajustan el MP3 por separado. La voz del micrófono queda fuera de la escucha local y sigue pasando al chat al pausar o detener el MP3. Para desconectar el chat por completo, elegí **Usar solo salida local** en **Configurar audio**.
 
+## Biblioteca y reproducción
+
+- Un clic selecciona un sonido y un doble clic lo reproduce. El botón de la fila también permite pausarlo y reanudarlo.
+- Hacé clic en **Nombre**, **Categoría** o **Duración** para alternar entre orden ascendente, descendente y el orden original del directorio. El orden de la tabla y los filtros determinan qué sonidos recorre el reproductor en modo normal.
+- **Reproducción aleatoria** mezcla los sonidos visibles. Recorre todos antes de repetir y prepara una nueva mezcla al finalizar cada vuelta. En ambos modos, la reproducción continúa al terminar el último sonido.
+- Para asignar un atajo, elegí **Asignar** en la fila o **Atajo** en el menú de los tres puntos. Presioná la combinación y guardala. **Esc** cancela.
+
 La app permite renombrar y mover sonidos dentro de la biblioteca. **Enviar a papelera** mueve los archivos al área privada de Sonidos. Podés restaurarlos si la ubicación original está libre. **Vaciar** los envía a la Papelera de reciclaje de Windows. La configuración guarda rutas, atajos y preferencias de audio en el directorio de datos local de la app. Sonidos trabaja con tus archivos en el equipo y no trae una biblioteca de sonidos.
 
 ## Desarrollo en Windows
 
+### Requisitos
+
 - Windows 10 22H2 o Windows 11 y [WebView2 Evergreen Runtime](https://developer.microsoft.com/microsoft-edge/webview2/).
 - [Node.js](https://nodejs.org/en/download) 22.12 o posterior de la rama 22, o una rama LTS posterior, con npm.
 - [Rust estable](https://www.rust-lang.org/tools/install) para MSVC. El manifiesto declara Rust 1.94 como mínimo y las dependencias se instalan desde el lockfile.
-- [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) con **Desarrollo de escritorio con C++**, MSVC y el SDK de Windows. Si la consola no encuentra `link.exe`, usá la consola de desarrollador de Visual Studio.
+- [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) con **Desarrollo de escritorio con C++**, MSVC y el SDK de Windows.
+
+### Ejecutar desde el código
+
+Cloná el repositorio y abrí **Developer PowerShell for VS** en la raíz del proyecto, donde están `package.json` y `src-tauri/`. Si ya tenés una instancia de Sonidos abierta, cerrala antes de iniciar la versión de desarrollo.
 
 ```powershell
 npm ci
 npm run tauri dev
 ```
 
-Para verificar el proyecto y compilar un instalador NSIS x64 desde Windows x64:
+El comando levanta Vite en el puerto `1420` y abre la ventana de escritorio. El puerto debe estar libre. Para probar el sonido local basta con elegir un directorio con MP3 y dejar el destino en **Solo yo**.
+
+### Verificar el proyecto
 
 ```powershell
 npm run check
 npm run build
 cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
 cargo test --manifest-path src-tauri/Cargo.toml --locked
+```
+
+Las pruebas normales no cambian la entrada de Windows. Las dos pruebas de audio que requieren VB-CABLE están marcadas como ignoradas. Una de ellas cambia temporalmente la entrada predeterminada y comprueba su restauración.
+
+### Generar el instalador
+
+Desde Windows x64 y con las dependencias instaladas, ejecutá este comando.
+
+```powershell
 npx --no-install tauri build --bundles nsis
 ```
 
-El instalador se genera en `src-tauri/target/release/bundle/nsis/`. Las pruebas normales no cambian la entrada de Windows. Las dos pruebas de audio que requieren VB-CABLE están marcadas como ignoradas. Una de ellas cambia temporalmente la entrada predeterminada y comprueba su restauración.
+El instalador se genera en `src-tauri/target/release/bundle/nsis/`. Si el empaquetado falla porque `makensis` no encuentra `zlib-x86-unicode`, usá `Get-Command makensis -All` para comprobar qué versión de NSIS está tomando la consola. Podés priorizar en `PATH` la distribución de NSIS que Tauri guarda en `src-tauri/target/.tauri/`.
 
 `src/` contiene la interfaz React y la comunicación con Tauri. `src-tauri/` contiene el motor Rust, la integración con Windows, los iconos y la configuración del instalador. Conservá `package-lock.json` y `src-tauri/Cargo.lock` para reproducir las dependencias.
 
