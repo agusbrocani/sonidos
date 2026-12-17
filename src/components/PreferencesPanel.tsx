@@ -1,0 +1,58 @@
+import type { ActionName, AppSettings } from "../types";
+import { Icon } from "./Icon";
+import { Modal } from "./Modal";
+
+const actions = [
+  { id: "previous", label: "Anterior", icon: "previous" },
+  { id: "playPause", label: "Reproducir o pausar", icon: "play" },
+  { id: "stop", label: "Detener", icon: "stop" },
+  { id: "next", label: "Siguiente", icon: "next" },
+  { id: "shuffle", label: "Reproducción aleatoria", icon: "shuffle" },
+  { id: "configureAudio", label: "Configurar audio", icon: "settings" },
+] as const;
+
+export function PreferencesPanel({ settings, error, onClose, onStartMinimized, onShortcutsEnabled, onEditShortcut }: {
+  settings: AppSettings;
+  error?: string;
+  onClose: () => void;
+  onStartMinimized: (enabled: boolean) => void;
+  onShortcutsEnabled: (enabled: boolean) => void;
+  onEditShortcut: (action: ActionName, label: string, shortcut?: string) => void;
+}) {
+  return (
+    <Modal className="preferences-panel" aria-labelledby="preferences-title" onDismiss={onClose}>
+      <header>
+        <h2 id="preferences-title">Preferencias</h2>
+        <button type="button" onClick={onClose} aria-label="Cerrar preferencias">×</button>
+      </header>
+      <div className="audio-setup">
+        <section className="audio-card">
+          <h3>Inicio</h3>
+          <label className="preference-toggle">
+            <span>Iniciar minimizada</span>
+            <input type="checkbox" checked={settings.startMinimized} onChange={(event) => onStartMinimized(event.target.checked)} />
+          </label>
+        </section>
+        <section className="audio-card">
+          <h3>Atajos del reproductor</h3>
+          <label className="preference-toggle">
+            <span>Atajos globales</span>
+            <input type="checkbox" checked={settings.shortcutsEnabled} onChange={(event) => onShortcutsEnabled(event.target.checked)} />
+          </label>
+          <ul className="shortcut-list">
+            {actions.map(({ id, label, icon }) => {
+              const shortcut = settings.actionShortcuts[id];
+              return <li key={id}>
+                <span><Icon name={icon} />{label}</span>
+                {shortcut && <kbd>{shortcut}</kbd>}
+                <button type="button" className="secondary" aria-label={(shortcut ? "Editar atajo de " : "Asignar atajo a ") + label}
+                  onClick={() => onEditShortcut(id, label, shortcut)}>{shortcut ? "Editar" : "Asignar"}</button>
+              </li>;
+            })}
+          </ul>
+        </section>
+        {error && <p className="field-error" role="alert">{error}</p>}
+      </div>
+    </Modal>
+  );
+}

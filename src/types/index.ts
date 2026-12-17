@@ -1,6 +1,6 @@
 export type OutputMode = "soloYo" | "soloOtros" | "todos";
 export type PlaybackStatus = "detenido" | "reproduciendo" | "pausado";
-export type ActionName = "playPause" | "stop" | "previous" | "next";
+export type ActionName = "playPause" | "stop" | "previous" | "next" | "shuffle" | "configureAudio";
 
 export interface Sound {
   id: string;
@@ -55,6 +55,7 @@ export interface AppSettings {
   root?: string;
   audio: AudioSettings;
   shortcutsEnabled: boolean;
+  startMinimized: boolean;
   actionShortcuts: Partial<Record<ActionName, string>>;
 }
 

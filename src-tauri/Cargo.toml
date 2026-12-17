@@ -1,6 +1,6 @@
 [package]
 name = "sonidos"
-version = "0.1.0"
+version = "0.2.0"
 description = "Soundboard local para Windows"
 authors = ["Sonidos contributors"]
 edition = "2024"
@@ -33,6 +33,6 @@ uuid = { version = "1", features = ["v4", "serde"] }
 walkdir = "2"
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62", features = ["Win32_Media_Audio", "Win32_System_Com"] }
+windows = { version = "0.62", features = ["Win32_Media_Audio", "Win32_System_Com", "Win32_System_Ole", "Win32_System_Variant", "Win32_UI_Shell", "Win32_UI_Shell_Common"] }
 windows-core = "0.62"
 windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }

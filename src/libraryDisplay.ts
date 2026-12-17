@@ -11,6 +11,10 @@ export function displayPath(path: string) {
   return path.replace(/^\\\\\?\\UNC\\/i, "\\\\").replace(/^\\\\\?\\/, "").replaceAll("\\", "/");
 }
 
+export function displayWarning(message: string) {
+  return message.replace(/\\\\\?\\UNC\\/gi, "//").replace(/\\\\\?\\/g, "").replaceAll("\\", "/");
+}
+
 export function nameError(name: string, maxLength = 255) {
   if (/^\p{White_Space}*$/u.test(name)) return "Ingresá un nombre.";
   if (name.length > maxLength) return `Usá hasta ${maxLength} caracteres.`;
@@ -28,5 +32,6 @@ export function sortSounds(sounds: Sound[], sort: SoundSort) {
     return collator.compare(a.name, b.name);
   };
   const direction = sort.direction === "ascending" ? 1 : -1;
-  return [...sounds].sort((a, b) => direction * compare(a, b));
+  return [...sounds].sort((a, b) =>
+    direction * compare(a, b) || collator.compare(a.relativePath, b.relativePath) || a.id.localeCompare(b.id));
 }

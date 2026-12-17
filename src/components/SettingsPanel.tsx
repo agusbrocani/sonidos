@@ -12,11 +12,10 @@ interface Props {
   onInstallCable: () => Promise<AudioDevices | undefined>;
   onSaveAudio: (audio: AudioSettings) => Promise<boolean>;
   onOpenCableDownload: () => void;
-  onShortcutsEnabled: (enabled: boolean) => void;
 }
 
 export function SettingsPanel({
-  devices, settings, playback, requestedMode, error, onClose, onRefresh, onInstallCable, onSaveAudio, onOpenCableDownload, onShortcutsEnabled,
+  devices, settings, playback, requestedMode, error, onClose, onRefresh, onInstallCable, onSaveAudio, onOpenCableDownload,
 }: Props) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [localDevice, setLocalDevice] = useState(settings.audio.localOutputDevice ?? "");
@@ -148,10 +147,6 @@ export function SettingsPanel({
             </>
           )}
         </section>
-        <details className="audio-shortcuts">
-          <summary>Atajos</summary>
-          <label className="toggle-row"><span>Atajos globales</span><input type="checkbox" checked={settings.shortcutsEnabled} onChange={(event) => onShortcutsEnabled(event.target.checked)} /></label>
-        </details>
         {message && <p className="setup-feedback" role="status">{message}</p>}
         {error && <p className="setup-error" role="alert">{error}</p>}
       </div>

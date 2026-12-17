@@ -123,8 +123,8 @@ function pressedModifiers(event: KeyboardEvent<HTMLButtonElement>) {
   return keys;
 }
 
-export function ShortcutDialog({ sound, onClose, onSave }: { sound: Sound; onClose: () => void; onSave: Save }) {
-  const [value, setValue] = useState(sound.shortcut ?? "");
+export function ShortcutDialog({ label, shortcut, onClose, onSave }: { label: string; shortcut?: string; onClose: () => void; onSave: Save }) {
+  const [value, setValue] = useState(shortcut ?? "");
   const [preview, setPreview] = useState<string[]>();
   const [captureError, setCaptureError] = useState<string>();
   const keys = preview ?? (value ? value.split("+") : []);
@@ -149,9 +149,9 @@ export function ShortcutDialog({ sound, onClose, onSave }: { sound: Sound; onClo
   }
 
   return (
-    <Editor title="Asignar atajo" hint={sound.name} submitLabel="Guardar" value={value}
-      invalid={!value || value === sound.shortcut || Boolean(preview)} onClose={onClose} onSave={onSave}
-      extra={sound.shortcut ? (save, busy) => (
+    <Editor title={shortcut ? "Editar atajo" : "Asignar atajo"} hint={label} submitLabel="Guardar" value={value}
+      invalid={!value || value === shortcut || Boolean(preview) || Boolean(captureError)} onClose={onClose} onSave={onSave}
+      extra={shortcut ? (save, busy) => (
         <button type="button" className="text-button remove-shortcut" disabled={busy} onClick={() => void save("")}>Quitar atajo</button>
       ) : undefined}>
       {(error, busy) => (

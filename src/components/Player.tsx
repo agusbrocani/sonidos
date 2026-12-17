@@ -16,10 +16,17 @@ interface Props {
   onPrevious: () => void;
   onNext: () => void;
   onSeek: (position: number) => void;
-  onOutput: (mode: OutputMode, local: number, transmit: number) => void;
+  onOutput: (mode: OutputMode) => void;
+  localVolume: number;
+  transmitVolume: number;
+  linkedVolumes: boolean;
+  onVolume: (channel: "localVolume" | "transmitVolume", value: number) => void;
+  onVolumeCommit: () => void;
+  onLinkVolumes: () => void;
 }
 
-export function Player({ state, audioStatus, connectingAudio, canPlay, shuffle, settingShuffle, onShuffle, onConfigureAudio, onToggle, onStop, onPrevious, onNext, onSeek, onOutput }: Props) {
+export function Player({ state, audioStatus, connectingAudio, canPlay, shuffle, settingShuffle, onShuffle, onConfigureAudio, onToggle, onStop,
+  onPrevious, onNext, onSeek, onOutput, localVolume, transmitVolume, linkedVolumes, onVolume, onVolumeCommit, onLinkVolumes }: Props) {
   const active = state.status !== "detenido";
   const playing = state.status === "reproduciendo";
   const toggleLabel = playing ? "Pausar" : active ? "Reanudar" : "Reproducir";
@@ -58,18 +65,26 @@ export function Player({ state, audioStatus, connectingAudio, canPlay, shuffle, 
           <span aria-live="polite" className={state.virtualOutputActive ? "route-status ready" : "route-status"}>{connectingAudio ? "Conectando…" : audioStatus}</span>
         </button>
         <label>Destino
-          <select disabled={connectingAudio} value={state.outputMode} onChange={(event) => onOutput(event.target.value as OutputMode, state.localVolume, state.transmitVolume)}>
+          <select disabled={connectingAudio} value={state.outputMode} onChange={(event) => onOutput(event.target.value as OutputMode)}>
             <option value="soloYo">Solo yo</option>
             <option value="soloOtros">Solo los demás</option>
             <option value="todos">Todos</option>
           </select>
         </label>
-        <label title="Volumen de escucha local">Yo
-          <input type="range" min="0" max="1" step="0.01" value={state.localVolume} disabled={connectingAudio} onChange={(e) => onOutput(state.outputMode, Number(e.target.value), state.transmitVolume)} />
-        </label>
-        <label title="Volumen enviado al dispositivo virtual">Chat
-          <input type="range" min="0" max="1" step="0.01" value={state.transmitVolume} disabled={connectingAudio || !state.virtualOutputActive} onChange={(e) => onOutput(state.outputMode, state.localVolume, Number(e.target.value))} />
-        </label>
+        <div className="volume-controls">
+          <label title="Volumen de escucha local">Yo
+            <input type="range" min="0" max="1" step="0.01" value={localVolume} disabled={connectingAudio}
+              onChange={(event) => onVolume("localVolume", Number(event.target.value))}
+              onPointerUp={onVolumeCommit} onBlur={onVolumeCommit} />
+          </label>
+          <label title="Volumen enviado a los demás">Otros
+            <input type="range" min="0" max="1" step="0.01" value={transmitVolume} disabled={connectingAudio || !state.virtualOutputActive}
+              onChange={(event) => onVolume("transmitVolume", Number(event.target.value))}
+              onPointerUp={onVolumeCommit} onBlur={onVolumeCommit} />
+          </label>
+          <button type="button" className="icon-button volume-link" aria-label="Vincular volúmenes" aria-pressed={linkedVolumes}
+            title={linkedVolumes ? "Desvincular volúmenes" : "Vincular volúmenes"} onClick={onLinkVolumes}><Icon name="linked" size={15} /></button>
+        </div>
       </div>
     </footer>
   );

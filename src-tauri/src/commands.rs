@@ -175,12 +175,24 @@ pub fn set_playback_queue(state: State<AppState>, sound_ids: Vec<String>) {
 }
 
 #[tauri::command]
-pub fn set_shuffle(state: State<AppState>, sound_ids: Vec<String>, enabled: bool) -> bool {
+pub fn set_shuffle(
+    app: AppHandle,
+    state: State<AppState>,
+    sound_ids: Vec<String>,
+) -> CommandResult<()> {
+    command(toggle_shuffle(&app, &state, Some(sound_ids)))
+}
+
+fn toggle_shuffle(app: &AppHandle, state: &AppState, sound_ids: Option<Vec<String>>) -> Result<()> {
     let mut queue = state.playback_queue.lock();
     let current = state.audio.current_sound_id();
-    queue.replace(sound_ids, current.as_deref());
+    if let Some(sound_ids) = sound_ids {
+        queue.replace(sound_ids, current.as_deref());
+    }
+    let enabled = !queue.shuffle_enabled();
     queue.set_shuffle(enabled, current.as_deref());
-    enabled
+    app.emit("shuffle-changed", enabled)?;
+    Ok(())
 }
 
 #[tauri::command]
@@ -241,18 +253,11 @@ pub fn set_output(
     app: AppHandle,
     state: State<AppState>,
     output_mode: OutputMode,
-    local_volume: f32,
-    transmit_volume: f32,
 ) -> CommandResult<OutputChange> {
     command((|| {
         let _queue = state.playback_queue.lock();
-        if !local_volume.is_finite() || !transmit_volume.is_finite() {
-            bail!("El volumen no es válido");
-        }
         let mut audio = state.settings.lock().data.settings.audio.clone();
         audio.output_mode = output_mode;
-        audio.local_volume = local_volume.clamp(0.0, 1.0);
-        audio.transmit_volume = transmit_volume.clamp(0.0, 1.0);
 
         let playback =
             if audio.output_mode != OutputMode::SoloYo && !state.audio.has_virtual_output() {
@@ -282,6 +287,30 @@ pub fn set_output(
         }
         app.emit("playback-changed", &playback)?;
         Ok(OutputChange::Applied { audio, playback })
+    })())
+}
+
+#[tauri::command]
+pub fn set_volumes(
+    state: State<AppState>,
+    local_volume: f32,
+    transmit_volume: f32,
+    persist: bool,
+) -> CommandResult<PlaybackState> {
+    command((|| {
+        if !(0.0..=1.0).contains(&local_volume) || !(0.0..=1.0).contains(&transmit_volume) {
+            bail!("Los volúmenes deben estar entre 0 y 1");
+        }
+        let _queue = state.playback_queue.lock();
+        let mut store = state.settings.lock();
+        store.data.settings.audio.local_volume = local_volume;
+        store.data.settings.audio.transmit_volume = transmit_volume;
+        let mode = store.data.settings.audio.output_mode.clone();
+        let playback = state.audio.set_output(mode, local_volume, transmit_volume);
+        if persist {
+            store.save()?;
+        }
+        Ok(playback)
     })())
 }
 
@@ -370,7 +399,12 @@ pub fn set_shortcut(
     accelerator: Option<String>,
 ) -> CommandResult<AppSettings> {
     command((|| {
-        if !target.starts_with("sound:") && !target.starts_with("action:") {
+        if !target.starts_with("sound:")
+            && !matches!(
+                target.strip_prefix("action:"),
+                Some("playPause" | "stop" | "previous" | "next" | "shuffle" | "configureAudio")
+            )
+        {
             bail!("Destino de atajo inválido");
         }
         let accelerator = accelerator
@@ -407,11 +441,13 @@ pub fn set_shortcut(
         }
         shortcuts::register_all(&app)?;
         let settings = state.settings.lock().data.settings.clone();
-        let snapshot = {
-            let mut store = state.settings.lock();
-            state.library.scan(&mut store)?
-        };
-        app.emit("library-changed", snapshot)?;
+        if target.starts_with("sound:") {
+            let snapshot = {
+                let mut store = state.settings.lock();
+                state.library.scan(&mut store)?
+            };
+            app.emit("library-changed", snapshot)?;
+        }
         Ok(settings)
     })())
 }
@@ -435,6 +471,19 @@ pub fn set_shortcuts_enabled(
         }
         shortcuts::register_all(&app)?;
         Ok(state.settings.lock().data.settings.clone())
+    })())
+}
+
+#[tauri::command]
+pub fn set_start_minimized(state: State<AppState>, enabled: bool) -> CommandResult<AppSettings> {
+    command((|| {
+        let mut store = state.settings.lock();
+        let previous = std::mem::replace(&mut store.data.settings.start_minimized, enabled);
+        if let Err(error) = store.save() {
+            store.data.settings.start_minimized = previous;
+            return Err(error);
+        }
+        Ok(store.data.settings.clone())
     })())
 }
 
@@ -503,8 +552,14 @@ pub fn dispatch_shortcut(app: &AppHandle, target: &str) -> Result<()> {
     }
     match target.strip_prefix("action:") {
         Some("playPause") => {
-            let _queue = state.playback_queue.lock();
-            let playback = state.audio.toggle_pause();
+            let mut queue = state.playback_queue.lock();
+            let playback = if state.audio.current_sound_id().is_some() {
+                state.audio.toggle_pause()
+            } else if let Some(playback) = queue.skip(&state, false)? {
+                playback
+            } else {
+                return Ok(());
+            };
             app.emit("playback-changed", playback)?;
         }
         Some("stop") => {
@@ -514,6 +569,11 @@ pub fn dispatch_shortcut(app: &AppHandle, target: &str) -> Result<()> {
         }
         Some("next") | Some("previous") => {
             skip(app, &state, target.ends_with("previous"))?;
+        }
+        Some("shuffle") => toggle_shuffle(app, &state, None)?,
+        Some("configureAudio") => {
+            crate::show_window(app);
+            app.emit("configure-audio-requested", ())?;
         }
         _ => bail!("Acción de atajo desconocida"),
     }

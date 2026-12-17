@@ -1,4 +1,6 @@
-use crate::{AppState, library::LibraryManager, models::LibrarySnapshot, settings::SettingsStore};
+use crate::{
+    AppState, explorer, library::LibraryManager, models::LibrarySnapshot, settings::SettingsStore,
+};
 use anyhow::{Context, Result};
 use notify_debouncer_mini::{new_debouncer, notify::RecursiveMode};
 use std::{
@@ -12,6 +14,7 @@ use tauri::{AppHandle, Emitter, Manager};
 const RECHECK_INTERVAL: Duration = Duration::from_secs(3);
 
 pub fn start(app: AppHandle, root: PathBuf) -> Result<()> {
+    let root = root.canonicalize().unwrap_or(root);
     let token = {
         let state = app.state::<AppState>();
         state.watcher_generation.fetch_add(1, Ordering::SeqCst) + 1
@@ -35,19 +38,31 @@ pub fn start(app: AppHandle, root: PathBuf) -> Result<()> {
                 }
             };
             let mut next_check = Instant::now() + RECHECK_INTERVAL;
+            let mut next_explorer_check = Instant::now();
             loop {
                 let state = app.state::<AppState>();
                 if state.watcher_generation.load(Ordering::SeqCst) != token {
                     break;
                 }
                 let event = rx.recv_timeout(Duration::from_millis(500));
-                if event.is_err() && Instant::now() < next_check {
+                let now = Instant::now();
+                let observed = if now >= next_explorer_check {
+                    next_explorer_check = now + Duration::from_millis(750);
+                    explorer::folder_orders(&root)
+                } else {
+                    explorer::FolderOrders::new()
+                };
+                if event.is_err() && observed.is_empty() && now < next_check {
                     continue;
                 }
                 let result = {
                     let mut store = state.settings.lock();
                     if state.watcher_generation.load(Ordering::SeqCst) != token {
                         break;
+                    }
+                    let reordered = state.library.observe_explorer_orders(&root, observed);
+                    if event.is_err() && !reordered && now < next_check {
+                        continue;
                     }
                     reconcile(&state.library, &mut store)
                 };
@@ -79,6 +94,31 @@ mod tests {
     use super::*;
     use crate::library::write_test_mp3;
     use std::fs;
+
+    #[test]
+    fn changing_explorer_order_publishes_a_snapshot_without_file_changes() {
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path().join("Temas");
+        fs::create_dir(&root).unwrap();
+        write_test_mp3(&root.join("primero.mp3"));
+        write_test_mp3(&root.join("segundo.mp3"));
+        let root = root.canonicalize().unwrap();
+        let mut store = SettingsStore::load(&scratch.path().join("settings")).unwrap();
+        store.data.settings.root = Some(root.to_string_lossy().into_owned());
+        let library = LibraryManager::default();
+        library.observe_explorer_orders(
+            &root,
+            [("".into(), vec!["primero.mp3".into(), "segundo.mp3".into()])].into(),
+        );
+        let before = library.scan(&mut store).unwrap();
+        let descending = [("".into(), vec!["segundo.mp3".into(), "primero.mp3".into()])].into();
+        assert!(library.observe_explorer_orders(&root, descending));
+        let after = reconcile(&library, &mut store).unwrap().unwrap();
+        assert_eq!(before.sounds[0], after.sounds[1]);
+        assert_eq!(before.sounds[1], after.sounds[0]);
+        assert!(!library.observe_explorer_orders(&root, Default::default()));
+        assert!(reconcile(&library, &mut store).unwrap().is_none());
+    }
 
     #[test]
     fn reconciliation_detects_external_move_and_directory_removal_without_an_event() {

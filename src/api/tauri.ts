@@ -34,14 +34,15 @@ export const api = {
     invoke<LibrarySnapshot>("rename_sound", { soundId, name }),
   play: (soundId: string, toggleExisting = false) => invoke<PlaybackState>("play_sound", { soundId, toggleExisting }),
   setPlaybackQueue: (soundIds: string[]) => invoke<void>("set_playback_queue", { soundIds }),
-  setShuffle: (soundIds: string[], enabled: boolean) => invoke<boolean>("set_shuffle", { soundIds, enabled }),
+  toggleShuffle: (soundIds: string[]) => invoke<void>("set_shuffle", { soundIds }),
   skip: (previous: boolean) => invoke<PlaybackState>("skip_playback", { previous }),
   togglePause: () => invoke<PlaybackState>("toggle_pause"),
   stop: () => invoke<PlaybackState>("stop_playback"),
   seek: (positionMs: number) => invoke<PlaybackState>("seek_playback", { positionMs }),
   playbackState: () => invoke<PlaybackState>("get_playback_state"),
-  setOutput: (outputMode: OutputMode, localVolume: number, transmitVolume: number) =>
-    invoke<OutputChange>("set_output", { outputMode, localVolume, transmitVolume }),
+  setOutput: (outputMode: OutputMode) => invoke<OutputChange>("set_output", { outputMode }),
+  setVolumes: (localVolume: number, transmitVolume: number, persist: boolean) =>
+    invoke<PlaybackState>("set_volumes", { localVolume, transmitVolume, persist }),
   devices: () => invoke<AudioDevices>("list_audio_devices"),
   installCable: () => invoke<AudioDevices>("install_vb_cable"),
   configureAudio: (audio: AudioSettings) => invoke<AppSettings>("configure_audio", { audio }),
@@ -51,6 +52,7 @@ export const api = {
   setShortcutCapture: (active: boolean) => invoke<boolean>("set_shortcut_capture", { active }),
   setShortcutsEnabled: (enabled: boolean) =>
     invoke<AppSettings>("set_shortcuts_enabled", { enabled }),
+  setStartMinimized: (enabled: boolean) => invoke<AppSettings>("set_start_minimized", { enabled }),
   trashSound: (soundId: string) => invoke<LibrarySnapshot>("trash_sound", { soundId }),
   restoreTrash: (entryId: string) => invoke<LibrarySnapshot>("restore_trash", { entryId }),
   emptyTrash: () => invoke<EmptyTrashResult>("empty_trash"),
@@ -61,11 +63,15 @@ export async function listenForBackend(
   onLibrary: (value: LibrarySnapshot) => void,
   onPlayback: (value: PlaybackState) => void,
   onError: (message: string) => void,
+  onShuffle: (enabled: boolean) => void,
+  onConfigureAudio: () => void,
 ): Promise<UnlistenFn> {
   const unlisteners = await Promise.all([
     listen<LibrarySnapshot>("library-changed", (event) => onLibrary(event.payload)),
     listen<PlaybackState>("playback-changed", (event) => onPlayback(event.payload)),
     listen<string>("backend-error", (event) => onError(event.payload)),
+    listen<boolean>("shuffle-changed", (event) => onShuffle(event.payload)),
+    listen("configure-audio-requested", onConfigureAudio),
   ]);
   return () => unlisteners.forEach((unlisten) => unlisten());
 }

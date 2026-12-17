@@ -6,7 +6,7 @@ Funciona como reproductor local sin controlador adicional. Para compartir un MP3
 
 ## Instalar en Windows
 
-Descargá `Sonidos_*_x64-setup.exe` de la sección **Assets** y ejecutalo en Windows 10 22H2 o Windows 11 de 64 bits. Incluye WebView2 y lo instala si falta en el equipo. La instalación puede hacerse sin conexión. [Versiones de Sonidos en GitHub](https://github.com/agusbrocani/sonidos/releases)
+Descargá `Sonidos_*_x64-setup.exe` de la sección **Assets** y ejecutalo en Windows 10 22H2 o Windows 11 de 64 bits. Incluye WebView2 y lo instala si falta en el equipo. La instalación puede hacerse sin conexión. [Última versión de Sonidos en GitHub](https://github.com/agusbrocani/sonidos/releases/latest)
 
 Si querés compartir sonidos en un chat de voz, elegí instalar **VB-CABLE** cuando el instalador lo ofrezca. El paquete ya está incluido. Aceptá el permiso de administrador, pulsá **Install Driver** y reiniciá Windows al terminar. También podés instalarlo después desde **Configurar audio** en Sonidos. VB-CABLE es donationware de VB-Audio. [Sitio oficial de VB-CABLE](https://vb-audio.com/Cable/)
 
@@ -29,14 +29,21 @@ Si ya tenés el chat configurado, Sonidos intenta reabrirlo al iniciar. La entra
 | **Solo los demás** | Sin escucha local del MP3 | Voz + MP3 |
 | **Todos** | MP3 | Voz + MP3 |
 
-Los volúmenes **Yo** y **Chat** ajustan el MP3 por separado. La voz del micrófono queda fuera de la escucha local y sigue pasando al chat al pausar o detener el MP3. Para desconectar el chat por completo, elegí **Usar solo salida local** en **Configurar audio**.
+Los volúmenes **Yo** y **Otros** ajustan el MP3 por separado. Activá **Vincular volúmenes** para igualarlos y mover ambos con cualquiera de las barras. La voz del micrófono queda fuera de la escucha local y sigue pasando al chat al pausar o detener el MP3. Para desconectar el chat por completo, elegí **Usar solo salida local** en **Configurar audio**.
 
 ## Biblioteca y reproducción
 
 - Un clic selecciona un sonido y un doble clic lo reproduce. El botón de la fila también permite pausarlo y reanudarlo.
 - Hacé clic en **Nombre**, **Categoría** o **Duración** para alternar entre orden ascendente, descendente y el orden original del directorio. El orden de la tabla y los filtros determinan qué sonidos recorre el reproductor en modo normal.
+- En el orden del directorio, Sonidos sigue el orden de la carpeta abierta en el Explorador de Windows y lo actualiza cuando cambiás **Ordenar por**. Antes de detectar esa vista, muestra los archivos en su orden de lectura. Si cerrás el Explorador, conserva el último orden que detectó durante la sesión.
+- Para intercambiar dos columnas, arrastrá un encabezado y soltalo sobre el otro. También podés usar las flechas del teclado cuando el encabezado tenga el foco. Arrastrá el borde derecho de un encabezado para ajustar su ancho. **Restablecer vista de sonidos** recupera las columnas originales y limpia la búsqueda y el ordenamiento. La categoría seleccionada se conserva.
+- Cerrá un aviso de la biblioteca con su botón **×**. Las rutas de los avisos usan `/` como separador.
 - **Reproducción aleatoria** mezcla los sonidos visibles. Recorre todos antes de repetir y prepara una nueva mezcla al finalizar cada vuelta. En ambos modos, la reproducción continúa al terminar el último sonido.
 - Para asignar un atajo, elegí **Asignar** en la fila o **Atajo** en el menú de los tres puntos. Presioná la combinación y guardala. **Esc** cancela.
+
+Podés cambiar entre modo claro y oscuro desde la cabecera. Sonidos recuerda el tema y la disposición de las columnas.
+
+En **Preferencias → Atajos del reproductor**, usá **Asignar** o **Editar**, presioná la combinación y guardala. Con **Atajos globales** activos, las combinaciones funcionan aunque la ventana esté minimizada. En **Preferencias → Inicio**, activá **Iniciar minimizada** para que la app se abra así la próxima vez.
 
 La app permite renombrar y mover sonidos dentro de la biblioteca. **Enviar a papelera** mueve los archivos al área privada de Sonidos. Podés restaurarlos si la ubicación original está libre. **Vaciar** los envía a la Papelera de reciclaje de Windows. La configuración guarda rutas, atajos y preferencias de audio en el directorio de datos local de la app. Sonidos trabaja con tus archivos en el equipo y no trae una biblioteca de sonidos.
 
@@ -71,6 +78,8 @@ cargo test --manifest-path src-tauri/Cargo.toml --locked
 
 Las pruebas normales no cambian la entrada de Windows. Las dos pruebas de audio que requieren VB-CABLE están marcadas como ignoradas. Una de ellas cambia temporalmente la entrada predeterminada y comprueba su restauración.
 
+Para verificar la integración con Windows, abrí en el Explorador el directorio de sonidos y cambiá su orden mientras Sonidos usa el orden del directorio. Probá también activar **Iniciar minimizada**, cerrar Sonidos y volver a abrirlo para usar un atajo de reproducción.
+
 ### Generar el instalador
 
 Desde Windows x64 y con las dependencias instaladas, ejecutá este comando.
@@ -80,6 +89,8 @@ npx --no-install tauri build --bundles nsis
 ```
 
 El instalador se genera en `src-tauri/target/release/bundle/nsis/`. Al empaquetar, Tauri descarga el instalador autónomo de WebView2 si hace falta. Si `makensis` no encuentra `zlib-x86-unicode`, usá `Get-Command makensis -All` para comprobar qué versión de NSIS está tomando la consola. Podés priorizar en `PATH` la distribución de NSIS que Tauri guarda en `src-tauri/target/.tauri/`.
+
+Para probar los cambios de tu copia local, cerrá Sonidos y ejecutá el instalador que acabás de generar. Después podés abrirlo desde el acceso directo de siempre.
 
 `src/` contiene la interfaz React y la comunicación con Tauri. `src-tauri/` contiene el motor Rust, la integración con Windows, los iconos y la configuración del instalador. Conservá `package-lock.json` y `src-tauri/Cargo.lock` para reproducir las dependencias.
 

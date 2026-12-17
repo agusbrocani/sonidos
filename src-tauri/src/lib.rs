@@ -2,6 +2,7 @@ mod audio;
 mod cable_setup;
 mod commands;
 mod default_audio;
+mod explorer;
 mod library;
 mod models;
 mod playback;
@@ -52,6 +53,7 @@ pub fn run() {
         .setup(|app| {
             let data_dir = app.path().app_local_data_dir()?;
             let store = SettingsStore::load(&data_dir)?;
+            let start_minimized = store.data.settings.start_minimized;
             let audio = AudioEngine::new(&store.data.settings.audio);
             if let Some(warning) = store.recovery_warning.as_deref() {
                 commands::emit_error(app.handle(), warning);
@@ -68,6 +70,24 @@ pub fn run() {
             });
             build_tray(app)?;
             playback::monitor(app.handle().clone())?;
+            if let Some(window) = app.get_webview_window("main") {
+                if start_minimized {
+                    #[cfg(windows)]
+                    unsafe {
+                        use windows_sys::Win32::UI::WindowsAndMessaging::{
+                            SW_SHOWMINNOACTIVE, ShowWindow,
+                        };
+                        ShowWindow(window.hwnd()?.0, SW_SHOWMINNOACTIVE);
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        window.show()?;
+                        window.minimize()?;
+                    }
+                } else {
+                    window.show()?;
+                }
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -89,6 +109,7 @@ pub fn run() {
             commands::get_playback_state,
             commands::seek_playback,
             commands::set_output,
+            commands::set_volumes,
             commands::list_audio_devices,
             commands::configure_audio,
             commands::open_vb_cable_download,
@@ -96,6 +117,7 @@ pub fn run() {
             commands::set_shortcut,
             commands::set_shortcut_capture,
             commands::set_shortcuts_enabled,
+            commands::set_start_minimized,
             commands::trash_sound,
             commands::restore_trash,
             commands::empty_trash,

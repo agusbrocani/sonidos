@@ -11,6 +11,10 @@ pub struct PlaybackQueue {
 }
 
 impl PlaybackQueue {
+    pub fn shuffle_enabled(&self) -> bool {
+        self.shuffled.is_some()
+    }
+
     pub fn replace(&mut self, mut visible: Vec<String>, current: Option<&str>) {
         let mut ids = HashSet::new();
         visible.retain(|id| ids.insert(id.clone()));

@@ -8,6 +8,8 @@ export function useSonidos() {
   const [categoryPath, setSelectedCategory] = useState("");
   const [query, setQuery] = useState("");
   const [sort, setSort] = useState<SoundSort>(null);
+  const [shuffle, setShuffle] = useState(false);
+  const [audioRequest, setAudioRequest] = useState(0);
   const [busy, setBusy] = useState(true);
   const [error, setError] = useState<string>();
   const latestLibrary = useRef<LibrarySnapshot | undefined>(undefined);
@@ -31,7 +33,8 @@ export function useSonidos() {
     let unlisten: (() => void) | undefined;
     void (async () => {
       try {
-        const unsubscribe = await listenForBackend(replaceLibrary, replacePlayback, setError);
+        const unsubscribe = await listenForBackend(replaceLibrary, replacePlayback, setError, setShuffle,
+          () => setAudioRequest((count) => count + 1));
         if (!mounted) {
           unsubscribe();
           return;
@@ -105,12 +108,16 @@ export function useSonidos() {
     busy,
     error,
     dismissError: () => setError(undefined),
+    reportError: setError,
+    shuffle,
+    audioRequest,
     selectedCategory,
     setSelectedCategory,
     query,
     setQuery,
     visibleSounds,
     sort,
+    clearTableFilters: () => { setSort(null); setQuery(""); },
     cycleSort: (field: SortField) => setSort((current) => {
       if (current?.field !== field) return { field, direction: "ascending" };
       return current.direction === "ascending" ? { field, direction: "descending" } : null;

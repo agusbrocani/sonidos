@@ -1,4 +1,5 @@
 use crate::{
+    explorer::FolderOrders,
     models::{Category, Fingerprint, LibrarySnapshot, Sound, SoundIndexRecord},
     settings::SettingsStore,
 };
@@ -22,9 +23,26 @@ use walkdir::WalkDir;
 #[derive(Default)]
 pub struct LibraryManager {
     snapshot: Mutex<LibrarySnapshot>,
+    explorer_orders: Mutex<Option<(PathBuf, FolderOrders)>>,
 }
 
 impl LibraryManager {
+    pub fn observe_explorer_orders(&self, root: &Path, observed: FolderOrders) -> bool {
+        let mut saved = self.explorer_orders.lock();
+        if !saved.as_ref().is_some_and(|(folder, _)| folder == root) {
+            *saved = Some((root.to_path_buf(), FolderOrders::new()));
+        }
+        let (_, saved) = saved.as_mut().unwrap();
+        let mut changed = false;
+        for (category, order) in observed {
+            if saved.get(&category) != Some(&order) {
+                saved.insert(category, order);
+                changed = true;
+            }
+        }
+        changed
+    }
+
     pub fn snapshot(&self) -> LibrarySnapshot {
         self.snapshot.lock().clone()
     }
@@ -172,6 +190,11 @@ impl LibraryManager {
                 fingerprint: item.fingerprint,
                 shortcut,
             });
+        }
+        if let Some((folder, orders)) = self.explorer_orders.lock().as_ref()
+            && folder == &root
+        {
+            apply_explorer_order(&mut sounds, orders);
         }
         let current_root_records: HashSet<String> = current_records
             .iter()
@@ -363,6 +386,40 @@ impl LibraryManager {
             *current = next;
         }
         current.clone()
+    }
+}
+
+fn apply_explorer_order(sounds: &mut [Sound], orders: &FolderOrders) {
+    let mut slots = HashMap::<String, Vec<usize>>::new();
+    for (index, sound) in sounds.iter().enumerate() {
+        let category = sound.category_path.to_lowercase();
+        if orders.contains_key(&category) {
+            slots.entry(category).or_default().push(index);
+        }
+    }
+    for (category, indices) in slots {
+        let ranks: HashMap<_, _> = orders[&category]
+            .iter()
+            .enumerate()
+            .map(|(rank, name)| (name.as_str(), rank))
+            .collect();
+        let mut listed = Vec::new();
+        for index in indices {
+            let name = sounds[index]
+                .relative_path
+                .rsplit('\\')
+                .next()
+                .unwrap_or_default()
+                .to_lowercase();
+            if let Some(&rank) = ranks.get(name.as_str()) {
+                listed.push((index, rank, sounds[index].clone()));
+            }
+        }
+        let indices: Vec<_> = listed.iter().map(|(index, _, _)| *index).collect();
+        listed.sort_by_key(|(_, rank, _)| *rank);
+        for (index, (_, _, sound)) in indices.into_iter().zip(listed) {
+            sounds[index] = sound;
+        }
     }
 }
 

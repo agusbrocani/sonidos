@@ -40,6 +40,7 @@ pub struct AppSettings {
     pub root: Option<String>,
     pub audio: AudioSettings,
     pub shortcuts_enabled: bool,
+    pub start_minimized: bool,
     pub action_shortcuts: BTreeMap<String, String>,
 }
 
@@ -53,6 +54,7 @@ impl Default for AppSettings {
             root: None,
             audio: AudioSettings::default(),
             shortcuts_enabled: true,
+            start_minimized: false,
             action_shortcuts,
         }
     }
