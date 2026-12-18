@@ -209,6 +209,10 @@ mod tests {
         let library = LibraryManager::default();
         let sound = root.join("sound.mp3");
         write_test_mp3(&sound);
+        let original = LibraryManager::default();
+        let initial = original.scan(&mut store).unwrap();
+        let id = &initial.sounds[0].id;
+        original.record_play(&mut store, id).unwrap();
         let lock = fs::OpenOptions::new()
             .read(true)
             .share_mode(0)
@@ -222,5 +226,11 @@ mod tests {
         drop(lock);
         let recovered = reconcile(&library, &mut store).unwrap().unwrap();
         assert_eq!(recovered.sounds.len(), 1);
+        assert_eq!(recovered.sounds[0].id, *id);
+        assert_eq!(recovered.sounds[0].stats.play_count, 1);
+        assert_eq!(
+            recovered.sounds[0].stats.added_at_ms,
+            initial.sounds[0].stats.added_at_ms
+        );
     }
 }

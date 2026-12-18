@@ -102,6 +102,8 @@ pub fn run() {
             commands::move_sound,
             commands::play_sound,
             commands::set_playback_queue,
+            commands::set_continuous_playback,
+            commands::set_repeat_current,
             commands::set_shuffle,
             commands::skip_playback,
             commands::toggle_pause,

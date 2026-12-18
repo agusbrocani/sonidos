@@ -34,18 +34,22 @@ Los volúmenes **Yo** y **Otros** ajustan el MP3 por separado. Activá **Vincula
 ## Biblioteca y reproducción
 
 - Un clic selecciona un sonido y un doble clic lo reproduce. El botón de la fila también permite pausarlo y reanudarlo.
-- Hacé clic en **Nombre**, **Categoría** o **Duración** para alternar entre orden ascendente, descendente y el orden original del directorio. El orden de la tabla y los filtros determinan qué sonidos recorre el reproductor en modo normal.
+- Hacé clic en **Nombre**, **Categoría** o **Duración** para alternar entre orden ascendente, descendente y el orden original del directorio. Para limpiar el filtro, hacé clic en **×** o presioná **Esc** con el foco en el buscador.
+- En **Preferencias → Columnas de la biblioteca** podés activar **Añadido a la lista** y **Reproducciones**. Las dos columnas empiezan ocultas y admiten el mismo ordenamiento que las demás. Para los MP3 existentes, la fecha corresponde al primer escaneo después de actualizar y el conteo empieza en cero. Sonidos suma una reproducción cada vez que inicia el sonido.
 - En el orden del directorio, Sonidos sigue el orden de la carpeta abierta en el Explorador de Windows y lo actualiza cuando cambiás **Ordenar por**. Antes de detectar esa vista, muestra los archivos en su orden de lectura. Si cerrás el Explorador, conserva el último orden que detectó durante la sesión.
-- Para intercambiar dos columnas, arrastrá un encabezado y soltalo sobre el otro. También podés usar las flechas del teclado cuando el encabezado tenga el foco. Arrastrá el borde derecho de un encabezado para ajustar su ancho. **Restablecer vista de sonidos** recupera las columnas originales y limpia la búsqueda y el ordenamiento. La categoría seleccionada se conserva.
+- Para intercambiar dos columnas, arrastrá un encabezado y soltalo sobre el otro. También podés usar las flechas del teclado cuando el encabezado tenga el foco. Arrastrá el separador entre dos encabezados para ajustar sus anchos o usá las flechas con el foco en el separador. **Restablecer vista de sonidos** recupera las columnas originales y limpia la búsqueda y el ordenamiento. La categoría seleccionada se conserva.
 - Cerrá un aviso de la biblioteca con su botón **×**. Las rutas de los avisos usan `/` como separador.
-- **Reproducción aleatoria** mezcla los sonidos visibles. Recorre todos antes de repetir y prepara una nueva mezcla al finalizar cada vuelta. En ambos modos, la reproducción continúa al terminar el último sonido.
+- **Continuar** recorre los sonidos visibles y vuelve a empezar al terminar la lista. **Reproducción aleatoria** mezcla esa lista y prepara una nueva mezcla luego de cada vuelta. Elegí **Solo este** para detener la reproducción al terminar el sonido actual.
+- El botón **Bucle de este tema** es el icono de dos flechas junto a **Reproducción aleatoria**. Al activarlo, el sonido actual se repite hasta que desactives el bucle o detengas la reproducción. Al desactivar el bucle, vuelve a aplicarse el modo de reproducción que habías elegido. El bucle empieza desactivado al abrir Sonidos.
 - Para asignar un atajo, elegí **Asignar** en la fila o **Atajo** en el menú de los tres puntos. Presioná la combinación y guardala. **Esc** cancela.
 
-Podés cambiar entre modo claro y oscuro desde la cabecera. Sonidos recuerda el tema y la disposición de las columnas.
+Podés cambiar entre modo claro y oscuro desde la cabecera. El cambio de tema tiene una transición breve y respeta la preferencia de movimiento reducido. Sonidos recuerda el tema y la disposición de las columnas.
 
 En **Preferencias → Atajos del reproductor**, usá **Asignar** o **Editar**, presioná la combinación y guardala. Con **Atajos globales** activos, las combinaciones funcionan aunque la ventana esté minimizada. En **Preferencias → Inicio**, activá **Iniciar minimizada** para que la app se abra así la próxima vez.
 
 La app permite renombrar y mover sonidos dentro de la biblioteca. **Enviar a papelera** mueve los archivos al área privada de Sonidos. Podés restaurarlos si la ubicación original está libre. **Vaciar** los envía a la Papelera de reciclaje de Windows. La configuración guarda rutas, atajos y preferencias de audio en el directorio de datos local de la app. Sonidos trabaja con tus archivos en el equipo y no trae una biblioteca de sonidos.
+
+El contador de **sonidos detectados** cuenta los archivos MP3 que Sonidos encontró. Para enviar una carpeta a la papelera de Sonidos, mové fuera de ella los enlaces y los archivos de otros formatos. Si Windows tiene la carpeta bloqueada, salí de ella en el Explorador, cerrá los archivos en uso y volvé a intentar. Sonidos detiene el MP3 activo si pertenece a la carpeta que estás moviendo.
 
 ## Desarrollo en Windows
 

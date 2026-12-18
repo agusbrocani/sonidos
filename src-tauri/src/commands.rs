@@ -42,10 +42,12 @@ pub fn bootstrap(app: AppHandle, state: State<AppState>) -> CommandResult<Bootst
         let devices = AudioEngineFacade::devices().unwrap_or_default();
         sync_default_input(&app, &state, &devices);
         let settings = state.settings.lock().data.settings.clone();
+        let repeat_current = state.playback_queue.lock().repeat_current;
         Ok(BootstrapData {
             library,
             settings,
             playback: state.audio.state(),
+            repeat_current,
             devices,
             trash: trash_entries,
         })
@@ -117,8 +119,13 @@ pub fn delete_category(
     state: State<AppState>,
     path: String,
 ) -> CommandResult<LibrarySnapshot> {
+    let _queue = state.playback_queue.lock();
     mutate_library(&app, &state, |manager, store| {
-        trash::move_category_to_trash(manager, store, &path)
+        trash::move_category_to_trash(manager, store, &path, |source| {
+            if state.audio.is_playing_in(source) {
+                let _ = app.emit("playback-changed", state.audio.stop());
+            }
+        })
     })
 }
 #[tauri::command]
@@ -158,7 +165,7 @@ pub fn play_sound(
         {
             state.audio.toggle_pause()
         } else {
-            let playback = playback::play(&state, &sound_id)?;
+            let playback = playback::play(&app, &state, &sound_id)?;
             queue.record_selection(&sound_id);
             playback
         };
@@ -172,6 +179,27 @@ pub fn set_playback_queue(state: State<AppState>, sound_ids: Vec<String>) {
     let mut queue = state.playback_queue.lock();
     let current = state.audio.current_sound_id();
     queue.replace(sound_ids, current.as_deref());
+}
+
+#[tauri::command]
+pub fn set_continuous_playback(state: State<AppState>, enabled: bool) -> CommandResult<bool> {
+    command((|| {
+        let _queue = state.playback_queue.lock();
+        let mut store = state.settings.lock();
+        let previous = store.data.settings.continuous_playback;
+        store.data.settings.continuous_playback = enabled;
+        if let Err(error) = store.save() {
+            store.data.settings.continuous_playback = previous;
+            return Err(error).context("No se pudo guardar el modo de reproducción");
+        }
+        Ok(enabled)
+    })())
+}
+
+#[tauri::command]
+pub fn set_repeat_current(state: State<AppState>, enabled: bool) -> bool {
+    state.playback_queue.lock().repeat_current = enabled;
+    enabled
 }
 
 #[tauri::command]
@@ -206,7 +234,7 @@ pub fn skip_playback(
 
 fn skip(app: &AppHandle, state: &AppState, previous: bool) -> Result<PlaybackState> {
     let mut queue = state.playback_queue.lock();
-    if let Some(playback) = queue.skip(state, previous)? {
+    if let Some(playback) = queue.skip(app, state, previous)? {
         app.emit("playback-changed", &playback)?;
         Ok(playback)
     } else {
@@ -545,7 +573,7 @@ pub fn dispatch_shortcut(app: &AppHandle, target: &str) -> Result<()> {
     let state = app.state::<AppState>();
     if let Some(id) = target.strip_prefix("sound:") {
         let mut queue = state.playback_queue.lock();
-        let playback = playback::play(&state, id)?;
+        let playback = playback::play(app, &state, id)?;
         queue.record_selection(id);
         app.emit("playback-changed", playback)?;
         return Ok(());
@@ -555,7 +583,7 @@ pub fn dispatch_shortcut(app: &AppHandle, target: &str) -> Result<()> {
             let mut queue = state.playback_queue.lock();
             let playback = if state.audio.current_sound_id().is_some() {
                 state.audio.toggle_pause()
-            } else if let Some(playback) = queue.skip(&state, false)? {
+            } else if let Some(playback) = queue.skip(app, &state, false)? {
                 playback
             } else {
                 return Ok(());

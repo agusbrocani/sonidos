@@ -1,4 +1,5 @@
 import type { ActionName, AppSettings } from "../types";
+import { columns, optionalColumns, type OptionalColumn } from "../tableLayout";
 import { Icon } from "./Icon";
 import { Modal } from "./Modal";
 
@@ -11,9 +12,11 @@ const actions = [
   { id: "configureAudio", label: "Configurar audio", icon: "settings" },
 ] as const;
 
-export function PreferencesPanel({ settings, error, onClose, onStartMinimized, onShortcutsEnabled, onEditShortcut }: {
+export function PreferencesPanel({ settings, error, visibleColumns, onColumnVisibility, onClose, onStartMinimized, onShortcutsEnabled, onEditShortcut }: {
   settings: AppSettings;
   error?: string;
+  visibleColumns: readonly OptionalColumn[];
+  onColumnVisibility: (column: OptionalColumn, visible: boolean) => void;
   onClose: () => void;
   onStartMinimized: (enabled: boolean) => void;
   onShortcutsEnabled: (enabled: boolean) => void;
@@ -32,6 +35,16 @@ export function PreferencesPanel({ settings, error, onClose, onStartMinimized, o
             <span>Iniciar minimizada</span>
             <input type="checkbox" checked={settings.startMinimized} onChange={(event) => onStartMinimized(event.target.checked)} />
           </label>
+        </section>
+        <section className="audio-card">
+          <h3>Columnas de la biblioteca</h3>
+          {optionalColumns.map((column) => (
+            <label className="preference-toggle" key={column}>
+              <span>{columns[column].label}</span>
+              <input type="checkbox" checked={visibleColumns.includes(column)}
+                onChange={(event) => onColumnVisibility(column, event.target.checked)} />
+            </label>
+          ))}
         </section>
         <section className="audio-card">
           <h3>Atajos del reproductor</h3>

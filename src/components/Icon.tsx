@@ -10,6 +10,8 @@ const paths = {
   next: <><path d="M18 5v14" /><path fill="currentColor" stroke="none" d="m6 5 10 7-10 7z" /></>,
   stop: <rect x="5" y="5" width="14" height="14" rx="2" fill="currentColor" stroke="none" />,
   shuffle: <><path d="M3 6h3c4 0 7 12 11 12h4m-4-4 4 4-4 4M3 18h3c1.2 0 2.4-1.2 3.5-3m4.8-6C15.2 7.2 16 6 17 6h4m-4-4 4 4-4 4" /></>,
+  repeat: <path d="M4 10V8a3 3 0 0 1 3-3h13m-3-3 3 3-3 3M20 14v2a3 3 0 0 1-3 3H4m3-3-3 3 3 3" />,
+  close: <path d="m6 6 12 12M18 6 6 18" />,
   more: <><circle cx="5" cy="12" r="1.5" fill="currentColor" stroke="none" /><circle cx="12" cy="12" r="1.5" fill="currentColor" stroke="none" /><circle cx="19" cy="12" r="1.5" fill="currentColor" stroke="none" /></>,
   reset: <><path d="M4 11a8 8 0 1 1 2 6m-2-6V5m0 6h6" /><path d="M12 8v8m4-7v6" /></>,
   sun: <><circle cx="12" cy="12" r="4" /><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5" /></>,

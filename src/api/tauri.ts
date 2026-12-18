@@ -34,6 +34,8 @@ export const api = {
     invoke<LibrarySnapshot>("rename_sound", { soundId, name }),
   play: (soundId: string, toggleExisting = false) => invoke<PlaybackState>("play_sound", { soundId, toggleExisting }),
   setPlaybackQueue: (soundIds: string[]) => invoke<void>("set_playback_queue", { soundIds }),
+  setContinuousPlayback: (enabled: boolean) => invoke<boolean>("set_continuous_playback", { enabled }),
+  setRepeatCurrent: (enabled: boolean) => invoke<boolean>("set_repeat_current", { enabled }),
   toggleShuffle: (soundIds: string[]) => invoke<void>("set_shuffle", { soundIds }),
   skip: (previous: boolean) => invoke<PlaybackState>("skip_playback", { previous }),
   togglePause: () => invoke<PlaybackState>("toggle_pause"),

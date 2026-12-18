@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from "react";
+import { flushSync } from "react-dom";
 import { api } from "./api/tauri";
 import { Icon } from "./components/Icon";
 import { ConfirmDialog, MoveDialog, NameDialog, ShortcutDialog } from "./components/LibraryDialogs";
@@ -12,19 +13,19 @@ import { TrashPanel } from "./components/TrashPanel";
 import { useSonidos } from "./hooks/useSonidos";
 import { usePreference } from "./hooks/usePreference";
 import { useVolumes } from "./hooks/useVolumes";
-import { displayPath } from "./libraryDisplay";
-import { defaultTableLayout, isTableLayout } from "./tableLayout";
+import { displayPath, type SoundSort } from "./libraryDisplay";
+import { defaultTableLayout, isTableLayout, type OptionalColumn } from "./tableLayout";
 import type { AppSettings, OutputMode, Sound } from "./types";
 
 type Editor = { kind: "category"; parent: string } | { kind: "rename" | "move"; sound: Sound }
   | { kind: "shortcut"; target: string; label: string; shortcut?: string };
-type Confirmation = { question: string; detail?: string; action: () => Promise<void> };
+type Confirmation = { question: string; detail?: string; confirmLabel?: string; action: () => Promise<void> };
 type Theme = "dark" | "light";
 const isTheme = (value: unknown): value is Theme => value === "dark" || value === "light";
 
 export default function App() {
   const state = useSonidos();
-  const { run, visibleSounds, setData, audioRequest } = state;
+  const { run, visibleSounds, setData, audioRequest, query, selectedCategory: categoryPath, sort } = state;
   const [panel, setPanel] = useState<"audio" | "preferences">();
   const [requestedMode, setRequestedMode] = useState<OutputMode>();
   const [connectingAudio, setConnectingAudio] = useState(false);
@@ -35,12 +36,17 @@ export default function App() {
   const [theme, setTheme] = usePreference<Theme>("sonidos.theme", "dark", isTheme);
   const [tableLayout, setTableLayout] = usePreference("sonidos.tableLayout", defaultTableLayout, isTableLayout);
   const [settingShuffle, setSettingShuffle] = useState(false);
+  const [settingContinuous, setSettingContinuous] = useState(false);
+  const [settingRepeat, setSettingRepeat] = useState(false);
   const [preferredSidebarWidth, setSidebarWidth] = useState(230);
   const [viewportWidth, setViewportWidth] = useState(window.innerWidth);
   const openingShortcut = useRef(false);
+  const searchInput = useRef<HTMLInputElement>(null);
+  const previousQueueView = useRef<{ ids: string[]; sort: SoundSort; categoryPath: string; query: string; root: string | null }>(undefined);
   const maxSidebarWidth = Math.max(minSidebarWidth, Math.min(420, Math.floor(viewportWidth * 0.4)));
   const sidebarWidth = Math.min(preferredSidebarWidth, maxSidebarWidth);
   const libraryReady = Boolean(state.data);
+  const root = state.data?.library.root ?? null;
   const volumes = useVolumes(state.data?.playback, state.replacePlayback, state.reportError);
 
   useLayoutEffect(() => { document.documentElement.dataset.theme = theme; }, [theme]);
@@ -62,8 +68,29 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (libraryReady) void run(() => api.setPlaybackQueue(visibleSounds.map((sound) => sound.id)));
-  }, [libraryReady, run, visibleSounds]);
+    if (!libraryReady) return;
+    const ids = visibleSounds.map((sound) => sound.id);
+    const previous = previousQueueView.current;
+    // Keep the circular order when playing a track changes its own sort position.
+    if (sort?.field === "playCount" && previous?.sort === sort && previous.root === root
+      && previous.categoryPath === categoryPath && previous.query === query && previous.ids.length === ids.length) {
+      const currentIds = new Set(ids);
+      if (previous.ids.every((id) => currentIds.has(id))) return;
+    }
+    previousQueueView.current = { ids, sort, categoryPath, query, root };
+    if (!previous || ids.length !== previous.ids.length || ids.some((id, index) => id !== previous.ids[index])) {
+      void run(() => api.setPlaybackQueue(ids));
+    }
+  }, [libraryReady, run, visibleSounds, sort, categoryPath, query, root]);
+
+  const changeTheme = () => {
+    const next = theme === "dark" ? "light" : "dark";
+    if (document.startViewTransition && !window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      document.startViewTransition(() => flushSync(() => setTheme(next)));
+    } else {
+      setTheme(next);
+    }
+  };
 
   if (state.busy) return <div className="splash"><span>S</span><p>Preparando Sonidos…</p></div>;
   if (!state.data) return <div className="fatal"><h1>No se pudo iniciar Sonidos</h1><p>{state.error || "Abrí Sonidos desde el menú Inicio."}</p></div>;
@@ -77,6 +104,33 @@ export default function App() {
     } finally {
       setSettingShuffle(false);
     }
+  };
+  const toggleContinuous = async () => {
+    setSettingContinuous(true);
+    try {
+      await run(() => api.setContinuousPlayback(!data.settings.continuousPlayback), (continuousPlayback) => {
+        setData((current) => current && { ...current, settings: { ...current.settings, continuousPlayback } });
+      });
+    } finally {
+      setSettingContinuous(false);
+    }
+  };
+  const toggleRepeat = async () => {
+    setSettingRepeat(true);
+    try {
+      await run(() => api.setRepeatCurrent(!data.repeatCurrent), (repeatCurrent) => {
+        setData((current) => current && { ...current, repeatCurrent });
+      });
+    } finally {
+      setSettingRepeat(false);
+    }
+  };
+  const setColumnVisibility = (column: OptionalColumn, visible: boolean) => {
+    setTableLayout((layout) => {
+      const current = layout.visibleOptional ?? [];
+      return { ...layout, visibleOptional: visible ? [...current, column] : current.filter((id) => id !== column) };
+    });
+    if (!visible && sort?.field === column) state.clearSort();
   };
   const configureShortcut = async (target: string, label: string, shortcut?: string) => {
     if (openingShortcut.current) return;
@@ -118,11 +172,16 @@ export default function App() {
   const selectedCategory = data.library.categories.find((category) => category.relativePath === state.selectedCategory);
   const heading = selectedCategory?.name ?? "Todos los sonidos";
   const count = visibleSounds.length;
+  const countLabel = query.trim()
+    ? (count === 1 ? "sonido visible" : "sonidos visibles")
+    : (count === 1 ? "sonido detectado" : "sonidos detectados");
   const selectedSound = visibleSounds.find((sound) => sound.id === selection);
   const trashCategory = () => {
     if (selectedCategory) setConfirmation({
       question: "¿Estás seguro de que querés enviar esta carpeta a la papelera?",
-      detail: displayPath(selectedCategory.relativePath) + " y sus sonidos se moverán a la papelera de Sonidos.",
+      detail: "Se moverá la carpeta «" + displayPath(selectedCategory.relativePath)
+        + "» con sus subcarpetas. El contador muestra solo los MP3 detectados. Si hay otros archivos o enlaces, movelos fuera de la carpeta antes de continuar.",
+      confirmLabel: "Enviar carpeta a papelera",
       action: async () => state.replaceLibrary(await api.trashCategory(selectedCategory.relativePath)),
     });
   };
@@ -168,15 +227,23 @@ export default function App() {
       />
       <main className="main-content">
         <header className="topbar">
-          <div className="topbar-title"><h1 className="truncate" title={heading}>{heading}</h1><p>{count === 1 ? "1 sonido detectado" : count + " sonidos detectados"}</p></div>
+          <div className="topbar-title"><h1 className="truncate" title={heading}>{heading}</h1>
+            <p>{count} {countLabel}</p>
+          </div>
           <div className="top-actions">
             {selectedCategory && <button className="category-trash" onClick={trashCategory} aria-label="Enviar carpeta a papelera" title="Enviar carpeta a papelera"><Icon name="trash" /><span>Enviar carpeta a papelera</span></button>}
-            <label className="search"><span aria-hidden="true">⌕</span><input aria-label="Buscar sonidos" value={state.query} onChange={(e) => state.setQuery(e.target.value)} placeholder="Buscar sonidos…" /></label>
+            <div className="search" role="search">
+              <span aria-hidden="true">⌕</span>
+              <input ref={searchInput} aria-label="Buscar sonidos" value={query} onChange={(event) => state.setQuery(event.target.value)}
+                onKeyDown={(event) => { if (event.key === "Escape" && query) state.setQuery(""); }} placeholder="Buscar sonidos…" />
+              {query && <button type="button" className="icon-button search-clear" aria-label="Limpiar búsqueda" title="Limpiar búsqueda"
+                onClick={() => { state.setQuery(""); searchInput.current?.focus(); }}><Icon name="close" size={13} /></button>}
+            </div>
             {data.library.root && <button type="button" className="icon-button" aria-label="Restablecer vista de sonidos" title="Restablecer columnas, orden y búsqueda"
               onClick={() => { setTableLayout(defaultTableLayout); state.clearTableFilters(); }}><Icon name="reset" /></button>}
             <button type="button" className="icon-button" aria-label={theme === "dark" ? "Cambiar a modo claro" : "Cambiar a modo oscuro"}
               title={theme === "dark" ? "Cambiar a modo claro" : "Cambiar a modo oscuro"}
-              onClick={() => setTheme(theme === "dark" ? "light" : "dark")}><Icon name={theme === "dark" ? "sun" : "moon"} /></button>
+              onClick={changeTheme}><Icon name={theme === "dark" ? "sun" : "moon"} /></button>
             <button type="button" className="icon-button" onClick={() => { state.dismissError(); setPanel("preferences"); }} title="Preferencias" aria-label="Preferencias"><Icon name="settings" /></button>
           </div>
         </header>
@@ -194,6 +261,8 @@ export default function App() {
       </main>
       <Player state={data.playback} audioStatus={audioStatus} connectingAudio={connectingAudio} canPlay={count > 0}
         shuffle={state.shuffle} settingShuffle={settingShuffle} onShuffle={toggleShuffle}
+        repeatCurrent={data.repeatCurrent} settingRepeat={settingRepeat} onRepeat={toggleRepeat}
+        continuous={data.settings.continuousPlayback} settingContinuous={settingContinuous} onContinuous={toggleContinuous}
         onConfigureAudio={() => openAudioSettings()} onToggle={togglePlayback}
         onStop={() => state.run(api.stop, state.replacePlayback)}
         onPrevious={() => playAt(true)} onNext={() => playAt(false)}
@@ -221,6 +290,7 @@ export default function App() {
         />
       )}
       {panel === "preferences" && <PreferencesPanel settings={data.settings} error={state.error}
+        visibleColumns={tableLayout.visibleOptional ?? []} onColumnVisibility={setColumnVisibility}
         onClose={() => setPanel(undefined)}
         onStartMinimized={(enabled) => run(() => api.setStartMinimized(enabled), replaceSettings)}
         onShortcutsEnabled={(enabled) => run(() => api.setShortcutsEnabled(enabled), replaceSettings)}
@@ -243,6 +313,7 @@ export default function App() {
           replaceSettings(await api.setShortcut(editor.target, shortcut));
         }} />}
       {confirmation && <ConfirmDialog question={confirmation.question} detail={confirmation.detail}
+        confirmLabel={confirmation.confirmLabel}
         onClose={() => setConfirmation(undefined)} onConfirm={confirmation.action} />}
       {state.error && !panel && !trashOpen && <div className="toast" role="alert"><span>{state.error}</span><button onClick={state.dismissError} aria-label="Cerrar aviso">×</button></div>}
     </div>

@@ -117,6 +117,7 @@ export function useSonidos() {
     setQuery,
     visibleSounds,
     sort,
+    clearSort: () => setSort(null),
     clearTableFilters: () => { setSort(null); setQuery(""); },
     cycleSort: (field: SortField) => setSort((current) => {
       if (current?.field !== field) return { field, direction: "ascending" };

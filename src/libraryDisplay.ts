@@ -1,6 +1,6 @@
 import type { Sound } from "./types";
 
-export type SortField = "name" | "category" | "duration";
+export type SortField = "name" | "category" | "duration" | "addedAt" | "playCount";
 export type SoundSort = { field: SortField; direction: "ascending" | "descending" } | null;
 
 const collator = new Intl.Collator("es", { sensitivity: "base", numeric: true });
@@ -28,6 +28,8 @@ export function sortSounds(sounds: Sound[], sort: SoundSort) {
   if (!sort) return sounds;
   const compare = (a: Sound, b: Sound) => {
     if (sort.field === "duration") return a.durationMs - b.durationMs;
+    if (sort.field === "addedAt") return (a.addedAtMs ?? 0) - (b.addedAtMs ?? 0);
+    if (sort.field === "playCount") return a.playCount - b.playCount;
     if (sort.field === "category") return collator.compare(a.categoryPath || "Raíz", b.categoryPath || "Raíz");
     return collator.compare(a.name, b.name);
   };

@@ -429,6 +429,13 @@ impl AudioEngine {
         self.current.lock().as_ref().map(|track| track.id.clone())
     }
 
+    pub fn is_playing_in(&self, folder: &Path) -> bool {
+        self.current
+            .lock()
+            .as_ref()
+            .is_some_and(|track| track.path.starts_with(folder))
+    }
+
     pub fn toggle_pause(&self) -> PlaybackState {
         let mut clock = self.clock.lock();
         match clock.status {

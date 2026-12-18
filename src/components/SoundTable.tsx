@@ -1,8 +1,11 @@
 import { useEffect, useLayoutEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import { displayPath, type SortField, type SoundSort } from "../libraryDisplay";
-import { columns, fitWidths, minimumTableWidth, resizeColumn, swapColumns, type Column, type ColumnWidths, type TableLayout } from "../tableLayout";
+import { columns, fitWidths, minimumTableWidth, resizeColumn, swapColumns, visibleColumns, type Column, type ColumnWidths, type TableLayout } from "../tableLayout";
 import type { PlaybackState, Sound } from "../types";
 import { Icon } from "./Icon";
+
+const dateFormat = new Intl.DateTimeFormat("es-AR", { dateStyle: "short" });
+const countFormat = new Intl.NumberFormat("es-AR");
 
 interface Props {
   sounds: Sound[];
@@ -28,14 +31,15 @@ function columnAtPointer(section: HTMLTableSectionElement, event: PointerEvent) 
 
 export function SoundTable({ sounds, playback, selectedId, sort, layout, onLayout, onSort, onSelect, onToggle, onPlay, onRename, onMove, onShortcut, onTrash }: Props) {
   const viewport = useRef<HTMLDivElement>(null);
-  const [width, setWidth] = useState(minimumTableWidth);
+  const [width, setWidth] = useState(0);
   const [dragged, setDragged] = useState<Column>();
   const [target, setTarget] = useState<Column>();
   const dragListeners = useRef<AbortController>(undefined);
   const suppressDragClick = useRef(false);
   const [resized, setResized] = useState<ColumnWidths>();
   const start = useRef<{ x: number; widths: ColumnWidths }>(undefined);
-  const widths = resized ?? fitWidths(width, layout.widths);
+  const order = visibleColumns(layout);
+  const widths = resized ?? fitWidths(width, order, layout.widths);
 
   useLayoutEffect(() => {
     const observer = new ResizeObserver(([entry]) => setWidth(entry.contentRect.width));
@@ -97,27 +101,28 @@ export function SoundTable({ sounds, playback, selectedId, sort, layout, onLayou
   return (
     <div className="sound-table-wrap" ref={viewport}
       onScroll={(event) => event.currentTarget.querySelector<HTMLDivElement>(".row-menu:popover-open")?.hidePopover()}>
-      {sounds.length ? <table className="sound-table" style={{ minWidth: minimumTableWidth }}>
-        <colgroup>{layout.order.map((column) => <col key={column} style={{ width: widths[column] }} />)}</colgroup>
+      {sounds.length ? <table className="sound-table" style={{ minWidth: minimumTableWidth(order) }}>
+        <colgroup>{order.map((column) => <col key={column} style={{ width: widths[column] }} />)}</colgroup>
         <thead onPointerDown={startColumnDrag}
           onClickCapture={(event) => {
             if (!suppressDragClick.current || event.detail === 0) return;
             suppressDragClick.current = false;
             event.stopPropagation();
           }}><tr>
-          {layout.order.map((column, index) => {
+          {order.map((column, index) => {
             const { label, min } = columns[column];
-            const field = column === "name" || column === "category" || column === "duration" ? column : undefined;
+            const field = column === "play" || column === "shortcut" || column === "actions" ? undefined : column;
             const direction = field && sort?.field === field ? sort.direction : undefined;
-            const neighbor = layout.order[index + 1] ?? layout.order[index - 1];
+            const neighbor = order[index + 1];
             return (
               <th scope="col" key={column} aria-label={label} aria-sort={direction} data-column={column}
+                title={column === "play" || column === "actions" ? label : undefined}
                 aria-keyshortcuts="ArrowLeft ArrowRight" tabIndex={field ? undefined : 0}
                 data-dragging={dragged === column} data-drop-target={target === column && dragged !== column}
                 onKeyDown={(event) => {
                   if (event.defaultPrevented || (event.key !== "ArrowLeft" && event.key !== "ArrowRight")) return;
                   event.preventDefault();
-                  const destination = layout.order[index + (event.key === "ArrowRight" ? 1 : -1)];
+                  const destination = order[index + (event.key === "ArrowRight" ? 1 : -1)];
                   if (destination) {
                     const focused = event.target as HTMLElement;
                     onLayout(swapColumns(layout, column, destination));
@@ -126,9 +131,11 @@ export function SoundTable({ sounds, playback, selectedId, sort, layout, onLayou
                 }}>
                 <div className="column-heading">
                   {field ? <SortHeader label={label} field={field} direction={direction} onSort={onSort} />
-                    : column === "shortcut" ? <span>{label}</span> : null}
+                    : column === "shortcut" ? <span>{label}</span>
+                    : <Icon name={column === "play" ? "play" : "settings"} size={14} />}
                 </div>
-                <div className="column-resizer" role="separator" tabIndex={0} aria-orientation="vertical"
+                {neighbor && <div className="column-resizer" role="separator" tabIndex={0} aria-orientation="vertical"
+                  title={"Ajustar ancho de " + label.toLowerCase()}
                   aria-label={"Ancho de " + label} aria-valuemin={min} aria-valuenow={Math.round(widths[column])}
                   aria-valuemax={Math.round(widths[column] + widths[neighbor] - columns[neighbor].min)}
                   onPointerDown={(event) => {
@@ -154,7 +161,7 @@ export function SoundTable({ sounds, playback, selectedId, sort, layout, onLayou
                     if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
                     event.preventDefault();
                     onLayout({ ...layout, widths: resizeColumn(widths, column, neighbor, event.key === "ArrowRight" ? 12 : -12) });
-                  }} />
+                  }} />}
               </th>
             );
           })}
@@ -173,6 +180,8 @@ export function SoundTable({ sounds, playback, selectedId, sort, layout, onLayou
               name: <><strong className="truncate" title={sound.name}>{sound.name}</strong><small>{formatSize(sound.size)}</small></>,
               category,
               duration: formatTime(sound.durationMs),
+              addedAt: sound.addedAtMs == null ? "—" : dateFormat.format(sound.addedAtMs),
+              playCount: countFormat.format(sound.playCount),
               shortcut: <button type="button" className="text-button shortcut-cell truncate" onClick={() => onShortcut(sound)}
                 title={sound.shortcut ? "Editar " + sound.shortcut : undefined}>
                 {sound.shortcut ? <kbd>{sound.shortcut}</kbd> : "Asignar"}
@@ -183,8 +192,8 @@ export function SoundTable({ sounds, playback, selectedId, sort, layout, onLayou
               <tr key={sound.id} className={className} aria-selected={selected}
                 onClick={() => onSelect(sound)}
                 onDoubleClick={(event) => { if (!(event.target as Element).closest("button, [popover]")) onPlay(sound); }}>
-                {layout.order.map((column) => <td key={column} data-column={column}
-                  className={column === "category" ? "truncate" : column === "duration" ? "mono" : undefined}
+                {order.map((column) => <td key={column} data-column={column}
+                  className={column === "category" ? "truncate" : column === "duration" || column === "addedAt" || column === "playCount" ? "mono truncate" : undefined}
                   title={column === "category" ? category : undefined}>{cells[column]}</td>)}
               </tr>
             );

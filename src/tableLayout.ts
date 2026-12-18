@@ -4,38 +4,66 @@ export const columns = {
   category: { label: "Categoría", min: 72, growth: 32 },
   duration: { label: "Duración", min: 70, growth: 3 },
   shortcut: { label: "Atajo", min: 59, growth: 8 },
+  addedAt: { label: "Añadido a la lista", min: 156, growth: 5 },
+  playCount: { label: "Reproducciones", min: 137, growth: 5 },
   actions: { label: "Acciones", min: 36, growth: 0 },
 } as const;
 export type Column = keyof typeof columns;
 export type ColumnWidths = Record<Column, number>;
+export const optionalColumns = ["addedAt", "playCount"] as const;
+export type OptionalColumn = typeof optionalColumns[number];
 export interface TableLayout {
   order: Column[];
-  widths?: ColumnWidths;
+  widths?: Partial<ColumnWidths>;
+  visibleOptional?: OptionalColumn[];
 }
 
 const defaultOrder = Object.keys(columns) as Column[];
-export const defaultTableLayout: TableLayout = { order: defaultOrder };
-export const minimumTableWidth = defaultOrder.reduce((total, id) => total + columns[id].min, 0);
+const baseOrder = defaultOrder.filter((id) => !optionalColumns.some((optional) => optional === id));
+export const defaultTableLayout: TableLayout = { order: defaultOrder, visibleOptional: [] };
 
 export function isTableLayout(value: unknown): value is TableLayout {
   if (!value || typeof value !== "object" || !("order" in value) || !Array.isArray(value.order)) return false;
   const order = value.order;
-  if (order.length !== defaultOrder.length || !defaultOrder.every((id) => order.includes(id))) return false;
+  if (new Set(order).size !== order.length || !baseOrder.every((id) => order.includes(id))
+    || !order.every((id: Column) => defaultOrder.includes(id))) return false;
+  if ("visibleOptional" in value && (!Array.isArray(value.visibleOptional)
+    || !value.visibleOptional.every((id: OptionalColumn) => optionalColumns.includes(id)))) return false;
   if (!("widths" in value) || value.widths === undefined) return true;
-  const widths = value.widths as Partial<ColumnWidths> | null;
-  return Boolean(widths && defaultOrder.every((id) => {
+  if (typeof value.widths !== "object" || value.widths === null || Array.isArray(value.widths)) return false;
+  const widths = value.widths as Partial<ColumnWidths>;
+  return order.every((id: Column) => {
     const width = widths[id];
-    return typeof width === "number" && Number.isFinite(width) && width >= columns[id].min;
-  }));
+    return width === undefined || (typeof width === "number" && Number.isFinite(width) && width >= columns[id].min);
+  });
 }
 
-export function fitWidths(area: number, saved?: ColumnWidths): ColumnWidths {
-  const weights = defaultOrder.map((id) => saved ? saved[id] - columns[id].min : columns[id].growth);
+function completeOrder(order: Column[]) {
+  const missing = optionalColumns.filter((id) => !order.includes(id));
+  const actions = order.indexOf("actions");
+  return [...order.slice(0, actions), ...missing, ...order.slice(actions)];
+}
+
+export function visibleColumns(layout: TableLayout) {
+  return completeOrder(layout.order)
+    .filter((id) => baseOrder.includes(id) || layout.visibleOptional?.some((optional) => optional === id));
+}
+
+export function minimumTableWidth(order: Column[]) {
+  return order.reduce((total, id) => total + columns[id].min, 0);
+}
+
+export function fitWidths(area: number, order: Column[], saved?: Partial<ColumnWidths>): ColumnWidths {
+  const weights = order.map((id) => saved?.[id] === undefined ? columns[id].growth : saved[id] - columns[id].min);
   const total = weights.reduce((sum, weight) => sum + weight, 0);
-  const extra = Math.max(area - minimumTableWidth, 0);
-  return Object.fromEntries(defaultOrder.map((id, index) => [
-    id, columns[id].min + extra * (total ? weights[index] / total : columns[id].growth / 100),
-  ])) as ColumnWidths;
+  const defaultGrowth = order.reduce((sum, id) => sum + columns[id].growth, 0);
+  const extra = Math.max(area - minimumTableWidth(order), 0);
+  return {
+    ...Object.fromEntries(defaultOrder.map((id) => [id, saved?.[id] ?? columns[id].min])),
+    ...Object.fromEntries(order.map((id, index) => [
+      id, columns[id].min + extra * (total ? weights[index] / total : columns[id].growth / defaultGrowth),
+    ])),
+  } as ColumnWidths;
 }
 
 export function resizeColumn(widths: ColumnWidths, column: Column, neighbor: Column, delta: number): ColumnWidths {
@@ -44,6 +72,6 @@ export function resizeColumn(widths: ColumnWidths, column: Column, neighbor: Col
 }
 
 export function swapColumns(layout: TableLayout, first: Column, second: Column): TableLayout {
-  const order = layout.order.map((column) => column === first ? second : column === second ? first : column);
+  const order = completeOrder(layout.order).map((column) => column === first ? second : column === second ? first : column);
   return { ...layout, order };
 }

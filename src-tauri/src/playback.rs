@@ -8,11 +8,27 @@ use uuid::Uuid;
 pub struct PlaybackQueue {
     visible: Option<Vec<String>>,
     shuffled: Option<ShuffledPlaylist>,
+    pub repeat_current: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum AfterTrack {
+    Stop,
+    Advance,
+    Repeat,
 }
 
 impl PlaybackQueue {
     pub fn shuffle_enabled(&self) -> bool {
         self.shuffled.is_some()
+    }
+
+    fn after_completion(&self, completion: TrackCompletion, continuous: bool) -> AfterTrack {
+        match completion {
+            TrackCompletion::Finished if self.repeat_current => AfterTrack::Repeat,
+            TrackCompletion::Finished if continuous => AfterTrack::Advance,
+            _ => AfterTrack::Stop,
+        }
     }
 
     pub fn replace(&mut self, mut visible: Vec<String>, current: Option<&str>) {
@@ -47,7 +63,12 @@ impl PlaybackQueue {
         }
     }
 
-    pub fn skip(&mut self, state: &AppState, previous: bool) -> Result<Option<PlaybackState>> {
+    pub fn skip(
+        &mut self,
+        app: &AppHandle,
+        state: &AppState,
+        previous: bool,
+    ) -> Result<Option<PlaybackState>> {
         let mut fallback = Vec::new();
         if self.visible.is_none() {
             fallback = state
@@ -60,7 +81,7 @@ impl PlaybackQueue {
         }
         let current = state.audio.current_sound_id();
         self.step(&fallback, current.as_deref(), previous, |id| {
-            play(state, id)
+            play(app, state, id)
         })
     }
 
@@ -252,16 +273,23 @@ fn circular_order<'a>(
     })
 }
 
-pub fn play(state: &AppState, id: &str) -> Result<PlaybackState> {
+pub fn play(app: &AppHandle, state: &AppState, id: &str) -> Result<PlaybackState> {
+    let mut store = state.settings.lock();
     let sound = state
         .library
         .sound(id)
         .context("El sonido ya no existe en la biblioteca")?;
     let path = state.library.sound_path(id)?;
-    let settings = state.settings.lock().data.settings.audio.clone();
-    state
+    let settings = &store.data.settings.audio;
+    let playback = state
         .audio
-        .play(sound.id, sound.name, path, sound.duration_ms, &settings, 0)
+        .play(sound.id, sound.name, path, sound.duration_ms, settings, 0)?;
+    let result = state.library.record_play(&mut store, id);
+    drop(store);
+    if let Err(error) = result {
+        crate::commands::emit_error(app, format!("{error:#}"));
+    }
+    Ok(playback)
 }
 
 pub fn monitor(app: AppHandle) -> Result<()> {
@@ -277,16 +305,23 @@ pub fn monitor(app: AppHandle) -> Result<()> {
                 let Some(completion) = state.audio.completion() else {
                     continue;
                 };
-                let playback = match completion {
-                    TrackCompletion::Finished => match queue.skip(&state, false) {
-                        Ok(Some(playback)) => playback,
-                        Ok(None) => state.audio.stop(),
-                        Err(error) => {
-                            crate::commands::emit_error(&app, error);
-                            state.audio.stop()
-                        }
-                    },
-                    TrackCompletion::Failed => state.audio.stop(),
+                let continuous = state.settings.lock().data.settings.continuous_playback;
+                let next = match queue.after_completion(completion, continuous) {
+                    AfterTrack::Repeat => state
+                        .audio
+                        .current_sound_id()
+                        .map(|id| play(&app, &state, &id))
+                        .transpose(),
+                    AfterTrack::Advance => queue.skip(&app, &state, false),
+                    AfterTrack::Stop => Ok(None),
+                };
+                let playback = match next {
+                    Ok(Some(playback)) => playback,
+                    Ok(None) => state.audio.stop(),
+                    Err(error) => {
+                        crate::commands::emit_error(&app, error);
+                        state.audio.stop()
+                    }
                 };
                 let _ = app.emit("playback-changed", playback);
             }
@@ -298,6 +333,37 @@ pub fn monitor(app: AppHandle) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeat_takes_priority_on_natural_completion_and_preserves_shuffle() {
+        let mut queue = PlaybackQueue::default();
+        queue.replace(ids(&["a", "b", "c"]), Some("a"));
+        queue.set_shuffle(true, Some("a"));
+        queue.repeat_current = true;
+
+        for continuous in [true, false] {
+            assert_eq!(
+                queue.after_completion(TrackCompletion::Finished, continuous),
+                AfterTrack::Repeat
+            );
+            assert_eq!(
+                queue.after_completion(TrackCompletion::Failed, continuous),
+                AfterTrack::Stop
+            );
+        }
+        assert_eq!(skip(&mut queue, Some("a"), false), "c");
+
+        queue.repeat_current = false;
+        assert_eq!(
+            queue.after_completion(TrackCompletion::Finished, false),
+            AfterTrack::Stop
+        );
+        assert_eq!(
+            queue.after_completion(TrackCompletion::Finished, true),
+            AfterTrack::Advance
+        );
+        assert_eq!(skip(&mut queue, Some("c"), false), "b");
+    }
 
     #[test]
     fn play_order_wraps_in_both_directions() {

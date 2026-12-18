@@ -43,6 +43,7 @@ pub fn move_sound_to_trash(
             sound_id: sound_id.to_owned(),
             fingerprint: record.fingerprint,
             shortcut: record.shortcut,
+            stats: record.stats,
         },
     )
 }
@@ -51,6 +52,7 @@ pub fn move_category_to_trash(
     library: &LibraryManager,
     store: &mut SettingsStore,
     relative_path: &str,
+    before_move: impl FnOnce(&Path),
 ) -> Result<LibrarySnapshot> {
     let source = library.category_for_trash(store, relative_path)?;
     let name = source
@@ -65,6 +67,12 @@ pub fn move_category_to_trash(
         .filter(|record| Path::new(&record.absolute_path).starts_with(&source))
         .cloned()
         .collect();
+    if store.data_dir().join("trash").starts_with(&source) {
+        bail!(
+            "No se puede enviar esta carpeta a la papelera porque contiene los datos de Sonidos."
+        );
+    }
+    before_move(&source);
     put_in_trash(
         library,
         store,
@@ -91,7 +99,8 @@ fn put_in_trash(
         source.file_name().unwrap_or_default().to_string_lossy()
     ));
     let previous_data = store.data.clone();
-    move_without_replace(&source, &target).context("No se pudo mover a la papelera de Sonidos")?;
+    let is_category = matches!(&contents, TrashContents::Category { .. });
+    move_into_trash(&source, &target, is_category)?;
     match &contents {
         TrashContents::Sound { sound_id, .. } => {
             store.data.sounds.retain(|item| item.id != *sound_id)
@@ -161,12 +170,14 @@ pub fn restore(
             sound_id,
             fingerprint,
             shortcut,
+            stats,
         } => {
             store.data.sounds.push(SoundIndexRecord {
                 id: sound_id,
                 absolute_path: target.to_string_lossy().into_owned(),
                 fingerprint,
                 shortcut,
+                stats,
             });
         }
     }
@@ -193,6 +204,40 @@ fn check_ancestors(path: &Path) -> Result<()> {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
+    }
+    Ok(())
+}
+
+fn move_into_trash(source: &Path, target: &Path, is_category: bool) -> Result<()> {
+    let mut result = move_without_replace(source, target);
+    if is_category && cfg!(windows) {
+        // A decoder or Explorer may still be releasing a handle to this folder.
+        for _ in 0..3 {
+            if !result
+                .as_ref()
+                .is_err_and(|err| matches!(err.raw_os_error(), Some(5 | 32 | 33)))
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(45));
+            result = move_without_replace(source, target);
+        }
+    }
+    if let Err(error) = result {
+        if cfg!(windows) && error.raw_os_error() == Some(17) {
+            bail!(
+                "El contenido y la papelera de Sonidos están en unidades distintas. Podés usar la Papelera de reciclaje de Windows desde el Explorador."
+            );
+        }
+        if is_category
+            && (error.kind() == std::io::ErrorKind::PermissionDenied
+                || (cfg!(windows) && matches!(error.raw_os_error(), Some(32 | 33))))
+        {
+            bail!(
+                "Windows no pudo mover la carpeta. Si está abierta en el Explorador, salí de ella y cerrá los archivos que estén en uso. Si el error sigue, revisá los permisos de la carpeta."
+            );
+        }
+        return Err(error).context("No se pudo mover a la papelera de Sonidos");
     }
     Ok(())
 }
@@ -271,9 +316,11 @@ mod tests {
         let library = LibraryManager::default();
         let initial = library.scan(&mut store).unwrap();
         let id = initial.sounds[0].id.clone();
+        library.record_play(&mut store, &id).unwrap();
         store.data.sounds[0].shortcut = Some("Control+Numpad1".into());
 
-        let after_delete = move_category_to_trash(&library, &mut store, "category").unwrap();
+        let after_delete =
+            move_category_to_trash(&library, &mut store, "category", |_| {}).unwrap();
         assert!(!category.exists());
         assert!(after_delete.categories.is_empty() && after_delete.sounds.is_empty());
         let entry = store.data.trash[0].clone();
@@ -288,6 +335,11 @@ mod tests {
         let restored = restore(&library, &mut reloaded, &entry.id).unwrap();
         assert!(sound_path.is_file());
         assert_eq!(restored.sounds[0].id, id);
+        assert_eq!(
+            restored.sounds[0].stats.added_at_ms,
+            initial.sounds[0].stats.added_at_ms
+        );
+        assert_eq!(restored.sounds[0].stats.play_count, 1);
         assert_eq!(
             restored.sounds[0].shortcut.as_deref(),
             Some("Control+Numpad1")
@@ -306,7 +358,11 @@ mod tests {
         let mut store = SettingsStore::load(&scratch.path().join("settings")).unwrap();
         store.data.settings.root = Some(root.to_string_lossy().into_owned());
         let library = LibraryManager::default();
-        assert!(move_category_to_trash(&library, &mut store, "category").is_err());
+        let error = move_category_to_trash(&library, &mut store, "category", |_| {
+            panic!("A folder with other files cannot be moved");
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("notas.txt"));
         assert_eq!(fs::read(&other).unwrap(), b"keep");
         assert!(store.data.trash.is_empty());
     }
@@ -327,8 +383,61 @@ mod tests {
         )
         .unwrap();
         assert!(
-            matches!(entry.contents, TrashContents::Sound { sound_id, .. } if sound_id == "sound")
+            matches!(entry.contents, TrashContents::Sound { sound_id, stats, .. }
+            if sound_id == "sound" && stats == Default::default())
         );
+    }
+
+    #[test]
+    fn restoring_an_individual_sound_preserves_playback_metadata() {
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path().join("library");
+        fs::create_dir(&root).unwrap();
+        write_test_mp3(&root.join("sound.mp3"));
+        let mut store = SettingsStore::load(&scratch.path().join("settings")).unwrap();
+        store.data.settings.root = Some(root.to_string_lossy().into_owned());
+        let library = LibraryManager::default();
+        let initial = library.scan(&mut store).unwrap();
+        let id = &initial.sounds[0].id;
+        library.record_play(&mut store, id).unwrap();
+        let played = library.snapshot_after(initial.revision).unwrap();
+        assert_eq!(played.sounds[0].stats.play_count, 1);
+        assert!(played.sounds[0].stats.added_at_ms.is_some());
+        move_sound_to_trash(&library, &mut store, id).unwrap();
+
+        let mut reloaded = SettingsStore::load(store.data_dir()).unwrap();
+        let entry_id = reloaded.data.trash[0].id.clone();
+        let restored = restore(&library, &mut reloaded, &entry_id).unwrap();
+        assert_eq!(restored.sounds, played.sounds);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn reports_how_to_release_a_windows_folder_lock() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        };
+
+        let scratch = tempfile::tempdir().unwrap();
+        let source = scratch.path().join("category");
+        let target = scratch.path().join("trash");
+        fs::create_dir(&source).unwrap();
+        let handle = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(&source)
+            .unwrap();
+
+        let error = move_into_trash(&source, &target, true).unwrap_err();
+        assert!(error.to_string().contains("Explorador"));
+        assert!(source.is_dir());
+        assert!(!target.exists());
+
+        drop(handle);
+        move_into_trash(&source, &target, true).unwrap();
+        assert!(target.is_dir());
     }
     #[test]
     fn conflict_never_overwrites() {
@@ -352,6 +461,7 @@ mod tests {
                     modified_ms: 0,
                 },
                 shortcut: None,
+                stats: Default::default(),
             },
         });
         let error = restore(&LibraryManager::default(), &mut store, "entry").unwrap_err();

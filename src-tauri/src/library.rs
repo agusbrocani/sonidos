@@ -4,6 +4,7 @@ use crate::{
     settings::SettingsStore,
 };
 use anyhow::{Context, Result, bail};
+use chrono::Utc;
 use parking_lot::Mutex;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -96,6 +97,7 @@ impl LibraryManager {
 
         let mut dirs = BTreeMap::<String, usize>::new();
         let mut candidates = Vec::new();
+        let mut unavailable_paths = HashSet::new();
         let mut warnings = Vec::new();
         for entry in WalkDir::new(&root)
             .follow_links(false)
@@ -123,7 +125,9 @@ impl LibraryManager {
             }
             match candidate(entry.path(), &root, &cached) {
                 Ok(value) => candidates.push(value),
-                Err(error) if temporarily_unavailable(&error) => continue,
+                Err(error) if temporarily_unavailable(&error) => {
+                    unavailable_paths.insert(path_key(entry.path()));
+                }
                 Err(error) => warnings.push(format!("{}: {error:#}", entry.path().display())),
             }
         }
@@ -135,6 +139,7 @@ impl LibraryManager {
                     *map.entry(item.fingerprint.clone()).or_default() += 1;
                     map
                 });
+        let indexed_at_ms = Utc::now().timestamp_millis();
         let mut current_records = Vec::new();
         let mut sounds = Vec::new();
         for item in candidates {
@@ -151,15 +156,25 @@ impl LibraryManager {
                     None
                 }
             });
+            let cached_sound = cached.get(relative_path.as_str()).copied();
             let id = chosen
                 .map(|known| known.id.clone())
-                .or_else(|| {
-                    cached
-                        .get(relative_path.as_str())
-                        .map(|sound| sound.id.clone())
-                })
+                .or_else(|| cached_sound.map(|sound| sound.id.clone()))
                 .unwrap_or_else(|| Uuid::new_v4().to_string());
             let shortcut = chosen.and_then(|known| known.shortcut.clone());
+            let mut stats = chosen
+                .map(|record| record.stats)
+                .or_else(|| cached_sound.map(|sound| sound.stats))
+                .unwrap_or_default();
+            stats.added_at_ms = stats
+                .added_at_ms
+                .or_else(|| {
+                    cached_sound
+                        .filter(|sound| sound.id == id)?
+                        .stats
+                        .added_at_ms
+                })
+                .or(Some(indexed_at_ms));
             let category = item
                 .relative
                 .parent()
@@ -183,12 +198,14 @@ impl LibraryManager {
                 shortcut: shortcut.clone(),
                 size: item.fingerprint.size,
                 modified_ms: item.fingerprint.modified_ms,
+                stats,
             });
             current_records.push(SoundIndexRecord {
                 id,
                 absolute_path: item.absolute.to_string_lossy().into_owned(),
                 fingerprint: item.fingerprint,
                 shortcut,
+                stats,
             });
         }
         if let Some((folder, orders)) = self.explorer_orders.lock().as_ref()
@@ -201,8 +218,10 @@ impl LibraryManager {
             .map(|record| record.id.clone())
             .collect();
         store.data.sounds.retain(|record| {
-            !Path::new(&record.absolute_path).starts_with(&root)
+            let path = Path::new(&record.absolute_path);
+            !path.starts_with(&root)
                 || current_root_records.contains(&record.id)
+                || unavailable_paths.contains(&path_key(path))
         });
         for record in current_records {
             if let Some(existing) = store
@@ -270,6 +289,25 @@ impl LibraryManager {
             .cloned()
     }
 
+    pub fn record_play(&self, store: &mut SettingsStore, id: &str) -> Result<()> {
+        let mut snapshot = self.snapshot.lock();
+        let Some(sound) = snapshot.sounds.iter_mut().find(|sound| sound.id == id) else {
+            return Ok(());
+        };
+        sound.stats.play_count = sound.stats.play_count.saturating_add(1);
+        let stats = sound.stats;
+        snapshot.revision += 1;
+        drop(snapshot);
+
+        if let Some(record) = store.data.sounds.iter_mut().find(|record| record.id == id) {
+            record.stats = stats;
+            store
+                .save()
+                .context("No se pudo guardar el conteo de reproducciones")?;
+        }
+        Ok(())
+    }
+
     pub fn create_category(
         &self,
         store: &mut SettingsStore,
@@ -328,11 +366,15 @@ impl LibraryManager {
         for entry in WalkDir::new(&source).follow_links(false) {
             let entry = entry.context("No se pudo verificar todo el contenido de la categoría")?;
             let metadata = fs::symlink_metadata(entry.path())?;
-            if is_reparse_point(&metadata)
-                || (!metadata.is_dir() && (!metadata.is_file() || !is_mp3(entry.path())))
-            {
+            let relative = entry.path().strip_prefix(&source)?.display();
+            if is_reparse_point(&metadata) {
                 bail!(
-                    "La categoría contiene enlaces o archivos que no son MP3. Separalos antes de enviarla a la papelera."
+                    "La carpeta contiene un enlace («{relative}»). Movelo fuera de la carpeta y volvé a intentar."
+                );
+            }
+            if !metadata.is_dir() && (!metadata.is_file() || !is_mp3(entry.path())) {
+                bail!(
+                    "La carpeta contiene un archivo que no es MP3 («{relative}»). Mové los archivos que no son MP3 fuera de la carpeta y volvé a intentar."
                 );
             }
         }
@@ -687,6 +729,7 @@ mod tests {
                 modified_ms: 0,
             },
             shortcut: Some("Control+Numpad1".into()),
+            stats: Default::default(),
         });
         move_file_preserving_id(&mut store, "stable-id", &source, &target).unwrap();
         let record = store

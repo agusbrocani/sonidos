@@ -41,6 +41,7 @@ pub struct AppSettings {
     pub audio: AudioSettings,
     pub shortcuts_enabled: bool,
     pub start_minimized: bool,
+    pub continuous_playback: bool,
     pub action_shortcuts: BTreeMap<String, String>,
 }
 
@@ -55,6 +56,7 @@ impl Default for AppSettings {
             audio: AudioSettings::default(),
             shortcuts_enabled: true,
             start_minimized: false,
+            continuous_playback: true,
             action_shortcuts,
         }
     }
@@ -75,6 +77,15 @@ pub struct SoundIndexRecord {
     pub fingerprint: Fingerprint,
     #[serde(default)]
     pub shortcut: Option<String>,
+    #[serde(flatten)]
+    pub stats: SoundStats,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SoundStats {
+    pub added_at_ms: Option<i64>,
+    pub play_count: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -88,6 +99,8 @@ pub struct Sound {
     pub shortcut: Option<String>,
     pub size: u64,
     pub modified_ms: u64,
+    #[serde(flatten)]
+    pub stats: SoundStats,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -130,6 +143,8 @@ pub enum TrashContents {
         sound_id: String,
         fingerprint: Fingerprint,
         shortcut: Option<String>,
+        #[serde(flatten)]
+        stats: SoundStats,
     },
 }
 
@@ -212,6 +227,7 @@ pub struct BootstrapData {
     pub library: LibrarySnapshot,
     pub settings: AppSettings,
     pub playback: PlaybackState,
+    pub repeat_current: bool,
     pub devices: AudioDevices,
     pub trash: Vec<TrashEntry>,
 }

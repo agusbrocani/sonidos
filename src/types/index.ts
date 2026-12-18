@@ -11,6 +11,8 @@ export interface Sound {
   shortcut?: string;
   size: number;
   modifiedMs: number;
+  addedAtMs: number | null;
+  playCount: number;
 }
 
 export interface Category {
@@ -56,6 +58,7 @@ export interface AppSettings {
   audio: AudioSettings;
   shortcutsEnabled: boolean;
   startMinimized: boolean;
+  continuousPlayback: boolean;
   actionShortcuts: Partial<Record<ActionName, string>>;
 }
 
@@ -91,6 +94,7 @@ export interface BootstrapData {
   library: LibrarySnapshot;
   settings: AppSettings;
   playback: PlaybackState;
+  repeatCurrent: boolean;
   devices: AudioDevices;
   trash: TrashEntry[];
 }

@@ -10,6 +10,12 @@ interface Props {
   shuffle: boolean;
   settingShuffle: boolean;
   onShuffle: () => void;
+  repeatCurrent: boolean;
+  settingRepeat: boolean;
+  onRepeat: () => void;
+  continuous: boolean;
+  settingContinuous: boolean;
+  onContinuous: () => void;
   onConfigureAudio: () => void;
   onToggle: () => void;
   onStop: () => void;
@@ -25,7 +31,8 @@ interface Props {
   onLinkVolumes: () => void;
 }
 
-export function Player({ state, audioStatus, connectingAudio, canPlay, shuffle, settingShuffle, onShuffle, onConfigureAudio, onToggle, onStop,
+export function Player({ state, audioStatus, connectingAudio, canPlay, shuffle, settingShuffle, onShuffle, repeatCurrent, settingRepeat, onRepeat,
+  continuous, settingContinuous, onContinuous, onConfigureAudio, onToggle, onStop,
   onPrevious, onNext, onSeek, onOutput, localVolume, transmitVolume, linkedVolumes, onVolume, onVolumeCommit, onLinkVolumes }: Props) {
   const active = state.status !== "detenido";
   const playing = state.status === "reproduciendo";
@@ -44,6 +51,13 @@ export function Player({ state, audioStatus, connectingAudio, canPlay, shuffle, 
           <button onClick={onNext} disabled={!canPlay} aria-label="Siguiente" title="Siguiente"><Icon name="next" /></button>
           <button className="shuffle-button" onClick={onShuffle} disabled={settingShuffle} aria-label="Reproducción aleatoria"
             aria-pressed={shuffle} title={shuffle ? "Aleatorio activado" : "Aleatorio desactivado"}><Icon name="shuffle" /></button>
+          <button className="repeat-button" onClick={onRepeat} disabled={settingRepeat} aria-label="Bucle de este tema"
+            aria-pressed={repeatCurrent} title={repeatCurrent ? "Desactivar el bucle" : "Repetir este tema en bucle"}><Icon name="repeat" /></button>
+          <button className="continuous-button" onClick={onContinuous} disabled={settingContinuous}
+            aria-label="Reproducción continua" aria-pressed={continuous}
+            title={continuous ? "Detener al terminar este tema" : "Reproducir todos los sonidos visibles"}>
+            {continuous ? "Continuar" : "Solo este"}
+          </button>
         </div>
         <div className="progress-row">
           <span>{formatTime(state.positionMs)}</span>
