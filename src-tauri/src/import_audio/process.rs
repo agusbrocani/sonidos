@@ -38,6 +38,10 @@ pub(super) struct Operation {
     pub deadline: Instant,
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("Una herramienta excedió el tiempo permitido.")]
+pub(super) struct ProcessTimeout;
+
 impl Operation {
     pub fn check(&self) -> Result<()> {
         ensure!(
@@ -79,10 +83,7 @@ impl Operation {
             .context("No se pudo iniciar una herramienta de importación")?;
         loop {
             self.check()?;
-            ensure!(
-                Instant::now() < deadline,
-                "Una herramienta excedió el tiempo permitido."
-            );
+            ensure!(Instant::now() < deadline, ProcessTimeout);
             check_output()?;
             if let Some(code) = child.wait(85)? {
                 check_output()?;
@@ -443,8 +444,7 @@ mod tests {
                     || Ok(())
                 )
                 .unwrap_err()
-                .to_string()
-                .contains("tiempo")
+                .is::<ProcessTimeout>()
         );
         let args = ["-argumento-invalido".into()];
         assert!(

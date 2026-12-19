@@ -11,6 +11,7 @@ use parking_lot::{Condvar, Mutex};
 use process::Operation;
 use serde::Serialize;
 use std::{
+    cell::Cell,
     fs::{self, File},
     path::{Path, PathBuf},
     sync::{
@@ -21,7 +22,10 @@ use std::{
 };
 use storage::{Directory, ensure_space, file_size, read_limited};
 use tauri::{AppHandle, Manager, ipc::Channel};
-use tools::{MAX_DURATION, MAX_INPUT, MAX_OUTPUT, MIB, Tools, arguments, capture, fetch};
+use tools::{
+    MAX_DURATION, MAX_INPUT, MAX_OUTPUT, MEDIA_DOWNLOAD_TIMEOUT, MIB, Tools, arguments, capture,
+    fetch,
+};
 
 const JOB_TIMEOUT: Duration = Duration::from_secs(8 * 60);
 pub(crate) const DATA_FOLDER: &str = "import-audio";
@@ -90,6 +94,20 @@ pub(crate) enum Stage {
     Saving,
 }
 
+impl Stage {
+    fn failure(self) -> &'static str {
+        match self {
+            Self::Validating => "Falló la validación del enlace o del destino.",
+            Self::Preparing => "Falló la preparación de las herramientas.",
+            Self::Information => "Falló la consulta de información del enlace.",
+            Self::Downloading => "Falló la descarga del audio.",
+            Self::Converting => "Falló la conversión a MP3.",
+            Self::Checking => "Falló la validación del MP3.",
+            Self::Saving => "Falló el guardado en la biblioteca.",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Serialize)]
 pub(crate) struct Progress {
     stage: Stage,
@@ -119,13 +137,15 @@ pub(crate) async fn start_audio_import(
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
         let _lease = ReleaseSlot(&state.imports);
+        let current_stage = Cell::new(Stage::Validating);
         let report = |stage, fraction| {
+            current_stage.set(stage);
             let _ = progress.send(Progress { stage, fraction });
         };
         match run(&state, &operation, &url, &root, &category, report) {
             Ok(filename) => Ok(Outcome::Completed { filename }),
             Err(_) if operation.cancelled.load(Ordering::Acquire) => Ok(Outcome::Cancelled),
-            Err(error) => Err(error.to_string()),
+            Err(error) => Err(format!("{} {error}", current_stage.get().failure())),
         }
     })
     .await
@@ -239,7 +259,7 @@ fn run(
         &media.url,
         &content,
         MAX_INPUT,
-        Duration::from_secs(90),
+        MEDIA_DOWNLOAD_TIMEOUT,
         |received| {
             if let Some(total) = media.size {
                 let percent = received.saturating_mul(100) / total;
@@ -701,5 +721,53 @@ mod tests {
         let source = Source::parse(&url).unwrap();
         let media = provider::resolve(source, &operation, &work, &tools).unwrap();
         assert!(media.duration > 0.0);
+        if std::env::var_os("SONIDOS_IMPORT_TEST_CDN_HEAD").is_some() {
+            let proxy = Proxy::start(Network::Download, operation.deadline).unwrap();
+            let curl = process::system_tool("curl.exe").unwrap();
+            let args = arguments(&[
+                "-q",
+                "--silent",
+                "--head",
+                "--globoff",
+                "--location",
+                "--max-redirs",
+                "3",
+                "--proto",
+                "=https",
+                "--proto-redir",
+                "=https",
+                "--connect-timeout",
+                "10",
+                "--noproxy",
+                "",
+                "--proxy",
+                &proxy.url,
+                "--output",
+                "NUL",
+                "--write-out",
+                "HTTP %{http_code}, primera respuesta %{time_starttransfer}s",
+                "--",
+                &media.url,
+            ]);
+            let result = capture(
+                &operation,
+                &curl,
+                &args,
+                &work,
+                Duration::from_secs(30),
+                1024,
+                "El CDN no respondió a la solicitud de cabeceras.",
+            )
+            .unwrap();
+            let headers = String::from_utf8(result).unwrap();
+            assert!(
+                headers.starts_with("HTTP 200,") || headers.starts_with("HTTP 206,"),
+                "{headers}"
+            );
+            eprintln!(
+                "{headers}, duración {:.1}s, tamaño {:?}",
+                media.duration, media.size
+            );
+        }
     }
 }

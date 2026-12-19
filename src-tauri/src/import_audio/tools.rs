@@ -5,12 +5,12 @@ use std::{
     fs::{self, File},
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use super::{
     network::{Network, Proxy},
-    process::{Operation, system_tool},
+    process::{Operation, ProcessTimeout, system_tool},
     storage::{file_size, lock_file, read_limited},
 };
 
@@ -18,6 +18,8 @@ pub(super) const MIB: u64 = 1024 * 1024;
 pub(super) const MAX_INPUT: u64 = 80 * MIB;
 pub(super) const MAX_OUTPUT: u64 = 50 * MIB;
 pub(super) const MAX_DURATION: f64 = 30.0 * 60.0;
+pub(super) const MEDIA_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(4 * 60);
+const TRANSFER_IDLE_TIMEOUT: Duration = Duration::from_secs(35);
 const MAX_BINARY: u64 = 180 * MIB;
 
 struct Release {
@@ -242,10 +244,21 @@ pub(super) fn fetch(
         "--".into(),
         url.into(),
     ]);
-    let status = operation.run_status(&curl, &args, work, None, timeout, || {
-        observed(file_size(output, maximum)?);
-        Ok(())
-    })?;
+    let mut transfer = TransferProgress::new(Instant::now());
+    let status = operation
+        .run_status(&curl, &args, work, None, timeout, || {
+            let size = file_size(output, maximum)?;
+            transfer.observe(size, Instant::now())?;
+            observed(size);
+            Ok(())
+        })
+        .map_err(|error| {
+            if error.is::<ProcessTimeout>() {
+                anyhow::anyhow!("La transferencia superó el tiempo máximo de esta etapa.")
+            } else {
+                error
+            }
+        })?;
     if status != 0 {
         eprintln!("La transferencia HTTPS del importador terminó con código {status}.");
     }
@@ -257,6 +270,32 @@ pub(super) fn fetch(
         _ => {}
     }
     Ok(status == 0)
+}
+
+struct TransferProgress {
+    bytes_received: u64,
+    last_progress: Instant,
+}
+
+impl TransferProgress {
+    fn new(started: Instant) -> Self {
+        Self {
+            bytes_received: 0,
+            last_progress: started,
+        }
+    }
+
+    fn observe(&mut self, size: u64, now: Instant) -> Result<()> {
+        if size > self.bytes_received {
+            self.bytes_received = size;
+            self.last_progress = now;
+        }
+        ensure!(
+            now.duration_since(self.last_progress) < TRANSFER_IDLE_TIMEOUT,
+            "La transferencia dejó de recibir datos durante 35 segundos. Podés volver a intentarlo."
+        );
+        Ok(())
+    }
 }
 
 pub(super) fn arguments(values: &[&str]) -> Vec<OsString> {
@@ -293,7 +332,50 @@ pub(super) fn capture(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{sync::atomic::AtomicBool, time::Instant};
+    use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn allows_a_slow_transfer_beyond_the_old_ninety_second_limit() {
+        let started = Instant::now();
+        let mut transfer = TransferProgress::new(started);
+        let total = 3_086_676_u64;
+        let speed = 32 * 1024_u64;
+        let finish = Duration::from_secs(total.div_ceil(speed));
+        assert!(finish > Duration::from_secs(90));
+        assert!(finish < MEDIA_DOWNLOAD_TIMEOUT);
+        for second in 0..=finish.as_secs() {
+            transfer
+                .observe(
+                    (speed * second).min(total),
+                    started + Duration::from_secs(second),
+                )
+                .unwrap();
+        }
+        assert_eq!(transfer.bytes_received, total);
+    }
+
+    #[test]
+    fn stops_an_idle_transfer_and_resets_the_timer_after_progress() {
+        let started = Instant::now();
+        let mut transfer = TransferProgress::new(started);
+        let progress_at = started + TRANSFER_IDLE_TIMEOUT - Duration::from_secs(1);
+        transfer.observe(128, progress_at).unwrap();
+        transfer
+            .observe(
+                128,
+                progress_at + TRANSFER_IDLE_TIMEOUT - Duration::from_secs(1),
+            )
+            .unwrap();
+        let error = transfer
+            .observe(128, progress_at + TRANSFER_IDLE_TIMEOUT)
+            .unwrap_err();
+        assert!(error.to_string().contains("dejó de recibir datos"));
+        assert!(
+            TransferProgress::new(started)
+                .observe(0, started + TRANSFER_IDLE_TIMEOUT)
+                .is_err()
+        );
+    }
 
     #[test]
     fn rejects_unverified_executables() {
