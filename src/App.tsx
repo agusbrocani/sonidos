@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProp
 import { flushSync } from "react-dom";
 import { api } from "./api/tauri";
 import { Icon } from "./components/Icon";
+import { ImportAudio } from "./components/ImportAudio";
 import { ConfirmDialog, MoveDialog, NameDialog, ShortcutDialog } from "./components/LibraryDialogs";
 import { LibraryWarnings } from "./components/LibraryWarnings";
 import { Player } from "./components/Player";
@@ -232,6 +233,7 @@ export default function App() {
           </div>
           <div className="top-actions">
             {selectedCategory && <button className="category-trash" onClick={trashCategory} aria-label="Enviar carpeta a papelera" title="Enviar carpeta a papelera"><Icon name="trash" /><span>Enviar carpeta a papelera</span></button>}
+            <ImportAudio library={data.library} selected={state.selectedCategory} trashOpen={trashOpen} />
             <div className="search" role="search">
               <span aria-hidden="true">⌕</span>
               <input ref={searchInput} aria-label="Buscar sonidos" value={query} onChange={(event) => state.setQuery(event.target.value)}

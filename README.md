@@ -51,6 +51,12 @@ La app permite renombrar y mover sonidos dentro de la biblioteca. **Enviar a pap
 
 El contador de **sonidos detectados** cuenta los archivos MP3 que Sonidos encontró. Para enviar una carpeta a la papelera de Sonidos, mové fuera de ella los enlaces y los archivos de otros formatos. Si Windows tiene la carpeta bloqueada, salí de ella en el Explorador, cerrá los archivos en uso y volvé a intentar. Sonidos detiene el MP3 activo si pertenece a la carpeta que estás moviendo.
 
+### Importar audio
+
+Hacé clic en **Importar audio**, pegá el enlace de un video individual de YouTube o de una canción de Spotify y elegí **Importar**. El popup propone la categoría actual y muestra la ruta completa. Podés cambiar el destino y seguir usando el reproductor con **Seguir en segundo plano**. Si ya existe un MP3 con ese nombre, el nuevo recibe un número al final.
+
+El primer uso descarga y verifica las herramientas automáticamente. Una canción de Spotify se importa si Sonidos identifica una coincidencia clara y descargable en YouTube. Usá esta función con contenido cuya descarga esté autorizada. [Detalles, dependencias y limitaciones de la importación](docs/importar-audio.md)
+
 ## Desarrollo en Windows
 
 ### Requisitos
@@ -75,6 +81,7 @@ El comando levanta Vite en el puerto `1420` y abre la ventana de escritorio. El 
 
 ```powershell
 npm run check
+npm run test:import-url
 npm run build
 cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
 cargo test --manifest-path src-tauri/Cargo.toml --locked

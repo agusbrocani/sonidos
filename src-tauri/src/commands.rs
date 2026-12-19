@@ -71,6 +71,10 @@ pub fn set_library_root(
             if canonical.starts_with(store.data_dir().join("trash")) {
                 bail!("La papelera de Sonidos no se puede usar como biblioteca");
             }
+            #[cfg(windows)]
+            if canonical.starts_with(store.data_dir().join(crate::import_audio::DATA_FOLDER)) {
+                bail!("El espacio privado de importación no se puede usar como biblioteca");
+            }
             store.data.settings.root = Some(canonical.to_string_lossy().into_owned());
             store.save()?;
             state.library.scan(&mut store)?

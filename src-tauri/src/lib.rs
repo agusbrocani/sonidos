@@ -3,6 +3,8 @@ mod cable_setup;
 mod commands;
 mod default_audio;
 mod explorer;
+#[cfg(windows)]
+mod import_audio;
 mod library;
 mod models;
 mod playback;
@@ -35,6 +37,8 @@ pub struct AppState {
     shortcut_bindings: ShortcutBindings,
     pressed_shortcuts: PressedShortcuts,
     watcher_generation: AtomicU64,
+    #[cfg(windows)]
+    imports: import_audio::Imports,
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -67,7 +71,11 @@ pub fn run() {
                 shortcut_bindings: Mutex::new(HashMap::new()),
                 pressed_shortcuts: Mutex::new(HashSet::new()),
                 watcher_generation: AtomicU64::new(0),
+                #[cfg(windows)]
+                imports: import_audio::Imports::default(),
             });
+            #[cfg(windows)]
+            import_audio::recover_on_startup(app.handle().clone());
             build_tray(app)?;
             playback::monitor(app.handle().clone())?;
             if let Some(window) = app.get_webview_window("main") {
@@ -123,7 +131,11 @@ pub fn run() {
             commands::trash_sound,
             commands::restore_trash,
             commands::empty_trash,
-            commands::get_trash
+            commands::get_trash,
+            #[cfg(windows)]
+            import_audio::start_audio_import,
+            #[cfg(windows)]
+            import_audio::cancel_audio_import,
         ]);
     let app = builder
         .build(tauri::generate_context!())
@@ -134,6 +146,8 @@ pub fn run() {
             tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit
         ) && let Some(state) = handle.try_state::<AppState>()
         {
+            #[cfg(windows)]
+            state.imports.shutdown();
             let _ = default_audio::restore(&mut state.settings.lock());
         }
         if let tauri::RunEvent::WindowEvent {

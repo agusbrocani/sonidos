@@ -79,8 +79,14 @@ impl LibraryManager {
             HashMap::new()
         };
         let trash_root = store.data_dir().join("trash");
+        #[cfg(windows)]
+        let import_root = store.data_dir().join(crate::import_audio::DATA_FOLDER);
         if root.starts_with(&trash_root) {
             bail!("La papelera de Sonidos no se puede usar como biblioteca");
+        }
+        #[cfg(windows)]
+        if root.starts_with(&import_root) {
+            bail!("El espacio privado de importación no se puede usar como biblioteca");
         }
         let known = store.data.sounds.clone();
         let exact: HashMap<String, &SoundIndexRecord> = known
@@ -102,7 +108,13 @@ impl LibraryManager {
         for entry in WalkDir::new(&root)
             .follow_links(false)
             .into_iter()
-            .filter_entry(|entry| entry.path() != trash_root && !is_link(entry.path()))
+            .filter_entry(|entry| {
+                #[cfg(windows)]
+                if entry.path() == import_root {
+                    return false;
+                }
+                entry.path() != trash_root && !is_link(entry.path())
+            })
         {
             let entry = match entry {
                 Ok(value) => value,
@@ -573,7 +585,7 @@ fn relative_string(path: &Path) -> String {
         .join("\\")
 }
 
-fn safe_relative(value: &str) -> Result<PathBuf> {
+pub(crate) fn safe_relative(value: &str) -> Result<PathBuf> {
     let path = Path::new(value);
     if path.is_absolute()
         || (!value.is_empty()
@@ -594,7 +606,7 @@ fn safe_relative(value: &str) -> Result<PathBuf> {
     Ok(path.to_path_buf())
 }
 
-fn validate_name(name: &str) -> Result<()> {
+pub(crate) fn validate_name(name: &str) -> Result<()> {
     let trimmed = name.trim();
     if name.encode_utf16().count() > 255 {
         bail!("El nombre supera los 255 caracteres");
@@ -699,6 +711,31 @@ mod tests {
     fn extension_is_case_insensitive() {
         assert!(is_mp3(Path::new("ok.Mp3")));
         assert!(!is_mp3(Path::new("no.wav")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn private_import_work_is_never_catalogued() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().join("sonidos-data");
+        let mut store = SettingsStore::load(&data).unwrap();
+        store.data.settings.root = Some(temp.path().to_string_lossy().into_owned());
+        let private = data
+            .join(crate::import_audio::DATA_FOLDER)
+            .join("jobs")
+            .join("job-test");
+        fs::create_dir_all(&private).unwrap();
+        write_test_mp3(&private.join("encoded.mp3"));
+        write_test_mp3(&temp.path().join("visible.mp3"));
+        let catalog = LibraryManager::default().scan(&mut store).unwrap();
+        assert_eq!(catalog.sounds.len(), 1);
+        assert_eq!(catalog.sounds[0].name, "visible");
+        assert!(
+            !catalog
+                .categories
+                .iter()
+                .any(|category| category.name == crate::import_audio::DATA_FOLDER)
+        );
     }
     #[test]
     fn rejects_traversal_and_reserved_names() {

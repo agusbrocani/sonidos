@@ -19,6 +19,7 @@ jobs:
         with:
           node-version: '22.x'
       - run: npm ci
+      - run: npm run test:import-url
       - run: npm run build
       - run: rustup update stable --no-self-update
       - working-directory: src-tauri

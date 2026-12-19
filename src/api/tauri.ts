@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import type {
@@ -14,8 +14,18 @@ import type {
   TrashEntry,
 } from "../types";
 
+export interface ImportProgress {
+  stage: "validating" | "preparing" | "information" | "downloading" | "converting" | "checking" | "saving";
+  fraction: number | null;
+}
+
+type ImportOutcome = { status: "completed"; filename: string } | { status: "cancelled" };
+
 export const api = {
   bootstrap: () => invoke<BootstrapData>("bootstrap"),
+  importAudio: (url: string, root: string, category: string, onProgress: (value: ImportProgress) => void) =>
+    invoke<ImportOutcome>("start_audio_import", { url, root, category, progress: new Channel(onProgress) }),
+  cancelImport: () => invoke<void>("cancel_audio_import"),
   chooseRoot: async () => {
     const selected = await open({ directory: true, multiple: false, title: "Elegí la carpeta de sonidos" });
     return typeof selected === "string" ? invoke<LibrarySnapshot>("set_library_root", { path: selected }) : null;

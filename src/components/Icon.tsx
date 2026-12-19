@@ -1,6 +1,7 @@
 import type { ReactNode } from "react";
 
 const paths = {
+  download: <path d="M12 3v12m-4-4 4 4 4-4M4 16v4h16v-4" />,
   trash: <><path d="M3 6h18M9 6V4h6v2m4 0-1 14H6L5 6m5 4v6m4-6v6" /></>,
   folder: <path d="M21 18V7a2 2 0 0 0-2-2h-7L9 3H5a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2z" />,
   changeFolder: <><path d="M21 10V7a2 2 0 0 0-2-2h-7L9 3H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h3" /><path d="M11 14h10l-2-2m2 7H11l2 2" /></>,

@@ -116,6 +116,9 @@ button:disabled { opacity: .5; cursor: default; }
 .top-actions { flex: 0 1 auto; min-width: 0; display: flex; align-items: center; gap: 10px; }
 .category-trash { flex: none; display: inline-flex; align-items: center; gap: 6px; border: 1px solid var(--danger-border); border-radius: 7px; background: transparent; padding: 6px 9px; color: var(--danger); cursor: pointer; white-space: nowrap; font-size: 11px; }
 .category-trash:hover { background: var(--danger-bg); }
+.import-button { flex: none; display: inline-flex; align-items: center; gap: 6px; border-radius: 7px; padding: 6px 9px; cursor: pointer; white-space: nowrap; font-size: 11px; }
+.import-button:hover:not(:disabled) { background: var(--hover); }
+.import-button:disabled { opacity: .5; cursor: default; }
 .search { display: flex; align-items: center; gap: 7px; width: clamp(120px, 28cqw, 260px); height: 34px; padding: 0 5px 0 11px; border: 1px solid var(--line); border-radius: 8px; color: var(--muted); background: var(--field); }
 .search:focus-within { border-color: var(--accent-2); }
 .search input { min-width: 0; flex: 1; color: var(--text); background: transparent; border: 0; outline: 0; font-size: 12px; }
@@ -206,6 +209,9 @@ select { color: var(--text-secondary); background: var(--field); border: 1px sol
 .editor-body label { font-size: 13px; }
 .editor-body input, .editor-body select { width: 100%; padding: 9px 10px; border: 1px solid var(--line-strong); border-radius: 7px; background: var(--field); color: inherit; font-size: 13px; }
 .editor-body input[aria-invalid="true"] { border-color: var(--danger); }
+.import-path { padding: 8px 10px; border-radius: 7px; background: var(--panel); color: var(--text-secondary); font-size: 12px; overflow-wrap: anywhere; }
+.import-progress progress { width: 100%; height: 9px; margin-top: 6px; accent-color: var(--accent); }
+.panel .import-result { color: var(--success); }
 .panel .field-error { color: var(--danger); white-space: pre-line; overflow-wrap: anywhere; }
 .editor-panel .accent:disabled { opacity: 1; background: var(--hover); color: var(--muted); }
 .shortcut-capture { display: flex; min-height: 42px; align-items: center; justify-content: center; flex-wrap: wrap; gap: 6px; padding: 8px; border: 1px dashed var(--accent-border); border-radius: 8px; background: var(--accent-bg); color: var(--accent-text); font-size: 12px; cursor: pointer; }
@@ -259,7 +265,7 @@ select { color: var(--text-secondary); background: var(--field); border: 1px sol
 .fatal p { color: var(--danger); }
 @container (max-width: 620px) {
   .topbar { padding-inline: 12px; }
-  .category-trash span { display: none; }
+  .category-trash span, .import-button span { display: none; }
   .sound-table-wrap { padding-inline: 8px; }
   .sound-table th, .sound-table td { padding-inline: 6px; }
   .library-warnings { margin-inline: 8px; }

@@ -3448,15 +3448,17 @@ dependencies = [
 
 [[package]]
 name = "sonidos"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
+ "base64 0.23.1",
  "chrono",
  "cpal",
  "notify-debouncer-mini",
  "parking_lot",
  "serde",
  "serde_json",
+ "sha2",
  "symphonia",
  "tauri",
  "tauri-build",
@@ -3466,6 +3468,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "trash",
+ "url",
  "uuid",
  "walkdir",
  "windows",
