@@ -1,5 +1,5 @@
 import { getVersion } from "@tauri-apps/api/app";
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { displayPath } from "../libraryDisplay";
 import type { Category } from "../types";
 import { Icon } from "./Icon";
@@ -12,6 +12,7 @@ interface Props {
   onChooseRoot: () => void;
   onCreate: () => void;
   onOpenTrash: () => void;
+  importControls: ReactNode;
   width: number;
   maxWidth: number;
   onResize: (width: number) => void;
@@ -19,7 +20,7 @@ interface Props {
 
 export const minSidebarWidth = 156;
 
-export function Sidebar({ root, categories, selected, onSelect, onChooseRoot, onCreate, onOpenTrash, width, maxWidth, onResize }: Props) {
+export function Sidebar({ root, categories, selected, onSelect, onChooseRoot, onCreate, onOpenTrash, importControls, width, maxWidth, onResize }: Props) {
   const [version, setVersion] = useState<string>();
   const shownRoot = root ? displayPath(root) : "";
 
@@ -59,10 +60,13 @@ export function Sidebar({ root, categories, selected, onSelect, onChooseRoot, on
           );
         })}
       </nav>
-      <div className="sidebar-bottom">
-        <button onClick={onOpenTrash}><Icon name="trash" /><span>Papelera</span></button>
-        <button onClick={onChooseRoot}><Icon name="changeFolder" /><span>{root ? "Cambiar directorio de sonidos" : "Elegir directorio de sonidos"}</span></button>
-        {root && <small title={shownRoot} className="root-path">{shownRoot}</small>}
+      <div className="sidebar-footer">
+        {importControls}
+        <div className="sidebar-bottom">
+          <button onClick={onOpenTrash}><Icon name="trash" /><span>Papelera</span></button>
+          <button onClick={onChooseRoot}><Icon name="changeFolder" /><span>{root ? "Cambiar directorio de sonidos" : "Elegir directorio de sonidos"}</span></button>
+          {root && <small title={shownRoot} className="root-path">{shownRoot}</small>}
+        </div>
       </div>
       <div
         className="sidebar-resizer" role="separator" tabIndex={0} aria-label="Ancho de la barra lateral"

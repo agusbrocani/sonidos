@@ -61,7 +61,7 @@ El contador de **sonidos detectados** cuenta los archivos MP3 que Sonidos encont
 
 ### Importar audio
 
-Hacé clic en **Importar audio**, pegá el enlace de un video de YouTube, un Short o una canción de YouTube Music y elegí **Importar**. Si el enlace viene de una lista o de la radio, Sonidos descarga el video individual. Podés cambiar el destino antes de iniciar la descarga. Con **Seguir en segundo plano** podés cerrar el panel y poner otro enlace en espera. El progreso y los avisos aparecen en un espacio fijo entre la tabla y el reproductor. Los avisos de éxito y error duran seis segundos y se pueden cerrar antes. El reproductor sigue en el estado en el que estaba. Si ya existe un archivo con ese nombre, el nuevo recibe un número al final.
+Abrí **Importar audio** en la barra lateral, pegá el enlace de un video de YouTube, un Short o una canción de YouTube Music y elegí **Importar**. Si el enlace viene de una lista o de la radio, Sonidos descarga el video individual. Podés cambiar el destino antes de iniciar la descarga. Con **Seguir en segundo plano** podés cerrar el panel y poner otro enlace en espera. El progreso y los avisos aparecen encima de **Importar audio** en la barra lateral. Los avisos de éxito y error duran seis segundos y se pueden cerrar antes. El reproductor sigue en el estado en el que estaba. Si ya existe un archivo con ese nombre, el nuevo recibe un número al final.
 
 En el primer uso, Sonidos descarga y verifica las herramientas de importación automáticamente. [Detalles, dependencias y limitaciones de la importación](docs/importar-audio.md)
 

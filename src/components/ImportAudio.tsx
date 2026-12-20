@@ -1,5 +1,4 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { createPortal } from "react-dom";
 import { api, type ImportProgress } from "../api/tauri";
 import { importUrlError, maxImportUrlLength } from "../importUrl";
 import { displayPath } from "../libraryDisplay";
@@ -62,25 +61,22 @@ function ImportNotice({ notice, paused, dismiss, retry }: {
         if (!event.currentTarget.contains(event.relatedTarget)) setFocused(false);
       }}>
       <span role={notice.kind === "error" ? "alert" : "status"}>{notice.message}</span>
-      <div className="import-notice-actions">
-        {retryRequest && (
-          <button type="button" className="text-button" onClick={() => {
-            retry(retryRequest);
-            dismiss();
-          }}>Reintentar</button>
-        )}
-        <button type="button" className="icon-button" title="Cerrar aviso" aria-label="Cerrar aviso"
-          onClick={dismiss}><Icon name="close" /></button>
-      </div>
+      <button type="button" className="icon-button" title="Cerrar aviso" aria-label="Cerrar aviso"
+        onClick={dismiss}><Icon name="close" /></button>
+      {retryRequest && (
+        <button type="button" className="text-button import-retry" onClick={() => {
+          retry(retryRequest);
+          dismiss();
+        }}>Reintentar</button>
+      )}
     </div>
   );
 }
 
-export function ImportAudio({ library, selected, trashOpen, activityTarget }: {
+export function ImportAudio({ library, selected, trashOpen }: {
   library: LibrarySnapshot;
   selected: string;
   trashOpen: boolean;
-  activityTarget: HTMLDivElement | null;
 }) {
   const [form, setForm] = useState<ImportForm>();
   const [active, setActive] = useState<ImportRequest>();
@@ -107,7 +103,7 @@ export function ImportAudio({ library, selected, trashOpen, activityTarget }: {
   function notify(notice: Notice) {
     const id = nextNoticeId.current++;
     const dismiss = () => setNotices((items) => items.filter((item) => item.id !== id));
-    setNotices((items) => [...items, { id, notice, dismiss }]);
+    setNotices((items) => [{ id, notice, dismiss }, ...items]);
   }
 
   async function downloadQueue() {
@@ -173,10 +169,25 @@ export function ImportAudio({ library, selected, trashOpen, activityTarget }: {
 
   return (
     <>
-      <button type="button" className="import-button secondary" disabled={trashOpen || !library.root}
-        title="Importar audio" aria-label="Importar audio" onClick={() => setForm({ url: "", category: selected })}>
-        <Icon name="download" /> <span>Importar audio</span>
-      </button>
+      <section className="sidebar-import" aria-label="Descargas de audio">
+        {notices.length > 0 && <div className="import-notice-list">
+          {notices.map(({ id, notice, dismiss }) => <ImportNotice key={id} notice={notice}
+            paused={Boolean(form || confirmCancel)} dismiss={dismiss}
+            retry={(request) => setForm({ url: request.url, category: request.root === library.root ? request.category : selected })} />)}
+        </div>}
+        {active && <div className="import-active">
+          <span role="status">{status}{waiting > 0 && ` · ${waiting} en espera`}</span>
+          <div className="import-active-controls">
+            <progress aria-label={status} max={1} value={cancelling ? undefined : progress?.fraction ?? undefined} />
+            <button type="button" className="text-button"
+              onClick={() => setForm({ url: active.url, category: active.category, request: active })}>Ver descarga</button>
+          </div>
+        </div>}
+        <button type="button" className="import-button" disabled={trashOpen || !library.root}
+          title="Importar audio" aria-label="Importar audio" onClick={() => setForm({ url: "", category: selected })}>
+          <Icon name="download" /> <span>Importar audio</span>
+        </button>
+      </section>
       {form && <Modal className="editor-panel" aria-labelledby="import-title" onDismiss={() => setForm(undefined)}>
         <form onSubmit={submit} noValidate>
           <header><h2 id="import-title">Importar audio</h2></header>
@@ -218,24 +229,6 @@ export function ImportAudio({ library, selected, trashOpen, activityTarget }: {
       {confirmCancel && <ConfirmDialog question="¿Estás seguro de que querés cancelar la importación?"
         confirmLabel="Cancelar importación" dismissLabel="Seguir importando"
         onClose={() => setConfirmCancel(undefined)} onConfirm={() => cancel(confirmCancel)} />}
-      {activityTarget && (active || notices.length > 0) && createPortal(
-        <aside className="import-notifications" aria-label="Descargas de audio">
-          {active && <div className="import-active">
-            <div className="import-progress">
-              <span role="status">{status}{waiting > 0 && ` · ${waiting} en espera`}</span>
-              <progress aria-label={status} max={1} value={cancelling ? undefined : progress?.fraction ?? undefined} />
-            </div>
-            <button type="button" className="text-button"
-              onClick={() => setForm({ url: active.url, category: active.category, request: active })}>Ver descarga</button>
-          </div>}
-          {notices.length > 0 && <div className="import-notice-list">
-            {notices.map(({ id, notice, dismiss }) => <ImportNotice key={id} notice={notice}
-              paused={Boolean(form || confirmCancel)} dismiss={dismiss}
-              retry={(request) => setForm({ url: request.url, category: request.root === library.root ? request.category : selected })} />)}
-          </div>}
-        </aside>,
-        activityTarget,
-      )}
     </>
   );
 }

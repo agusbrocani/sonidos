@@ -31,7 +31,6 @@ export default function App() {
   const [requestedMode, setRequestedMode] = useState<OutputMode>();
   const [connectingAudio, setConnectingAudio] = useState(false);
   const [trashOpen, setTrashOpen] = useState(false);
-  const [importActivity, setImportActivity] = useState<HTMLDivElement | null>(null);
   const [editor, setEditor] = useState<Editor>();
   const [confirmation, setConfirmation] = useState<Confirmation>();
   const [selection, setSelection] = useState<string>();
@@ -223,6 +222,7 @@ export default function App() {
         onChooseRoot={chooseRoot}
         onCreate={() => setEditor({ kind: "category", parent: state.selectedCategory })}
         onOpenTrash={() => { state.run(api.trash, state.replaceTrash); setTrashOpen(true); }}
+        importControls={<ImportAudio library={data.library} selected={state.selectedCategory} trashOpen={trashOpen} />}
         width={sidebarWidth}
         maxWidth={maxSidebarWidth}
         onResize={(width) => setSidebarWidth(Math.max(minSidebarWidth, Math.min(width, maxSidebarWidth)))}
@@ -234,7 +234,6 @@ export default function App() {
           </div>
           <div className="top-actions">
             {selectedCategory && <button className="category-trash" onClick={trashCategory} aria-label="Enviar carpeta a papelera" title="Enviar carpeta a papelera"><Icon name="trash" /><span>Enviar carpeta a papelera</span></button>}
-            <ImportAudio library={data.library} selected={state.selectedCategory} trashOpen={trashOpen} activityTarget={importActivity} />
             <div className="search" role="search">
               <span aria-hidden="true">⌕</span>
               <input ref={searchInput} aria-label="Buscar sonidos" value={query} onChange={(event) => state.setQuery(event.target.value)}
@@ -261,7 +260,6 @@ export default function App() {
               onRename={(sound) => setEditor({ kind: "rename", sound })}
               onMove={(sound) => setEditor({ kind: "move", sound })}
               onShortcut={(sound) => configureShortcut("sound:" + sound.id, sound.name, sound.shortcut ?? undefined)} onTrash={trashSound} />}
-        <div className="import-activity-slot" ref={setImportActivity} />
       </main>
       <Player state={data.playback} audioStatus={audioStatus} connectingAudio={connectingAudio} canPlay={count > 0}
         shuffle={state.shuffle} settingShuffle={settingShuffle} onShuffle={toggleShuffle}
