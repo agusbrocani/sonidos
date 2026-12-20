@@ -227,10 +227,10 @@ select { color: var(--text-secondary); background: var(--field); border: 1px sol
 .import-retry { grid-column: 1 / -1; justify-self: start; min-height: 24px; }
 .import-notice-success { background: var(--success-bg); border-color: var(--success-border); color: var(--success); }
 .import-notice-error { background: var(--danger-bg); border-color: var(--danger-border); color: var(--danger); }
-.import-active { display: grid; flex: none; gap: 2px; min-width: 0; padding: 5px 9px; color: var(--text-secondary); font-size: 11px; }
-.import-active-controls { display: flex; align-items: center; gap: 8px; }
-.import-active progress { flex: 1; min-width: 0; height: 5px; accent-color: var(--accent); }
-.import-active button { flex: none; font-size: inherit; }
+.import-active { display: grid; grid-template-columns: minmax(0, 1fr); flex: none; gap: 2px; min-width: 0; padding: 5px 9px; color: var(--text-secondary); font-size: 11px; }
+.import-active-controls { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 8px; }
+.import-active progress { width: 100%; min-width: 0; height: 5px; accent-color: var(--accent); }
+.import-active button { font-size: inherit; }
 .panel .field-error { color: var(--danger); white-space: pre-line; overflow-wrap: anywhere; }
 .editor-panel .accent:disabled { opacity: 1; background: var(--hover); color: var(--muted); }
 .shortcut-capture { display: flex; min-height: 42px; align-items: center; justify-content: center; flex-wrap: wrap; gap: 6px; padding: 8px; border: 1px dashed var(--accent-border); border-radius: 8px; background: var(--accent-bg); color: var(--accent-text); font-size: 12px; cursor: pointer; }

@@ -15,7 +15,7 @@ import type {
 } from "../types";
 
 export interface ImportProgress {
-  stage: "validating" | "preparing" | "information" | "downloading" | "converting" | "checking" | "saving";
+  stage: "validating" | "preparing" | "information" | "connecting" | "downloading" | "converting" | "checking" | "saving";
   fraction: number | null;
 }
 

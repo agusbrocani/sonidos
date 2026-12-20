@@ -88,6 +88,7 @@ pub(crate) enum Stage {
     Validating,
     Preparing,
     Information,
+    Connecting,
     Downloading,
     Converting,
     Checking,
@@ -100,6 +101,7 @@ impl Stage {
             Self::Validating => "Falló la validación del enlace o del destino.",
             Self::Preparing => "Falló la preparación de las herramientas.",
             Self::Information => "Falló la consulta de información del enlace.",
+            Self::Connecting => "No se pudo iniciar la descarga del audio.",
             Self::Downloading => "Falló la descarga del audio.",
             Self::Converting => "Falló la conversión a MP3.",
             Self::Checking => "Falló la validación del MP3.",
@@ -259,10 +261,7 @@ fn run(
     report(Stage::Information, None);
     let media = provider::youtube(&id, operation, working, &yt_dlp)?;
     // Start using the temporary media URL before preparing the conversion tools.
-    report(Stage::Downloading, media.size.map(|_| 0.0));
-    download_audio(operation, working, &media, |fraction| {
-        report(Stage::Downloading, fraction)
-    })?;
+    download_audio(operation, working, &media, &report)?;
 
     report(Stage::Preparing, None);
     let tools = Tools::prepare(operation, &cache, working)?;
@@ -311,8 +310,9 @@ fn download_audio(
     operation: &Operation,
     work: &Path,
     media: &provider::Media,
-    mut progress: impl FnMut(Option<f64>),
+    progress: impl Fn(Stage, Option<f64>),
 ) -> Result<()> {
+    progress(Stage::Connecting, None);
     let proxy = Proxy::start(Network::Download, operation.deadline)?;
     let content = work.join("source.media");
     let deadline = operation
@@ -320,7 +320,8 @@ fn download_audio(
         .min(Instant::now() + MEDIA_DOWNLOAD_TIMEOUT);
     let mut can_retry = true;
     loop {
-        let mut previous = 0_u64;
+        let mut started = false;
+        let mut previous = None;
         let downloaded = fetch(
             operation,
             &proxy,
@@ -329,12 +330,19 @@ fn download_audio(
             MAX_INPUT,
             deadline.saturating_duration_since(Instant::now()),
             |received| {
-                if let Some(total) = media.size {
-                    let percent = received.saturating_mul(100) / total;
-                    if percent > previous && percent < 100 {
-                        previous = percent;
-                        progress(Some(percent as f64 / 100.0));
-                    }
+                if received == 0 {
+                    return;
+                }
+                let percent = media
+                    .size
+                    .map(|total| (received.saturating_mul(100) / total).min(100));
+                if !started || percent != previous {
+                    started = true;
+                    previous = percent;
+                    progress(
+                        Stage::Downloading,
+                        percent.map(|value| value as f64 / 100.0),
+                    );
                 }
             },
         );
@@ -344,7 +352,7 @@ fn download_audio(
             {
                 operation.check()?;
                 fs::remove_file(&content).context("No se pudo limpiar la descarga incompleta")?;
-                progress(None);
+                progress(Stage::Connecting, None);
                 can_retry = false;
             }
             result => {
@@ -792,7 +800,7 @@ mod tests {
         let media = provider::youtube(&id, &operation, &work, &yt_dlp).unwrap();
         assert!(media.duration > 0.0);
         if std::env::var_os("SONIDOS_IMPORT_TEST_YOUTUBE_DOWNLOAD").is_some() {
-            download_audio(&operation, &work, &media, |_| {}).unwrap();
+            download_audio(&operation, &work, &media, |_, _| {}).unwrap();
             let tools = Tools::prepare(&operation, &cache, &work).unwrap();
             let encoded = convert(&operation, &work, &tools, &media, |_| {}).unwrap();
             verify(&operation, &work, &tools, &encoded, &media).unwrap();

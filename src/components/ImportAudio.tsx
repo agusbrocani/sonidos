@@ -13,6 +13,7 @@ const progressLabels: Record<ImportProgress["stage"], string> = {
   validating: "Validando enlace y destino…",
   preparing: "Preparando herramientas de importación…",
   information: "Obteniendo información…",
+  connecting: "Esperando el audio de YouTube…",
   downloading: "Descargando audio…",
   converting: "Convirtiendo a MP3…",
   checking: "Validando el MP3…",
