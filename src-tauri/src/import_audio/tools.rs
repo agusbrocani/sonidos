@@ -194,6 +194,10 @@ fn provision(
     verified(operation, destination, spec)
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("La conexión se interrumpió durante la descarga.")]
+pub(super) struct InterruptedTransfer;
+
 pub(super) fn fetch(
     operation: &Operation,
     proxy: &Proxy,
@@ -268,28 +272,31 @@ pub(super) fn fetch(
     if status != 0 {
         eprintln!("La transferencia HTTPS del importador terminó con código {status}.");
     }
+    let http_status = || -> Result<Option<u16>> {
+        let output = read_limited(response.path(), 8)?;
+        Ok(std::str::from_utf8(&output)
+            .ok()
+            .and_then(|value| value.parse().ok()))
+    };
     match status {
-        22 => {
-            let output = read_limited(response.path(), 8)?;
-            let code = std::str::from_utf8(&output)
-                .ok()
-                .and_then(|value| value.parse::<u16>().ok());
-            match code {
-                Some(code @ (401 | 403)) => {
-                    anyhow::bail!("El servidor rechazó el acceso al archivo (HTTP {code}).")
-                }
-                Some(code @ (404 | 410)) => {
-                    anyhow::bail!("El archivo ya no está disponible en el servidor (HTTP {code}).")
-                }
-                Some(429) => anyhow::bail!(
-                    "El servidor limitó temporalmente las descargas (HTTP 429). Probá más tarde."
-                ),
-                Some(code @ 400..=599) => {
-                    anyhow::bail!("El servidor no pudo entregar el archivo (HTTP {code}).")
-                }
-                _ => anyhow::bail!("El servidor rechazó la descarga."),
-            }
+        18 | 56 if matches!(http_status()?, Some(200 | 206)) && file_size(output, maximum)? > 0 => {
+            return Err(InterruptedTransfer.into());
         }
+        22 => match http_status()? {
+            Some(code @ (401 | 403)) => {
+                anyhow::bail!("El servidor rechazó el acceso al archivo (HTTP {code}).")
+            }
+            Some(code @ (404 | 410)) => {
+                anyhow::bail!("El archivo ya no está disponible en el servidor (HTTP {code}).")
+            }
+            Some(429) => anyhow::bail!(
+                "El servidor limitó temporalmente las descargas (HTTP 429). Probá más tarde."
+            ),
+            Some(code @ 400..=599) => {
+                anyhow::bail!("El servidor no pudo entregar el archivo (HTTP {code}).")
+            }
+            _ => anyhow::bail!("El servidor rechazó la descarga."),
+        },
         23 => anyhow::bail!("No se pudo escribir la descarga en disco."),
         28 => anyhow::bail!("Se agotó el tiempo de espera de la conexión."),
         35 | 51 | 60 => anyhow::bail!("No se pudo verificar la conexión HTTPS."),

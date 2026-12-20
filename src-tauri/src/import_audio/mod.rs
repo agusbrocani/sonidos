@@ -23,8 +23,8 @@ use std::{
 use storage::{Directory, ensure_space, file_size, read_limited};
 use tauri::{AppHandle, Manager, ipc::Channel};
 use tools::{
-    MAX_DURATION, MAX_INPUT, MAX_OUTPUT, MEDIA_DOWNLOAD_TIMEOUT, MIB, Tools, arguments, capture,
-    fetch, prepare_yt_dlp,
+    InterruptedTransfer, MAX_DURATION, MAX_INPUT, MAX_OUTPUT, MEDIA_DOWNLOAD_TIMEOUT, MIB, Tools,
+    arguments, capture, fetch, prepare_yt_dlp,
 };
 
 const JOB_TIMEOUT: Duration = Duration::from_secs(8 * 60);
@@ -138,13 +138,20 @@ pub(crate) async fn start_audio_import(
         .imports
         .begin()
         .map_err(|error| error.to_string())?;
+    let (updates, mut pending) = tauri::async_runtime::channel(16);
+    tauri::async_runtime::spawn(async move {
+        while let Some(update) = pending.recv().await {
+            let _ = progress.send(update);
+        }
+    });
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
         let _lease = ReleaseSlot(&state.imports);
         let current_stage = Cell::new(Stage::Validating);
         let report = |stage, fraction| {
             current_stage.set(stage);
-            let _ = progress.send(Progress { stage, fraction });
+            // UI updates are best-effort and never hold up the download worker.
+            let _ = updates.try_send(Progress { stage, fraction });
         };
         match run(&app, &operation, &url, &root, &category, report) {
             Ok(outcome) => Ok(outcome),
@@ -254,7 +261,7 @@ fn run(
     // Start using the temporary media URL before preparing the conversion tools.
     report(Stage::Downloading, media.size.map(|_| 0.0));
     download_audio(operation, working, &media, |fraction| {
-        report(Stage::Downloading, Some(fraction))
+        report(Stage::Downloading, fraction)
     })?;
 
     report(Stage::Preparing, None);
@@ -304,34 +311,51 @@ fn download_audio(
     operation: &Operation,
     work: &Path,
     media: &provider::Media,
-    mut progress: impl FnMut(f64),
+    mut progress: impl FnMut(Option<f64>),
 ) -> Result<()> {
     let proxy = Proxy::start(Network::Download, operation.deadline)?;
     let content = work.join("source.media");
-    let mut previous = 0_u64;
-    let downloaded = fetch(
-        operation,
-        &proxy,
-        &media.url,
-        &content,
-        MAX_INPUT,
-        MEDIA_DOWNLOAD_TIMEOUT,
-        |received| {
-            if let Some(total) = media.size {
-                let percent = received.saturating_mul(100) / total;
-                if percent > previous && percent < 100 {
-                    previous = percent;
-                    progress(percent as f64 / 100.0);
+    let deadline = operation
+        .deadline
+        .min(Instant::now() + MEDIA_DOWNLOAD_TIMEOUT);
+    let mut can_retry = true;
+    loop {
+        let mut previous = 0_u64;
+        let downloaded = fetch(
+            operation,
+            &proxy,
+            &media.url,
+            &content,
+            MAX_INPUT,
+            deadline.saturating_duration_since(Instant::now()),
+            |received| {
+                if let Some(total) = media.size {
+                    let percent = received.saturating_mul(100) / total;
+                    if percent > previous && percent < 100 {
+                        previous = percent;
+                        progress(Some(percent as f64 / 100.0));
+                    }
                 }
+            },
+        );
+        match downloaded {
+            Err(error)
+                if can_retry && error.is::<InterruptedTransfer>() && Instant::now() < deadline =>
+            {
+                operation.check()?;
+                fs::remove_file(&content).context("No se pudo limpiar la descarga incompleta")?;
+                progress(None);
+                can_retry = false;
             }
-        },
-    )?;
-    let length = file_size(&content, MAX_INPUT)?;
-    ensure!(
-        downloaded && length > 0,
-        "No se pudo descargar el audio. Revisá la conexión o probá más tarde."
-    );
-    Ok(())
+            result => {
+                ensure!(
+                    result? && file_size(&content, MAX_INPUT)? > 0,
+                    "No se pudo descargar el audio. Revisá la conexión o probá más tarde."
+                );
+                return Ok(());
+            }
+        }
+    }
 }
 
 fn subdirectory(path: &Path) -> Result<Directory> {
