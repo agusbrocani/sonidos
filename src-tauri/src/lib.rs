@@ -6,6 +6,8 @@ mod explorer;
 #[cfg(windows)]
 mod import_audio;
 mod library;
+#[cfg(windows)]
+mod maintenance;
 mod models;
 mod playback;
 mod settings;
@@ -43,8 +45,11 @@ pub struct AppState {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let context = tauri::generate_context!();
     #[cfg(windows)]
-    if let Some(exit_code) = cable_setup::handle_installer_args() {
+    if let Some(exit_code) = maintenance::handle_installer_args(&context.config().identifier)
+        .or_else(|| cable_setup::handle_installer_args(&context.config().identifier))
+    {
         std::process::exit(exit_code);
     }
 
@@ -138,7 +143,7 @@ pub fn run() {
             import_audio::cancel_audio_import,
         ]);
     let app = builder
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("No se pudo construir Sonidos");
     app.run(|handle, event| {
         if matches!(

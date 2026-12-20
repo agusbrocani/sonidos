@@ -4,7 +4,7 @@ mod provider;
 mod storage;
 mod tools;
 
-use crate::{AppState, library, models::LibrarySnapshot};
+use crate::{AppState, commands, library};
 use anyhow::{Context, Result, ensure};
 use network::{Network, Proxy};
 use parking_lot::{Condvar, Mutex};
@@ -21,7 +21,7 @@ use std::{
     time::{Duration, Instant},
 };
 use storage::{Directory, ensure_space, file_size, read_limited};
-use tauri::{AppHandle, Emitter, Manager, ipc::Channel};
+use tauri::{AppHandle, Manager, ipc::Channel};
 use tools::{
     MAX_DURATION, MAX_INPUT, MAX_OUTPUT, MEDIA_DOWNLOAD_TIMEOUT, MIB, Tools, arguments, capture,
     fetch, prepare_yt_dlp,
@@ -92,7 +92,6 @@ pub(crate) enum Stage {
     Converting,
     Checking,
     Saving,
-    Playing,
 }
 
 impl Stage {
@@ -105,7 +104,6 @@ impl Stage {
             Self::Converting => "Falló la conversión a MP3.",
             Self::Checking => "Falló la validación del MP3.",
             Self::Saving => "Falló el guardado en la biblioteca.",
-            Self::Playing => "Falló la reproducción del MP3.",
         }
     }
 }
@@ -123,10 +121,7 @@ pub(crate) struct Progress {
     rename_all_fields = "camelCase"
 )]
 pub(crate) enum Outcome {
-    Completed {
-        filename: String,
-        playback_error: Option<String>,
-    },
+    Completed { filename: String },
     Cancelled,
 }
 
@@ -295,12 +290,13 @@ fn run(
         storage::publish(&destination, &media.title, staged)?
     };
     drop(destination);
-    report(Stage::Playing, None);
-    let playback_error = play_imported(app, &state, &root, category, &filename).err();
-    Ok(Outcome::Completed {
-        filename,
-        playback_error,
-    })
+    if let Err(error) = commands::rescan_library(app.clone(), state) {
+        commands::emit_error(
+            app,
+            format!("El MP3 se guardó. No se pudo actualizar la biblioteca: {error}"),
+        );
+    }
+    Ok(Outcome::Completed { filename })
 }
 
 fn download_audio(
@@ -337,43 +333,6 @@ fn download_audio(
     Ok(())
 }
 
-fn play_imported(
-    app: &AppHandle,
-    state: &AppState,
-    root: &Path,
-    category: &str,
-    filename: &str,
-) -> std::result::Result<(), String> {
-    let snapshot = {
-        let mut settings = state.settings.lock();
-        if settings.data.settings.root.as_deref().map(Path::new) != Some(root) {
-            return Err("La biblioteca cambió antes de reproducir el MP3.".into());
-        }
-        state
-            .library
-            .scan(&mut settings)
-            .map_err(|error| error.to_string())?
-    };
-    let _ = app.emit("library-changed", &snapshot);
-    let sound_id = imported_sound_id(&snapshot, category, filename)
-        .ok_or_else(|| "La biblioteca no encontró el MP3 guardado.".to_owned())?;
-    crate::commands::play_sound(app.clone(), app.state(), sound_id.to_owned(), None)?;
-    Ok(())
-}
-
-fn imported_sound_id<'a>(
-    snapshot: &'a LibrarySnapshot,
-    category: &str,
-    filename: &str,
-) -> Option<&'a str> {
-    let relative_path = Path::new(category).join(filename);
-    snapshot
-        .sounds
-        .iter()
-        .find(|sound| Path::new(&sound.relative_path) == relative_path)
-        .map(|sound| sound.id.as_str())
-}
-
 fn subdirectory(path: &Path) -> Result<Directory> {
     match fs::create_dir(path) {
         Ok(()) => {}
@@ -401,10 +360,35 @@ fn cleanup_jobs(jobs: &Path, root: &Path) {
         {
             continue;
         }
-        if storage::recover_staging(&path, root) {
+        if storage::recover_staging(&path, Some(root)) {
             let _ = fs::remove_dir_all(path);
         }
     }
+}
+
+pub(crate) fn recover_for_maintenance(data_dir: &Path) -> Result<()> {
+    let jobs = data_dir.canonicalize()?.join(DATA_FOLDER).join("jobs");
+    let jobs = match fs::symlink_metadata(&jobs) {
+        Ok(metadata) if metadata.is_dir() && !library::is_reparse_point(&metadata) => jobs,
+        Ok(_) => anyhow::bail!("El espacio temporal de importación contiene un enlace."),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    let jobs = Directory::open(&jobs)?;
+    for entry in fs::read_dir(&jobs.path)? {
+        let entry = entry?;
+        let metadata = fs::symlink_metadata(entry.path())?;
+        if entry.file_name().to_string_lossy().starts_with("job-")
+            && metadata.is_dir()
+            && !library::is_reparse_point(&metadata)
+        {
+            ensure!(
+                storage::recover_staging(&entry.path(), None),
+                "No se pudo limpiar un temporal de importación. Verificá que la carpeta donde lo guardaste siga disponible."
+            );
+        }
+    }
+    Ok(())
 }
 
 fn convert(
@@ -618,34 +602,6 @@ mod tests {
             drop(lease);
         });
         assert!(imports.begin().is_err());
-    }
-
-    #[test]
-    fn autoplay_targets_the_new_file_in_its_destination() {
-        let scratch = tempfile::tempdir().unwrap();
-        let root = scratch.path().join("library");
-        fs::create_dir_all(root.join("Categoría")).unwrap();
-        library::write_test_mp3(&root.join("Pista (2).mp3"));
-        library::write_test_mp3(&root.join("Categoría").join("Pista.mp3"));
-        library::write_test_mp3(&root.join("Categoría").join("Pista (2).mp3"));
-        let mut settings =
-            crate::settings::SettingsStore::load(&scratch.path().join("settings")).unwrap();
-        settings.data.settings.root = Some(root.to_string_lossy().into_owned());
-        let library = library::LibraryManager::default();
-        let snapshot = library.scan(&mut settings).unwrap();
-        let imported = imported_sound_id(&snapshot, "Categoría", "Pista (2).mp3").unwrap();
-        assert_eq!(
-            library
-                .sound_path(imported)
-                .unwrap()
-                .canonicalize()
-                .unwrap(),
-            root.join("Categoría")
-                .join("Pista (2).mp3")
-                .canonicalize()
-                .unwrap()
-        );
-        assert!(imported_sound_id(&snapshot, "Inexistente", "Pista (2).mp3").is_none());
     }
 
     #[test]

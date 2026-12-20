@@ -222,7 +222,7 @@ pub(super) fn stage(
     Ok(staged)
 }
 
-pub(super) fn recover_staging(work: &Path, root: &Path) -> bool {
+pub(super) fn recover_staging(work: &Path, root: Option<&Path>) -> bool {
     let journal = work.join("staging.json");
     let Ok(data) = read_limited(&journal, 32 * 1024) else {
         return true;
@@ -230,11 +230,12 @@ pub(super) fn recover_staging(work: &Path, root: &Path) -> bool {
     let Ok(staging) = serde_json::from_slice::<Staging>(&data) else {
         return true;
     };
-    if staging.root != root {
+    if root.is_some_and(|root| staging.root != root) {
         return false;
     }
-    let Ok(directory) = Directory::destination(root, &staging.category) else {
-        return false;
+    let directory = match Directory::destination(&staging.root, &staging.category) {
+        Ok(directory) => directory,
+        Err(_) => return false,
     };
     if directory.identity().ok() != Some(staging.identity) {
         return false;
@@ -363,7 +364,7 @@ mod tests {
         let abandoned = root.join(format!("{}.tmp", stage_prefix(journal.id)));
         fs::write(&abandoned, b"leftover").unwrap();
         drop(destination);
-        assert!(recover_staging(&work, &root));
+        assert!(recover_staging(&work, Some(&root)));
         assert!(!abandoned.exists());
     }
 }

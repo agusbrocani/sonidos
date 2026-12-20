@@ -231,6 +231,8 @@ pub(super) fn fetch(
         "",
         "--proxy",
         &proxy.url,
+        "--write-out",
+        "%{http_code}",
     ]);
     args.extend([
         "--max-filesize".into(),
@@ -241,13 +243,21 @@ pub(super) fn fetch(
         url.into(),
     ]);
     let mut transfer = TransferProgress::new(Instant::now());
+    let response = tempfile::Builder::new().prefix("http-").tempfile_in(work)?;
     let status = operation
-        .run_status(&curl, &args, work, None, timeout, || {
-            let size = file_size(output, maximum)?;
-            transfer.observe(size, Instant::now())?;
-            observed(size);
-            Ok(())
-        })
+        .run_status(
+            &curl,
+            &args,
+            work,
+            Some(response.as_file()),
+            timeout,
+            || {
+                let size = file_size(output, maximum)?;
+                transfer.observe(size, Instant::now())?;
+                observed(size);
+                Ok(())
+            },
+        )
         .map_err(|error| {
             if error.is::<ProcessTimeout>() {
                 anyhow::anyhow!("La transferencia superó el tiempo máximo de esta etapa.")
@@ -259,6 +269,27 @@ pub(super) fn fetch(
         eprintln!("La transferencia HTTPS del importador terminó con código {status}.");
     }
     match status {
+        22 => {
+            let output = read_limited(response.path(), 8)?;
+            let code = std::str::from_utf8(&output)
+                .ok()
+                .and_then(|value| value.parse::<u16>().ok());
+            match code {
+                Some(code @ (401 | 403)) => {
+                    anyhow::bail!("El servidor rechazó el acceso al archivo (HTTP {code}).")
+                }
+                Some(code @ (404 | 410)) => {
+                    anyhow::bail!("El archivo ya no está disponible en el servidor (HTTP {code}).")
+                }
+                Some(429) => anyhow::bail!(
+                    "El servidor limitó temporalmente las descargas (HTTP 429). Probá más tarde."
+                ),
+                Some(code @ 400..=599) => {
+                    anyhow::bail!("El servidor no pudo entregar el archivo (HTTP {code}).")
+                }
+                _ => anyhow::bail!("El servidor rechazó la descarga."),
+            }
+        }
         23 => anyhow::bail!("No se pudo escribir la descarga en disco."),
         28 => anyhow::bail!("Se agotó el tiempo de espera de la conexión."),
         35 | 51 | 60 => anyhow::bail!("No se pudo verificar la conexión HTTPS."),

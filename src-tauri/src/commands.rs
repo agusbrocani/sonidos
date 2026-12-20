@@ -408,14 +408,14 @@ pub fn open_vb_cable_download() -> CommandResult<()> {
 }
 
 #[tauri::command]
-pub async fn install_vb_cable() -> CommandResult<AudioDevices> {
-    tauri::async_runtime::spawn_blocking(|| {
+pub async fn install_vb_cable(app: AppHandle) -> CommandResult<AudioDevices> {
+    tauri::async_runtime::spawn_blocking(move || {
         command((|| {
             let devices = AudioEngineFacade::devices()?;
             if devices.virtual_available {
                 return Ok(devices);
             }
-            crate::cable_setup::open_installer()?;
+            crate::cable_setup::open_installer(&app.path().app_local_data_dir()?)?;
             AudioEngineFacade::devices()
         })())
     })

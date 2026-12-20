@@ -1,7 +1,8 @@
 use anyhow::Result;
+use std::path::Path;
 
 #[cfg(windows)]
-pub fn handle_installer_args() -> Option<i32> {
+pub fn handle_installer_args(identifier: &str) -> Option<i32> {
     use crate::audio::AudioEngine;
 
     match std::env::args_os().nth(1)?.to_str()? {
@@ -14,7 +15,7 @@ pub fn handle_installer_args() -> Option<i32> {
                 if devices.virtual_available {
                     Ok(())
                 } else {
-                    open_installer()
+                    open_installer(&crate::maintenance::local_data_dir(identifier)?)
                 }
             }) {
                 Ok(()) => 0,
@@ -29,7 +30,7 @@ pub fn handle_installer_args() -> Option<i32> {
 }
 
 #[cfg(windows)]
-pub fn open_installer() -> Result<()> {
+pub fn open_installer(data_dir: &Path) -> Result<()> {
     use anyhow::{Context, bail};
     use std::{os::windows::process::CommandExt, path::PathBuf, process::Command};
 
@@ -39,7 +40,10 @@ pub fn open_installer() -> Result<()> {
     let _guard = INSTALLING
         .try_lock()
         .context("Ya está abierto el asistente de VB-CABLE")?;
-    let temporary = tempfile::tempdir().context("No se pudo preparar el paquete de VB-CABLE")?;
+    let work = data_dir.join(crate::maintenance::INSTALLER_TEMP);
+    std::fs::create_dir_all(&work)?;
+    let temporary =
+        tempfile::tempdir_in(&work).context("No se pudo preparar el paquete de VB-CABLE")?;
     std::fs::write(
         temporary.path().join("driver.zip"),
         include_bytes!("../vendor/VBCABLE_Driver_Pack46.zip"),
@@ -74,6 +78,6 @@ pub fn open_installer() -> Result<()> {
 }
 
 #[cfg(not(windows))]
-pub fn open_installer() -> Result<()> {
+pub fn open_installer(_data_dir: &Path) -> Result<()> {
     anyhow::bail!("La instalación de VB-CABLE desde Sonidos está disponible en Windows")
 }

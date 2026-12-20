@@ -8,10 +8,13 @@ Este documento identifica los componentes de terceros que se distribuyen con Son
 - **Discord** se menciona para explicar la configuración de audio del cliente. Sonidos usa los dispositivos de Windows para esa compatibilidad. [Directrices de marca de Discord](https://discord.com/branding)
 - **Microsoft Edge WebView2** es el runtime de la interfaz en Windows. El instalador de Sonidos incluye el instalador autónomo de Microsoft y lo ejecuta si WebView2 falta en el equipo. El ZIP de avisos incluye la licencia y el `NOTICE` del SDK 1.0.3800.47, que provee el cargador enlazado a Sonidos. [Distribución de WebView2](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/distribution) · [SDK de Microsoft en NuGet](https://www.nuget.org/packages/Microsoft.Web.WebView2/1.0.3800.47)
 - **NSIS 3.13** y **nsis-tauri-utils 0.6.1** forman parte del instalador para Windows. El archivo de avisos incluye los textos que acompañan sus paquetes. [Licencias de NSIS](https://nsis.sourceforge.io/Docs/AppendixI.html) · [Fuente de NSIS 3.13](https://sourceforge.net/projects/nsis/files/NSIS%203/3.13/) · [Fuente de nsis-tauri-utils 0.6.1](https://github.com/tauri-apps/nsis-tauri-utils/tree/nsis_tauri_utils-v0.6.1)
+- **Tauri CLI 2.13.0** aporta la plantilla NSIS usada para construir el instalador. La plantilla se adapta para las opciones de mantenimiento de Sonidos y está disponible bajo MIT o Apache-2.0. [Plantilla de Tauri](https://github.com/tauri-apps/tauri/blob/tauri-cli-v2.13.0/crates/tauri-bundler/src/bundle/windows/nsis/installer.nsi)
 
 ## Dependencias de software
 
 La función opcional **Importar audio** descarga yt-dlp, FFmpeg y FFprobe desde sus publicaciones oficiales o las compilaciones de Windows enlazadas por FFmpeg. Sonidos verifica los archivos que descarga. Las versiones, licencias, fuentes y procedimiento de actualización están en la [documentación de importación](docs/importar-audio.md).
+
+**JavaScript Obfuscator 5.12.0** transforma el JavaScript durante la compilación y se distribuye bajo BSD-2-Clause. El ZIP de avisos incluye su licencia. [Paquete y licencia](https://www.npmjs.com/package/javascript-obfuscator/v/5.12.0)
 
 Entre las dependencias directas están React y React DOM (MIT), Tauri y sus plugins (MIT o Apache-2.0), CPAL (Apache-2.0), y Symphonia (MPL-2.0). Hay dependencias transitivas con sus propios avisos, entre ellas ICU4X (Unicode-3.0) y otros paquetes MPL-2.0 en el grafo de Rust. Las herramientas de desarrollo, como Vite y Lightning CSS, también tienen sus propias licencias.
 

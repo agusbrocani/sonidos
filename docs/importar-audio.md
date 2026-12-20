@@ -4,15 +4,15 @@
 
 1. Abrí **Importar audio** en la cabecera de la biblioteca y pegá el enlace de un video de YouTube, un Short o una canción de YouTube Music.
 2. Revisá la ruta de destino. El popup propone la categoría actual, o la raíz desde **Todos los sonidos**.
-3. Elegí **Importar**. Para usar el reproductor durante la operación, elegí **Seguir en segundo plano**. El botón de la cabecera vuelve a abrir el progreso. Para detener el trabajo, elegí **Cancelar** y confirmá **Cancelar importación** en el popup.
-4. Al terminar, Sonidos incorpora el MP3 a la biblioteca y lo reproduce por la salida de audio configurada.
+3. Elegí **Importar**. Durante la descarga, el enlace y el destino quedan en modo de solo lectura. Podés cerrar el panel con **Seguir en segundo plano** y usar **Importar audio** para poner otro enlace en espera. **Ver descarga** abre el progreso y permite cancelar la importación activa.
+4. Sonidos agrega el MP3 a la biblioteca y muestra un aviso verde que podés cerrar. La reproducción sigue en el estado en el que estaba. Si la descarga falla, el aviso permite volver a intentar.
 
 La preparación inicial necesita conexión y usa unos 137 MiB en herramientas verificadas. Las herramientas quedan en el directorio local de Sonidos. La reproducción local funciona aunque la preparación o la importación fallen. Los parámetros de recomendación y listas se descartan cuando un enlace individual identifica un video. Las listas independientes, los álbumes, canales, perfiles, directos y retransmisiones se rechazan. Usá la función con contenido cuya descarga esté autorizada. [Condiciones de YouTube](https://www.youtube.com/t/terms)
 
 ## Descarga y conversión
 
 - **YouTube** se consulta con yt-dlp en modo de metadatos. Solo se aceptan formatos directos HTTPS de audio AAC en M4A u Opus en WebM, en el CDN de YouTube. Los enlaces de Shorts y YouTube Music se normalizan a la URL del video individual.
-- **FFmpeg** convierte el audio a MP3 estéreo de 192 kb/s. FFprobe comprueba que haya una única pista MP3 con la duración esperada, FFmpeg decodifica el resultado completo y el lector de la biblioteca prueba su compatibilidad con Sonidos. Después de guardar, Sonidos escanea la biblioteca y envía al reproductor el identificador del archivo guardado.
+- **FFmpeg** convierte el audio a MP3 estéreo de 192 kb/s. FFprobe comprueba que haya una única pista MP3 con la duración esperada, FFmpeg decodifica el resultado completo y el lector de la biblioteca prueba su compatibilidad con Sonidos. Después de guardar, Sonidos actualiza la biblioteca.
 
 ## Dependencias y actualizaciones
 

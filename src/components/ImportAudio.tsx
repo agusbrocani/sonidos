@@ -1,4 +1,5 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
+import { createPortal } from "react-dom";
 import { api, type ImportProgress } from "../api/tauri";
 import { importUrlError, maxImportUrlLength } from "../importUrl";
 import { displayPath } from "../libraryDisplay";
@@ -15,141 +16,214 @@ const progressLabels: Record<ImportProgress["stage"], string> = {
   converting: "Convirtiendo a MP3…",
   checking: "Validando el MP3…",
   saving: "Guardando en la biblioteca…",
-  playing: "Iniciando la reproducción…",
 };
 
-type Result = { status: "completed" | "cancelled" | "error"; text: string };
+interface ImportRequest {
+  url: string;
+  root: string;
+  category: string;
+}
 
-function absolutePath(root: string, category: string) {
-  const path = root.startsWith("\\\\?\\UNC\\") ? "\\\\" + root.slice(8) : root.replace(/^\\\\\?\\/, "");
-  return category ? `${path}${path.endsWith("\\") ? "" : "\\"}${category}` : path;
+interface ImportForm {
+  url: string;
+  category: string;
+  request?: ImportRequest;
+}
+
+type Notice = { kind: "success" | "cancelled"; message: string }
+  | { kind: "error"; message: string; request?: ImportRequest };
+
+function ImportNotice({ notice, paused, dismiss, retry }: {
+  notice: Notice;
+  paused: boolean;
+  dismiss: () => void;
+  retry: (request: ImportRequest) => void;
+}) {
+  const [hovered, setHovered] = useState(false);
+  const [focused, setFocused] = useState(false);
+  const retryRequest = notice.kind === "error" ? notice.request : undefined;
+  useEffect(() => {
+    if (notice.kind === "error" || paused || hovered || focused) return;
+    const timer = window.setTimeout(dismiss, 8000);
+    return () => window.clearTimeout(timer);
+  }, [dismiss, focused, hovered, notice, paused]);
+
+  return (
+    <div className={`import-notice import-notice-${notice.kind}`}
+      onPointerEnter={() => setHovered(true)} onPointerLeave={() => setHovered(false)}
+      onFocus={() => setFocused(true)} onBlur={(event) => {
+        if (!event.currentTarget.contains(event.relatedTarget)) setFocused(false);
+      }}>
+      <span role={notice.kind === "error" ? "alert" : "status"}>{notice.message}</span>
+      <div className="import-notice-actions">
+        {retryRequest && (
+          <button type="button" className="text-button" onClick={() => {
+            retry(retryRequest);
+            dismiss();
+          }}>Reintentar</button>
+        )}
+        <button type="button" className="icon-button" title="Cerrar aviso" aria-label="Cerrar aviso"
+          onClick={dismiss}><Icon name="close" /></button>
+      </div>
+    </div>
+  );
 }
 
 export function ImportAudio({ library, selected, trashOpen }: { library: LibrarySnapshot; selected: string; trashOpen: boolean }) {
-  const [open, setOpen] = useState(false);
-  const [url, setUrl] = useState("");
-  const [category, setCategory] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [jobRoot, setJobRoot] = useState<string>();
+  const [form, setForm] = useState<ImportForm>();
+  const [active, setActive] = useState<ImportRequest>();
+  const [waiting, setWaiting] = useState(0);
   const [progress, setProgress] = useState<ImportProgress>();
   const [cancelling, setCancelling] = useState(false);
-  const [confirmCancel, setConfirmCancel] = useState(false);
-  const [result, setResult] = useState<Result>();
-  const inFlight = useRef(false);
-  const root = jobRoot ?? library.root;
+  const [confirmCancel, setConfirmCancel] = useState<ImportRequest>();
+  const [notices, setNotices] = useState<{ id: number; notice: Notice; dismiss: () => void }[]>([]);
+  const queue = useRef<ImportRequest[]>([]);
+  const running = useRef<ImportRequest | undefined>(undefined);
+  const cancellation = useRef<Promise<void> | undefined>(undefined);
+  const nextNoticeId = useRef(0);
+  const locked = form?.request;
+  const root = locked?.root ?? library.root;
+  const category = form?.category ?? "";
   const categoryMissing = Boolean(category && !library.categories.some((item) => item.relativePath === category));
-  const validation = importUrlError(url);
-  const canCancel = Boolean(progress && progress.stage !== "playing" && !cancelling);
-  const status = cancelling ? "Cancelando…"
-    : progress ? progressLabels[progress.stage] : "Validando enlace y destino…";
+  const validation = importUrlError(form?.url ?? "");
+  const error = form?.url.trim() && validation ? validation
+    : categoryMissing ? "La carpeta elegida ya no está disponible." : undefined;
+  const destination = root ? displayPath(category ? `${root}${root.endsWith("\\") || root.endsWith("/") ? "" : "/"}${category}` : root) : "";
+  const canCancel = Boolean(progress && progress.stage !== "saving" && !cancelling);
+  const status = cancelling ? "Cancelando…" : progress ? progressLabels[progress.stage] : progressLabels.validating;
 
-  function show() {
-    if (!busy && !result) setCategory(selected);
-    setOpen(true);
+  function notify(notice: Notice) {
+    const id = nextNoticeId.current++;
+    const dismiss = () => setNotices((items) => items.filter((item) => item.id !== id));
+    setNotices((items) => [...items, { id, notice, dismiss }]);
   }
 
-  function dismiss() {
-    setOpen(false);
-    setConfirmCancel(false);
-    if (!busy) {
-      setJobRoot(undefined);
-      setUrl("");
-      setResult(undefined);
-    }
-  }
-
-  function clearResult() {
-    setJobRoot(undefined);
-    setResult(undefined);
-  }
-
-  async function start() {
-    if (inFlight.current || validation || !library.root || categoryMissing) return;
-    inFlight.current = true;
-    setBusy(true);
-    setJobRoot(library.root);
-    setResult(undefined);
-    setProgress(undefined);
-    try {
-      const outcome = await api.importAudio(url, library.root, category, setProgress);
-      if (outcome.status === "completed") {
-        setResult({ status: "completed", text: outcome.playbackError
-            ? `Se guardó ${outcome.filename}. No se pudo iniciar la reproducción. ${outcome.playbackError}`
-            : `Se guardó ${outcome.filename} y empezó a sonar.` });
-      } else {
-        setResult({ status: "cancelled", text: "Importación cancelada." });
+  async function downloadQueue() {
+    for (let request = queue.current.shift(); request; request = queue.current.shift()) {
+      running.current = request;
+      setActive(request);
+      setWaiting(queue.current.length);
+      setProgress(undefined);
+      try {
+        const outcome = await api.importAudio(request.url, request.root, request.category, (value) => {
+          if (running.current === request) setProgress(value);
+        });
+        if (outcome.status === "completed") {
+          notify({ kind: "success", message: `Descarga completada. Se guardó ${outcome.filename} en tu biblioteca.` });
+        } else {
+          notify({ kind: "cancelled", message: "Importación cancelada." });
+        }
+      } catch (failure) {
+        notify({ kind: "error", message: String(failure), request });
+      } finally {
+        const completed = request;
+        setForm((current) => current?.request === completed ? undefined : current);
+        setConfirmCancel((current) => current === completed ? undefined : current);
+        // Wait for a cancellation already sent before the backend can start the next item.
+        if (cancellation.current) await cancellation.current.catch(() => {});
+        cancellation.current = undefined;
+        setCancelling(false);
       }
-    } catch (error) {
-      setResult({ status: "error", text: String(error) });
-    } finally {
-      inFlight.current = false;
-      setBusy(false);
-      setCancelling(false);
-      setConfirmCancel(false);
     }
+    running.current = undefined;
+    setActive(undefined);
+    setProgress(undefined);
   }
 
-  async function cancel() {
-    if (!inFlight.current) return;
+  function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!form || locked || validation || !library.root || categoryMissing) return;
+    const request = { url: form.url.trim(), root: library.root, category };
+    setForm({ ...form, url: request.url, request });
+    queue.current.push(request);
+    setWaiting(queue.current.length);
+    if (!running.current) void downloadQueue();
+  }
+
+  async function cancel(request: ImportRequest) {
+    if (running.current !== request) {
+      queue.current = queue.current.filter((item) => item !== request);
+      setWaiting(queue.current.length);
+      setForm((current) => current?.request === request ? undefined : current);
+      return;
+    }
+    if (cancellation.current) return;
     setCancelling(true);
+    cancellation.current = api.cancelImport();
     try {
-      await api.cancelImport();
-    } catch (error) {
+      await cancellation.current;
+    } catch (failure) {
+      cancellation.current = undefined;
       setCancelling(false);
-      throw error;
+      throw failure;
     }
   }
 
-  const error = url.trim() && validation ? validation : categoryMissing && !busy && !result ? "La carpeta elegida ya no está disponible." : undefined;
-  const buttonLabel = busy ? "Importación en curso" : result ? "Ver resultado de importación" : "Importar audio";
   return (
     <>
-      <button type="button" className="import-button secondary" disabled={trashOpen || (!library.root && !busy && !result)}
-        title={buttonLabel} aria-label={buttonLabel} onClick={show}>
-        <Icon name="download" /> <span>{busy ? "Importando…" : result ? "Ver importación" : "Importar audio"}</span>
+      <button type="button" className="import-button secondary" disabled={trashOpen || !library.root}
+        title="Importar audio" aria-label="Importar audio" onClick={() => setForm({ url: "", category: selected })}>
+        <Icon name="download" /> <span>Importar audio</span>
       </button>
-      {open && <Modal className="editor-panel" aria-labelledby="import-title" onDismiss={dismiss}>
-        <form onSubmit={(event) => { event.preventDefault(); void start(); }} noValidate>
+      {form && <Modal className="editor-panel" aria-labelledby="import-title" onDismiss={() => setForm(undefined)}>
+        <form onSubmit={submit} noValidate>
           <header><h2 id="import-title">Importar audio</h2></header>
           <div className="editor-body">
             <label htmlFor="import-url">Enlace de YouTube</label>
-            <input id="import-url" type="url" inputMode="url" autoFocus value={url} maxLength={maxImportUrlLength}
-              readOnly={busy} aria-invalid={Boolean(url.trim() && validation)} aria-describedby={error ? "import-error" : undefined}
-              onChange={(event) => { setUrl(event.target.value); clearResult(); }} />
+            <input id="import-url" type="url" inputMode="url" autoFocus value={form.url} maxLength={maxImportUrlLength}
+              readOnly={Boolean(locked)} aria-invalid={!locked && Boolean(form.url.trim() && validation)}
+              aria-describedby={!locked && error ? "import-error" : undefined}
+              onChange={(event) => setForm({ ...form, url: event.target.value })} />
             <label htmlFor="import-destination">Carpeta de destino</label>
-            <select id="import-destination" value={category} disabled={busy}
-              onChange={(event) => { setCategory(event.target.value); clearResult(); }}>
+            <select id="import-destination" value={category} disabled={Boolean(locked)}
+              onChange={(event) => setForm({ ...form, category: event.target.value })}>
               <option value="">Raíz de la biblioteca</option>
               {categoryMissing && <option value={category}>{displayPath(category)} (no disponible)</option>}
               {library.categories.map((item) => <option key={item.relativePath} value={item.relativePath}>{displayPath(item.relativePath)}</option>)}
             </select>
-            <output className="import-path" aria-label="Ruta absoluta de destino">{root ? absolutePath(root, category) : "Elegí una carpeta de biblioteca"}</output>
+            <output className={`import-path${locked ? " import-path-locked" : ""}`}
+              aria-label="Ruta absoluta de destino">{destination || "Elegí una carpeta de biblioteca"}</output>
             <p>Formato de salida <strong>MP3</strong></p>
-            {!busy && !result && <p>El primer uso puede requerir descargar herramientas verificadas. Importá solo contenido cuya descarga estés autorizado a realizar.</p>}
-            {error && <p id="import-error" className="field-error" role="status">{error}</p>}
-            {busy && <div className="import-progress">
-              <p role="status">{status}</p>
-              <progress aria-label={status} max={1} value={cancelling ? undefined : progress?.fraction ?? undefined} />
+            {!locked && <p>El primer uso puede requerir descargar herramientas verificadas. Importá solo contenido cuya descarga estés autorizado a realizar.</p>}
+            {!locked && error && <p id="import-error" className="field-error" role="status">{error}</p>}
+            {locked && <div className="import-progress">
+              <p role="status">{locked === active ? status : "Descarga en espera…"}</p>
+              {locked === active && <progress aria-label={status} max={1} value={cancelling ? undefined : progress?.fraction ?? undefined} />}
             </div>}
-            {result && <p className={result.status === "error" ? "field-error" : "import-result"} role="status">{result.text}</p>}
           </div>
           <footer>
-            {busy ? <>
-              <button type="button" className="secondary" onClick={dismiss}>Seguir en segundo plano</button>
-              <button type="button" className="danger-button" disabled={!canCancel} onClick={() => setConfirmCancel(true)}>Cancelar</button>
+            {locked ? <>
+              <button type="button" className="secondary" onClick={() => setForm(undefined)}>Seguir en segundo plano</button>
+              <button type="button" className="danger-button" disabled={locked === active && !canCancel}
+                onClick={() => setConfirmCancel(locked)}>Cancelar descarga</button>
             </> : <>
-              <button type="button" className="secondary" onClick={dismiss}>{result ? "Cerrar" : "Cancelar"}</button>
-              {result?.status !== "completed" && <button type="submit" className="accent"
-                disabled={Boolean(validation) || !library.root || categoryMissing}>
-                Importar
-              </button>}
+              <button type="button" className="secondary" onClick={() => setForm(undefined)}>Cancelar</button>
+              <button type="submit" className="accent" disabled={Boolean(validation) || !library.root || categoryMissing}>Importar</button>
             </>}
           </footer>
         </form>
       </Modal>}
-      {open && busy && confirmCancel && progress?.stage !== "playing" && <ConfirmDialog question="¿Estás seguro de que querés cancelar la importación?"
+      {confirmCancel && <ConfirmDialog question="¿Estás seguro de que querés cancelar la importación?"
         confirmLabel="Cancelar importación" dismissLabel="Seguir importando"
-        onClose={() => setConfirmCancel(false)} onConfirm={cancel} />}
+        onClose={() => setConfirmCancel(undefined)} onConfirm={() => cancel(confirmCancel)} />}
+      {createPortal(
+        <aside className="import-notifications" aria-label="Descargas de audio">
+          {notices.length > 0 && <div className="import-notice-list">
+            {notices.map(({ id, notice, dismiss }) => <ImportNotice key={id} notice={notice}
+              paused={Boolean(form || confirmCancel)} dismiss={dismiss}
+              retry={(request) => setForm({ url: request.url, category: request.root === library.root ? request.category : selected })} />)}
+          </div>}
+          {active && <div className="import-notice import-active">
+            <div className="import-progress">
+              <span role="status">{status}{waiting > 0 && ` · ${waiting} en espera`}</span>
+              <progress aria-label={status} max={1} value={cancelling ? undefined : progress?.fraction ?? undefined} />
+            </div>
+            <button type="button" className="text-button"
+              onClick={() => setForm({ url: active.url, category: active.category, request: active })}>Ver descarga</button>
+          </div>}
+        </aside>,
+        document.body,
+      )}
     </>
   );
 }

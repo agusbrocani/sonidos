@@ -10,6 +10,14 @@ Descargá `Sonidos_*_x64-setup.exe` de la sección **Assets** y ejecutalo en Win
 
 Si querés compartir sonidos en un chat de voz, elegí instalar **VB-CABLE** cuando el instalador lo ofrezca. El paquete ya está incluido. Aceptá el permiso de administrador, pulsá **Install Driver** y reiniciá Windows al terminar. También podés instalarlo después desde **Configurar audio** en Sonidos. VB-CABLE es donationware de VB-Audio. [Sitio oficial de VB-CABLE](https://vb-audio.com/Cable/)
 
+### Actualizar, reinstalar o desinstalar
+
+Si Sonidos ya está instalado, cerralo y ejecutá el instalador de Windows. Elegí la operación que necesites.
+
+- **Actualizar Sonidos** instala la nueva versión sobre la existente y conserva tus datos. La opción se habilita cuando el instalador es más nuevo que la app instalada.
+- **Reinstalar Sonidos** reemplaza la aplicación y limpia sus cachés y temporales. Conserva los atajos, las preferencias, la biblioteca y el contenido de la papelera de Sonidos.
+- **Desinstalar Sonidos** elimina la aplicación, sus atajos y preferencias, los archivos temporales y todo el contenido de la papelera de Sonidos. Se conservan los MP3 y las categorías que estén en tu biblioteca. También podés desinstalar desde **Aplicaciones instaladas** de Windows.
+
 ## Primer uso
 
 1. Abrí Sonidos, elegí la carpeta de tu biblioteca y reproducí un MP3. Si querés usar otros auriculares o parlantes, elegilos en **Configurar audio** y guardá la salida local.
@@ -53,7 +61,7 @@ El contador de **sonidos detectados** cuenta los archivos MP3 que Sonidos encont
 
 ### Importar audio
 
-Hacé clic en **Importar audio**, pegá el enlace de un video de YouTube, un Short o una canción de YouTube Music y elegí **Importar**. Si el enlace viene de una lista o de la radio, Sonidos descarga el video individual. El popup propone la categoría actual y muestra la ruta completa. Podés cambiar el destino y seguir usando el reproductor con **Seguir en segundo plano**. Al terminar la conversión, el MP3 se agrega a la biblioteca y se reproduce con la salida de audio activa. Si ya existe un archivo con ese nombre, el nuevo recibe un número al final.
+Hacé clic en **Importar audio**, pegá el enlace de un video de YouTube, un Short o una canción de YouTube Music y elegí **Importar**. Si el enlace viene de una lista o de la radio, Sonidos descarga el video individual. Podés cambiar el destino antes de iniciar la descarga. Con **Seguir en segundo plano** podés cerrar el panel, seguir usando el reproductor y poner otro enlace en espera. Cuando el MP3 se guarda en la biblioteca aparece un aviso verde que se cierra solo y también podés cerrar manualmente. El reproductor sigue en el estado en el que estaba. Si ya existe un archivo con ese nombre, el nuevo recibe un número al final.
 
 En el primer uso, Sonidos descarga y verifica las herramientas de importación automáticamente. [Detalles, dependencias y limitaciones de la importación](docs/importar-audio.md)
 
