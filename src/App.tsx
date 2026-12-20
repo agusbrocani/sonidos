@@ -31,6 +31,7 @@ export default function App() {
   const [requestedMode, setRequestedMode] = useState<OutputMode>();
   const [connectingAudio, setConnectingAudio] = useState(false);
   const [trashOpen, setTrashOpen] = useState(false);
+  const [importActivity, setImportActivity] = useState<HTMLDivElement | null>(null);
   const [editor, setEditor] = useState<Editor>();
   const [confirmation, setConfirmation] = useState<Confirmation>();
   const [selection, setSelection] = useState<string>();
@@ -233,7 +234,7 @@ export default function App() {
           </div>
           <div className="top-actions">
             {selectedCategory && <button className="category-trash" onClick={trashCategory} aria-label="Enviar carpeta a papelera" title="Enviar carpeta a papelera"><Icon name="trash" /><span>Enviar carpeta a papelera</span></button>}
-            <ImportAudio library={data.library} selected={state.selectedCategory} trashOpen={trashOpen} />
+            <ImportAudio library={data.library} selected={state.selectedCategory} trashOpen={trashOpen} activityTarget={importActivity} />
             <div className="search" role="search">
               <span aria-hidden="true">⌕</span>
               <input ref={searchInput} aria-label="Buscar sonidos" value={query} onChange={(event) => state.setQuery(event.target.value)}
@@ -249,6 +250,7 @@ export default function App() {
             <button type="button" className="icon-button" onClick={() => { state.dismissError(); setPanel("preferences"); }} title="Preferencias" aria-label="Preferencias"><Icon name="settings" /></button>
           </div>
         </header>
+        <div ref={setImportActivity} />
         <LibraryWarnings key={data.library.root ?? ""} warnings={data.library.warnings} />
         {!data.library.root
           ? <div className="onboarding"><span>S</span><h2>Elegí tu biblioteca</h2><p>Sonidos refleja automáticamente las carpetas y los MP3 que ya tenés en el disco.</p><button onClick={chooseRoot}>Elegir carpeta raíz</button></div>

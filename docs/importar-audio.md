@@ -4,8 +4,8 @@
 
 1. Abrí **Importar audio** en la cabecera de la biblioteca y pegá el enlace de un video de YouTube, un Short o una canción de YouTube Music.
 2. Revisá la ruta de destino. El popup propone la categoría actual, o la raíz desde **Todos los sonidos**.
-3. Elegí **Importar**. Durante la descarga, el enlace y el destino quedan en modo de solo lectura. Podés cerrar el panel con **Seguir en segundo plano** y usar **Importar audio** para poner otro enlace en espera. **Ver descarga** abre el progreso y permite cancelar la importación activa.
-4. Sonidos agrega el MP3 a la biblioteca y muestra un aviso verde que podés cerrar. La reproducción sigue en el estado en el que estaba. Si la descarga falla, el aviso permite volver a intentar.
+3. Elegí **Importar**. Durante la descarga, el enlace y el destino quedan en modo de solo lectura. Podés cerrar el panel con **Seguir en segundo plano** y usar **Importar audio** para poner otro enlace en espera. La franja de progreso está debajo de la cabecera. **Ver descarga** abre el panel y permite cancelar la importación activa.
+4. Sonidos agrega el MP3 a la biblioteca y muestra un aviso verde durante seis segundos. La reproducción sigue en el estado en el que estaba. Si la descarga falla, el aviso dura seis segundos y permite volver a intentar. Ambos avisos se pueden cerrar antes.
 
 La preparación inicial necesita conexión y usa unos 137 MiB en herramientas verificadas. Las herramientas quedan en el directorio local de Sonidos. La reproducción local funciona aunque la preparación o la importación fallen. Los parámetros de recomendación y listas se descartan cuando un enlace individual identifica un video. Las listas independientes, los álbumes, canales, perfiles, directos y retransmisiones se rechazan. Usá la función con contenido cuya descarga esté autorizada. [Condiciones de YouTube](https://www.youtube.com/t/terms)
 

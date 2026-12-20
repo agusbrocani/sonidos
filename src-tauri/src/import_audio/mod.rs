@@ -251,13 +251,14 @@ fn run(
     let (yt_dlp, _executable) = prepare_yt_dlp(operation, &cache, working)?;
     report(Stage::Information, None);
     let media = provider::youtube(&id, operation, working, &yt_dlp)?;
-    report(Stage::Preparing, None);
-    let tools = Tools::prepare(operation, &cache, working)?;
+    // Start using the temporary media URL before preparing the conversion tools.
     report(Stage::Downloading, media.size.map(|_| 0.0));
     download_audio(operation, working, &media, |fraction| {
         report(Stage::Downloading, Some(fraction))
     })?;
 
+    report(Stage::Preparing, None);
+    let tools = Tools::prepare(operation, &cache, working)?;
     report(Stage::Converting, Some(0.0));
     let encoded = convert(operation, working, &tools, &media, |fraction| {
         report(Stage::Converting, Some(fraction))
