@@ -43,61 +43,59 @@ const FFMPEG: Release = Release {
 };
 
 pub(super) struct Tools {
-    pub yt_dlp: PathBuf,
     pub ffmpeg: PathBuf,
     pub ffprobe: PathBuf,
-    _verified_yt_dlp: File,
     _extracted: [File; 2],
 }
 
+fn prepare_archive(
+    operation: &Operation,
+    work: &Path,
+    path: &Path,
+    spec: &Release,
+) -> Result<File> {
+    if let Ok(file) = verified(operation, path, spec) {
+        return Ok(file);
+    }
+    operation.check()?;
+    let proxy = Proxy::start(Network::Tools, operation.deadline)?;
+    provision(operation, &proxy, work, path, spec)
+}
+
+pub(super) fn prepare_yt_dlp(
+    operation: &Operation,
+    cache: &Path,
+    work: &Path,
+) -> Result<(PathBuf, File)> {
+    let archive = cache.join(YTDLP.file);
+    let _archive_file = prepare_archive(operation, work, &archive, &YTDLP)?;
+    let tar = system_tool("tar.exe")?;
+    // The official onedir build avoids unpacking a one-file executable into the user's temp folder.
+    let directory = work.join("yt-dlp");
+    fs::create_dir(&directory)?;
+    let args = [
+        "-xf".into(),
+        archive.into_os_string(),
+        "-C".into(),
+        "yt-dlp".into(),
+        "--no-same-owner".into(),
+        "--no-same-permissions".into(),
+    ];
+    ensure!(
+        operation.run(&tar, &args, work, None, Duration::from_secs(35), || Ok(()))?,
+        "No se pudo preparar la versión verificada de yt-dlp."
+    );
+    let path = directory.join("yt-dlp.exe");
+    let file =
+        lock_file(&path).context("Falta el ejecutable en el paquete verificado de yt-dlp")?;
+    Ok((path, file))
+}
+
 impl Tools {
-    pub fn prepare(
-        operation: &Operation,
-        cache: &Path,
-        work: &Path,
-        progress: impl FnOnce(),
-    ) -> Result<Self> {
-        let yt_package = cache.join(YTDLP.file);
+    pub fn prepare(operation: &Operation, cache: &Path, work: &Path) -> Result<Self> {
         let archive = cache.join(FFMPEG.file);
-        let yt_dlp_file = verified(operation, &yt_package, &YTDLP).ok();
-        let archive_file = verified(operation, &archive, &FFMPEG).ok();
-        let (_yt_archive, _archive_file) = match (yt_dlp_file, archive_file) {
-            (Some(yt), Some(ffmpeg)) => (yt, ffmpeg),
-            (yt, ffmpeg) => {
-                operation.check()?;
-                progress();
-                let proxy = Proxy::start(Network::Tools, operation.deadline)?;
-                let yt = match yt {
-                    Some(file) => file,
-                    None => provision(operation, &proxy, work, &yt_package, &YTDLP)?,
-                };
-                let ffmpeg = match ffmpeg {
-                    Some(file) => file,
-                    None => provision(operation, &proxy, work, &archive, &FFMPEG)?,
-                };
-                (yt, ffmpeg)
-            }
-        };
+        let _archive_file = prepare_archive(operation, work, &archive, &FFMPEG)?;
         let tar = system_tool("tar.exe")?;
-        // The official onedir build ships its own interpreter and libraries. It avoids
-        // PyInstaller unpacking a one-file executable into the user's temporary folder.
-        let yt_directory = work.join("yt-dlp");
-        fs::create_dir(&yt_directory)?;
-        let args = [
-            "-xf".into(),
-            yt_package.into_os_string(),
-            "-C".into(),
-            "yt-dlp".into(),
-            "--no-same-owner".into(),
-            "--no-same-permissions".into(),
-        ];
-        ensure!(
-            operation.run(&tar, &args, work, None, Duration::from_secs(35), || Ok(()))?,
-            "No se pudo preparar la versión verificada de yt-dlp."
-        );
-        let yt_dlp = yt_directory.join("yt-dlp.exe");
-        let yt_dlp_file =
-            lock_file(&yt_dlp).context("Falta el ejecutable en el paquete verificado de yt-dlp")?;
         let ffmpeg = work.join("ffmpeg.exe");
         let ffprobe = work.join("ffprobe.exe");
         for (output, member) in [
@@ -129,10 +127,8 @@ impl Tools {
         }
         let extracted = [lock_file(&ffmpeg)?, lock_file(&ffprobe)?];
         Ok(Self {
-            yt_dlp,
             ffmpeg,
             ffprobe,
-            _verified_yt_dlp: yt_dlp_file,
             _extracted: extracted,
         })
     }

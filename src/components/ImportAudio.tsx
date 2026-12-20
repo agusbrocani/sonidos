@@ -4,6 +4,7 @@ import { importUrlError, maxImportUrlLength } from "../importUrl";
 import { displayPath } from "../libraryDisplay";
 import type { LibrarySnapshot } from "../types";
 import { Icon } from "./Icon";
+import { ConfirmDialog } from "./LibraryDialogs";
 import { Modal } from "./Modal";
 
 const progressLabels: Record<ImportProgress["stage"], string> = {
@@ -14,6 +15,7 @@ const progressLabels: Record<ImportProgress["stage"], string> = {
   converting: "Convirtiendo a MP3…",
   checking: "Validando el MP3…",
   saving: "Guardando en la biblioteca…",
+  playing: "Iniciando la reproducción…",
 };
 
 type Result = { status: "completed" | "cancelled" | "error"; text: string };
@@ -31,13 +33,17 @@ export function ImportAudio({ library, selected, trashOpen }: { library: Library
   const [jobRoot, setJobRoot] = useState<string>();
   const [progress, setProgress] = useState<ImportProgress>();
   const [cancelling, setCancelling] = useState(false);
+  const [confirmCancel, setConfirmCancel] = useState(false);
   const [result, setResult] = useState<Result>();
-  const [notice, setNotice] = useState<string>();
   const inFlight = useRef(false);
   const root = jobRoot ?? library.root;
   const categoryMissing = Boolean(category && !library.categories.some((item) => item.relativePath === category));
   const validation = importUrlError(url);
-  const status = cancelling ? "Cancelando…" : progress ? progressLabels[progress.stage] : "Validando enlace y destino…";
+  const spotify = !validation && new URL(url.trim()).hostname === "open.spotify.com";
+  const canCancel = Boolean(progress && progress.stage !== "playing" && !cancelling);
+  const status = cancelling ? "Cancelando…"
+    : progress?.stage === "information" && spotify ? "Identificando la pista y consultando las descargas públicas de Audius…"
+    : progress ? progressLabels[progress.stage] : "Validando enlace y destino…";
 
   function show() {
     if (!busy && !result) setCategory(selected);
@@ -46,18 +52,17 @@ export function ImportAudio({ library, selected, trashOpen }: { library: Library
 
   function dismiss() {
     setOpen(false);
+    setConfirmCancel(false);
     if (!busy) {
       setJobRoot(undefined);
       setUrl("");
       setResult(undefined);
-      setNotice(undefined);
     }
   }
 
   function clearResult() {
     setJobRoot(undefined);
     setResult(undefined);
-    setNotice(undefined);
   }
 
   async function start(event: FormEvent<HTMLFormElement>) {
@@ -67,12 +72,13 @@ export function ImportAudio({ library, selected, trashOpen }: { library: Library
     setBusy(true);
     setJobRoot(library.root);
     setResult(undefined);
-    setNotice(undefined);
     setProgress(undefined);
     try {
       const outcome = await api.importAudio(url, library.root, category, setProgress);
       setResult(outcome.status === "completed"
-        ? { status: "completed", text: `Se guardó ${outcome.filename}.` }
+        ? { status: "completed", text: outcome.playbackError
+            ? `Se guardó ${outcome.filename}. No se pudo iniciar la reproducción. ${outcome.playbackError}`
+            : `Se guardó ${outcome.filename} y empezó a sonar.` }
         : { status: "cancelled", text: "Importación cancelada." });
     } catch (error) {
       setResult({ status: "error", text: String(error) });
@@ -80,16 +86,18 @@ export function ImportAudio({ library, selected, trashOpen }: { library: Library
       inFlight.current = false;
       setBusy(false);
       setCancelling(false);
+      setConfirmCancel(false);
     }
   }
 
   async function cancel() {
+    if (!inFlight.current) return;
     setCancelling(true);
     try {
       await api.cancelImport();
     } catch (error) {
-      setNotice(String(error));
       setCancelling(false);
+      throw error;
     }
   }
 
@@ -118,19 +126,19 @@ export function ImportAudio({ library, selected, trashOpen }: { library: Library
             </select>
             <output className="import-path" aria-label="Ruta absoluta de destino">{root ? absolutePath(root, category) : "Elegí una carpeta de biblioteca"}</output>
             <p>Formato de salida <strong>MP3</strong></p>
+            {spotify && !busy && !result && <p>La pista debe tener una coincidencia con descarga pública habilitada en Audius.</p>}
             {!busy && !result && <p>El primer uso puede requerir descargar herramientas verificadas. Importá solo contenido cuya descarga estés autorizado a realizar.</p>}
             {error && <p id="import-error" className="field-error" role="status">{error}</p>}
             {busy && <div className="import-progress">
               <p role="status">{status}</p>
               <progress aria-label={status} max={1} value={cancelling ? undefined : progress?.fraction ?? undefined} />
             </div>}
-            {notice && <p className="field-error" role="alert">{notice}</p>}
             {result && <p className={result.status === "error" ? "field-error" : "import-result"} role="status">{result.text}</p>}
           </div>
           <footer>
             {busy ? <>
               <button type="button" className="secondary" onClick={dismiss}>Seguir en segundo plano</button>
-              <button type="button" className="danger-button" disabled={cancelling || !progress} onClick={() => void cancel()}>Cancelar</button>
+              <button type="button" className="danger-button" disabled={!canCancel} onClick={() => setConfirmCancel(true)}>Cancelar</button>
             </> : <>
               <button type="button" className="secondary" onClick={dismiss}>{result ? "Cerrar" : "Cancelar"}</button>
               {result?.status !== "completed" && <button type="submit" className="accent"
@@ -139,6 +147,9 @@ export function ImportAudio({ library, selected, trashOpen }: { library: Library
           </footer>
         </form>
       </Modal>}
+      {open && busy && confirmCancel && progress?.stage !== "playing" && <ConfirmDialog question="¿Estás seguro de que querés cancelar la importación?"
+        confirmLabel="Cancelar importación" dismissLabel="Seguir importando"
+        onClose={() => setConfirmCancel(false)} onConfirm={cancel} />}
     </>
   );
 }

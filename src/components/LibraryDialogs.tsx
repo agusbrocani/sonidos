@@ -181,10 +181,11 @@ function FieldError({ children }: { children: ReactNode }) {
   return <p id="editor-error" className="field-error" role="status">{children}</p>;
 }
 
-export function ConfirmDialog({ question, detail, confirmLabel = "Sí", onClose, onConfirm }: {
+export function ConfirmDialog({ question, detail, confirmLabel = "Sí", dismissLabel = "Cancelar", onClose, onConfirm }: {
   question: string;
   detail?: string;
   confirmLabel?: string;
+  dismissLabel?: string;
   onClose: () => void;
   onConfirm: () => Promise<void>;
 }) {
@@ -213,7 +214,7 @@ export function ConfirmDialog({ question, detail, confirmLabel = "Sí", onClose,
         {error && <FieldError>{error}</FieldError>}
       </div>}
       <footer>
-        <button type="button" className="secondary" autoFocus disabled={busy} onClick={onClose}>Cancelar</button>
+        <button type="button" className="secondary" autoFocus disabled={busy} onClick={onClose}>{dismissLabel}</button>
         <button type="button" className="danger-button" disabled={busy} onClick={() => void confirm()}>{busy ? "Procesando…" : confirmLabel}</button>
       </footer>
     </Modal>

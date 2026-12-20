@@ -128,10 +128,13 @@ pub(super) fn youtube_url(id: &str) -> String {
     format!("https://www.youtube.com/watch?v={id}")
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) enum Network {
-    Media,
+    YoutubeMetadata,
     Download,
+    SpotifyMetadata,
+    AudiusMetadata,
+    AudiusDownload(Arc<[String]>),
     Tools,
 }
 
@@ -146,17 +149,19 @@ fn media_cdn(host: &str) -> bool {
 }
 
 impl Network {
-    fn permits(self, host: &str) -> bool {
+    fn permits(&self, host: &str) -> bool {
         match self {
-            Self::Media => {
+            Self::YoutubeMetadata => {
                 YOUTUBE.contains(&host)
                     || media_cdn(host)
-                    || matches!(
-                        host,
-                        "open.spotify.com" | "youtubei.googleapis.com" | "www.youtube-nocookie.com"
-                    )
+                    || matches!(host, "youtubei.googleapis.com" | "www.youtube-nocookie.com")
             }
             Self::Download => media_cdn(host),
+            Self::SpotifyMetadata => host == "open.spotify.com",
+            Self::AudiusMetadata => host == "api.audius.co",
+            Self::AudiusDownload(nodes) => {
+                host == "api.audius.co" || nodes.iter().any(|node| node == host)
+            }
             Self::Tools => matches!(
                 host,
                 "github.com"
@@ -237,6 +242,7 @@ impl Proxy {
                     connections.retain(|connection| !connection.is_finished());
                     match listener.accept() {
                         Ok((socket, _)) if connections.len() < MAX_CONNECTIONS => {
+                            let network = network.clone();
                             let (stop, bytes, expected) =
                                 (listener_stop.clone(), bytes.clone(), expected.clone());
                             if let Ok(thread) = thread::Builder::new().spawn(move || {
@@ -478,6 +484,21 @@ mod tests {
             ))
             .is_err()
         );
+    }
+
+    #[test]
+    fn audius_metadata_and_download_use_distinct_origins() {
+        let nodes =
+            Network::AudiusDownload(vec!["node.example".into(), "mirror.example".into()].into());
+        assert!(nodes.permits("api.audius.co"));
+        assert!(nodes.permits("node.example"));
+        assert!(nodes.permits("mirror.example"));
+        assert!(!nodes.permits("node.example.invalid"));
+        assert!(!nodes.permits("www.youtube.com"));
+        assert!(!nodes.permits("open.spotify.com"));
+        assert!(!Network::AudiusMetadata.permits("node.example"));
+        assert!(!Network::SpotifyMetadata.permits("api.audius.co"));
+        assert!(!Network::YoutubeMetadata.permits("open.spotify.com"));
     }
 
     #[test]

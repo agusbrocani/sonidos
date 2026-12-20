@@ -1,12 +1,13 @@
 mod network;
 mod process;
 mod provider;
+mod spotify;
 mod storage;
 mod tools;
 
-use crate::{AppState, library};
+use crate::{AppState, library, models::LibrarySnapshot};
 use anyhow::{Context, Result, ensure};
-use network::{Network, Proxy, Source};
+use network::{Proxy, Source};
 use parking_lot::{Condvar, Mutex};
 use process::Operation;
 use serde::Serialize;
@@ -21,10 +22,10 @@ use std::{
     time::{Duration, Instant},
 };
 use storage::{Directory, ensure_space, file_size, read_limited};
-use tauri::{AppHandle, Manager, ipc::Channel};
+use tauri::{AppHandle, Emitter, Manager, ipc::Channel};
 use tools::{
     MAX_DURATION, MAX_INPUT, MAX_OUTPUT, MEDIA_DOWNLOAD_TIMEOUT, MIB, Tools, arguments, capture,
-    fetch,
+    fetch, prepare_yt_dlp,
 };
 
 const JOB_TIMEOUT: Duration = Duration::from_secs(8 * 60);
@@ -92,6 +93,7 @@ pub(crate) enum Stage {
     Converting,
     Checking,
     Saving,
+    Playing,
 }
 
 impl Stage {
@@ -104,6 +106,7 @@ impl Stage {
             Self::Converting => "Falló la conversión a MP3.",
             Self::Checking => "Falló la validación del MP3.",
             Self::Saving => "Falló el guardado en la biblioteca.",
+            Self::Playing => "Falló la reproducción del MP3.",
         }
     }
 }
@@ -115,9 +118,16 @@ pub(crate) struct Progress {
 }
 
 #[derive(Serialize)]
-#[serde(tag = "status", rename_all = "camelCase")]
+#[serde(
+    tag = "status",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub(crate) enum Outcome {
-    Completed { filename: String },
+    Completed {
+        filename: String,
+        playback_error: Option<String>,
+    },
     Cancelled,
 }
 
@@ -142,8 +152,8 @@ pub(crate) async fn start_audio_import(
             current_stage.set(stage);
             let _ = progress.send(Progress { stage, fraction });
         };
-        match run(&state, &operation, &url, &root, &category, report) {
-            Ok(filename) => Ok(Outcome::Completed { filename }),
+        match run(&app, &state, &operation, &url, &root, &category, report) {
+            Ok(outcome) => Ok(outcome),
             Err(_) if operation.cancelled.load(Ordering::Acquire) => Ok(Outcome::Cancelled),
             Err(error) => Err(format!("{} {error}", current_stage.get().failure())),
         }
@@ -184,13 +194,14 @@ pub(crate) fn recover_on_startup(app: AppHandle) {
 }
 
 fn run(
+    app: &AppHandle,
     state: &AppState,
     operation: &Operation,
     url: &str,
     root: &str,
     category: &str,
     report: impl Fn(Stage, Option<f64>),
-) -> Result<String> {
+) -> Result<Outcome> {
     report(Stage::Validating, None);
     operation.check()?;
     let source = Source::parse(url)?;
@@ -243,45 +254,30 @@ fn run(
         .tempdir_in(&jobs)
         .context("No se pudo preparar el espacio temporal de importación")?;
     let working = work.path();
-    let tools = Tools::prepare(operation, &cache, working, || {
-        report(Stage::Preparing, None)
-    })?;
-
-    report(Stage::Information, None);
-    let media = provider::resolve(source, operation, working, &tools)?;
-    let proxy = Proxy::start(Network::Download, operation.deadline)?;
-    let content = working.join("source.media");
+    let media = match source {
+        Source::Youtube(id) => {
+            let (yt_dlp, _executable) = prepare_yt_dlp(operation, &cache, working)?;
+            report(Stage::Information, None);
+            provider::youtube(&id, operation, working, &yt_dlp)?
+        }
+        Source::Spotify(id) => {
+            report(Stage::Information, None);
+            spotify::resolve(&id, operation, working)?
+        }
+    };
+    report(Stage::Preparing, None);
+    let tools = Tools::prepare(operation, &cache, working)?;
     report(Stage::Downloading, media.size.map(|_| 0.0));
-    let mut previous = 0_u64;
-    let downloaded = fetch(
-        operation,
-        &proxy,
-        &media.url,
-        &content,
-        MAX_INPUT,
-        MEDIA_DOWNLOAD_TIMEOUT,
-        |received| {
-            if let Some(total) = media.size {
-                let percent = received.saturating_mul(100) / total;
-                if percent > previous && percent < 100 {
-                    previous = percent;
-                    report(Stage::Downloading, Some(percent as f64 / 100.0));
-                }
-            }
-        },
-    )?;
-    drop(proxy);
-    ensure!(
-        downloaded && file_size(&content, MAX_INPUT)? > 0,
-        "No se pudo descargar el audio. Revisá la conexión o probá más tarde."
-    );
+    download_audio(operation, working, &media, |fraction| {
+        report(Stage::Downloading, Some(fraction))
+    })?;
 
     report(Stage::Converting, Some(0.0));
     let encoded = convert(operation, working, &tools, &media, |fraction| {
         report(Stage::Converting, Some(fraction))
     })?;
     report(Stage::Checking, None);
-    verify(operation, working, &tools, &encoded, media.duration)?;
+    verify(operation, working, &tools, &encoded, &media)?;
 
     report(Stage::Saving, None);
     let destination = Directory::destination(&root, category)?;
@@ -298,7 +294,7 @@ fn run(
         &root,
         category,
     )?;
-    let file = {
+    let filename = {
         let settings = state.settings.lock();
         operation.check()?;
         ensure!(
@@ -308,8 +304,87 @@ fn run(
         storage::publish(&destination, &media.title, staged)?
     };
     drop(destination);
-    // Publish by the same filesystem event and scan that handle files added from Explorer.
-    Ok(file)
+    report(Stage::Playing, None);
+    let playback_error = play_imported(app, state, &root, category, &filename).err();
+    Ok(Outcome::Completed {
+        filename,
+        playback_error,
+    })
+}
+
+fn download_audio(
+    operation: &Operation,
+    work: &Path,
+    media: &provider::Media,
+    mut progress: impl FnMut(f64),
+) -> Result<()> {
+    let proxy = Proxy::start(media.network.clone(), operation.deadline)?;
+    let content = work.join("source.media");
+    let mut previous = 0_u64;
+    let downloaded = fetch(
+        operation,
+        &proxy,
+        &media.url,
+        &content,
+        MAX_INPUT,
+        MEDIA_DOWNLOAD_TIMEOUT,
+        |received| {
+            if let Some(total) = media.size {
+                let percent = received.saturating_mul(100) / total;
+                if percent > previous && percent < 100 {
+                    previous = percent;
+                    progress(percent as f64 / 100.0);
+                }
+            }
+        },
+    )?;
+    let length = file_size(&content, MAX_INPUT)?;
+    ensure!(
+        downloaded && length > 0,
+        "No se pudo descargar el audio. Revisá la conexión o probá más tarde."
+    );
+    ensure!(
+        !matches!(media.network, network::Network::AudiusDownload(_)) || media.size == Some(length),
+        "El archivo descargado de Audius tiene un tamaño distinto del anunciado."
+    );
+    Ok(())
+}
+
+fn play_imported(
+    app: &AppHandle,
+    state: &AppState,
+    root: &Path,
+    category: &str,
+    filename: &str,
+) -> std::result::Result<(), String> {
+    let snapshot = {
+        let mut settings = state.settings.lock();
+        if settings.data.settings.root.as_deref().map(Path::new) != Some(root) {
+            return Err("La biblioteca cambió antes de reproducir el MP3.".into());
+        }
+        state
+            .library
+            .scan(&mut settings)
+            .map_err(|error| error.to_string())?
+    };
+    let _ = app.emit("library-changed", &snapshot);
+    let sound_id = imported_sound_id(&snapshot, category, filename)
+        .ok_or_else(|| "La biblioteca no encontró el MP3 guardado.".to_owned())?;
+    crate::commands::play_sound(app.clone(), app.state(), sound_id.to_owned(), None)?;
+    Ok(())
+}
+
+fn imported_sound_id<'a>(
+    snapshot: &'a LibrarySnapshot,
+    category: &str,
+    filename: &str,
+) -> Option<&'a str> {
+    let relative_path = Path::new(category).join(filename);
+    snapshot
+        .sounds
+        .iter()
+        .find(|sound| Path::new(&sound.relative_path) == relative_path)
+        .map(|sound| sound.id.as_str())
 }
 
 fn subdirectory(path: &Path) -> Result<Directory> {
@@ -373,8 +448,8 @@ fn convert(
         "file",
         "-f",
         media.input_format,
-        "-c:a",
-        media.input_codec,
+        "-codec_whitelist",
+        media.input_codecs,
         "-i",
         "source.media",
         "-map",
@@ -441,7 +516,7 @@ fn verify(
     work: &Path,
     tools: &Tools,
     path: &Path,
-    expected: f64,
+    media: &provider::Media,
 ) -> Result<()> {
     let invalid = "El resultado no es un MP3 válido y reproducible.";
     let args = arguments(&[
@@ -472,9 +547,15 @@ fn verify(
         .pointer("/format/duration")
         .and_then(|value| value.as_str())
         .and_then(|value| value.parse::<f64>().ok());
+    let tolerance = if matches!(media.network, network::Network::AudiusDownload(_)) {
+        2.5
+    } else {
+        6.0
+    };
     ensure!(
-        duration
-            .is_some_and(|d| d > 0.0 && d <= MAX_DURATION + 0.25 && (d - expected).abs() <= 6.0),
+        duration.is_some_and(|d| d > 0.0
+            && d <= MAX_DURATION + 0.25
+            && (d - media.duration).abs() <= tolerance),
         "El MP3 resultante está incompleto o tiene una duración inesperada."
     );
     ensure!(
@@ -525,6 +606,7 @@ fn verify(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use network::Network;
 
     fn operation() -> Operation {
         Operation {
@@ -558,6 +640,34 @@ mod tests {
     }
 
     #[test]
+    fn autoplay_targets_the_new_file_in_its_destination() {
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path().join("library");
+        fs::create_dir_all(root.join("Categoría")).unwrap();
+        library::write_test_mp3(&root.join("Pista (2).mp3"));
+        library::write_test_mp3(&root.join("Categoría").join("Pista.mp3"));
+        library::write_test_mp3(&root.join("Categoría").join("Pista (2).mp3"));
+        let mut settings =
+            crate::settings::SettingsStore::load(&scratch.path().join("settings")).unwrap();
+        settings.data.settings.root = Some(root.to_string_lossy().into_owned());
+        let library = library::LibraryManager::default();
+        let snapshot = library.scan(&mut settings).unwrap();
+        let imported = imported_sound_id(&snapshot, "Categoría", "Pista (2).mp3").unwrap();
+        assert_eq!(
+            library
+                .sound_path(imported)
+                .unwrap()
+                .canonicalize()
+                .unwrap(),
+            root.join("Categoría")
+                .join("Pista (2).mp3")
+                .canonicalize()
+                .unwrap()
+        );
+        assert!(imported_sound_id(&snapshot, "Inexistente", "Pista (2).mp3").is_none());
+    }
+
+    #[test]
     #[ignore = "requires explicitly downloaded, pinned tools in SONIDOS_IMPORT_TEST_TOOLS"]
     fn converts_and_registers_synthetic_audio_with_real_tools() {
         let operation = operation();
@@ -566,10 +676,7 @@ mod tests {
             .unwrap();
         let job = tempfile::tempdir().unwrap();
         let work = job.path().canonicalize().unwrap();
-        let tools = Tools::prepare(&operation, &cache, &work, || {
-            panic!("pinned test assets must already be present")
-        })
-        .unwrap();
+        let tools = Tools::prepare(&operation, &cache, &work).unwrap();
         let generate = arguments(&[
             "-nostdin",
             "-hide_banner",
@@ -601,12 +708,13 @@ mod tests {
             title: "Tono de prueba".into(),
             duration: 1.0,
             input_format: "mov",
-            input_codec: "aac",
+            input_codecs: "aac",
             size: None,
             url: String::new(),
+            network: Network::Download,
         };
         let encoded = convert(&operation, &work, &tools, &media, |_| {}).unwrap();
-        verify(&operation, &work, &tools, &encoded, media.duration).unwrap();
+        verify(&operation, &work, &tools, &encoded, &media).unwrap();
         let webm = arguments(&[
             "-nostdin",
             "-hide_banner",
@@ -667,13 +775,13 @@ mod tests {
         fs::remove_file(work.join("conversion.txt")).unwrap();
         let webm = provider::Media {
             input_format: "matroska",
-            input_codec: "opus",
+            input_codecs: "opus",
             ..media
         };
         let encoded = convert(&operation, &work, &tools, &webm, |_| {}).unwrap();
-        verify(&operation, &work, &tools, &encoded, webm.duration).unwrap();
+        verify(&operation, &work, &tools, &encoded, &webm).unwrap();
         fs::write(&encoded, b"damaged MP3").unwrap();
-        assert!(verify(&operation, &work, &tools, &encoded, webm.duration).is_err());
+        assert!(verify(&operation, &work, &tools, &encoded, &webm).is_err());
         drop(tools);
         job.close().unwrap();
         assert!(!work.exists());
@@ -689,11 +797,12 @@ mod tests {
         let work = base.join("job");
         fs::create_dir(&cache).unwrap();
         fs::create_dir(&work).unwrap();
-        let tools = Tools::prepare(&operation, &cache, &work, || {}).unwrap();
+        let (yt_dlp, _executable) = prepare_yt_dlp(&operation, &cache, &work).unwrap();
+        let _tools = Tools::prepare(&operation, &cache, &work).unwrap();
         let args = arguments(&["--version"]);
         let version = capture(
             &operation,
-            &tools.yt_dlp,
+            &yt_dlp,
             &args,
             &work,
             Duration::from_secs(10),
@@ -705,7 +814,90 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "queries the public providers for metadata without downloading audio"]
+    #[ignore = "downloads the artist-enabled Audius recording identified by SONIDOS_IMPORT_TEST_SPOTIFY_URL"]
+    fn imports_a_public_spotify_track_from_audius() {
+        let operation = operation();
+        let url = std::env::var("SONIDOS_IMPORT_TEST_SPOTIFY_URL").unwrap();
+        let cache = PathBuf::from(std::env::var_os("SONIDOS_IMPORT_TEST_TOOLS").unwrap())
+            .canonicalize()
+            .unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let work = scratch.path().join("work");
+        let root = scratch.path().join("library");
+        let category = "Importados";
+        fs::create_dir(&work).unwrap();
+        fs::create_dir_all(root.join(category)).unwrap();
+        let root = root.canonicalize().unwrap();
+        let work = work.canonicalize().unwrap();
+        let Source::Spotify(id) = Source::parse(&url).unwrap() else {
+            panic!("expected a Spotify URL")
+        };
+        let media = spotify::resolve(&id, &operation, &work).unwrap();
+        assert!(matches!(media.network, Network::AudiusDownload(_)));
+        download_audio(&operation, &work, &media, |_| {}).unwrap();
+        let tools = Tools::prepare(&operation, &cache, &work).unwrap();
+        let encoded = convert(&operation, &work, &tools, &media, |_| {}).unwrap();
+        verify(&operation, &work, &tools, &encoded, &media).unwrap();
+        let destination = Directory::destination(&root, category).unwrap();
+        let staged = storage::stage(
+            &operation,
+            &destination,
+            &encoded,
+            MAX_OUTPUT,
+            &work,
+            &root,
+            category,
+        )
+        .unwrap();
+        let filename = storage::publish(&destination, &media.title, staged).unwrap();
+        let mut settings =
+            crate::settings::SettingsStore::load(&scratch.path().join("settings")).unwrap();
+        settings.data.settings.root = Some(root.to_string_lossy().into_owned());
+        let library = library::LibraryManager::default();
+        let snapshot = library.scan(&mut settings).unwrap();
+        let imported = imported_sound_id(&snapshot, category, &filename).unwrap();
+        let path = library.sound_path(imported).unwrap();
+        assert_eq!(path, root.join(category).join(filename));
+        let duration = library::mp3_duration(&path).unwrap();
+        assert!(duration > 0);
+        if std::env::var_os("SONIDOS_IMPORT_TEST_PLAYBACK").is_some() {
+            use crate::{
+                audio::AudioEngine,
+                models::{AudioSettings, OutputMode, PlaybackStatus},
+            };
+            let audio_settings = AudioSettings {
+                output_mode: OutputMode::SoloYo,
+                local_volume: 0.0,
+                ..AudioSettings::default()
+            };
+            let audio = AudioEngine::new(&audio_settings);
+            let playback = audio
+                .play(
+                    imported.to_owned(),
+                    media.title,
+                    path,
+                    duration,
+                    &audio_settings,
+                    0,
+                )
+                .unwrap();
+            assert_eq!(playback.status, PlaybackStatus::Reproduciendo);
+            assert_eq!(playback.sound_id.as_deref(), Some(imported));
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while audio.state().position_ms == 0 && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            let playback = audio.state();
+            assert!(playback.position_ms > 0);
+            assert!(playback.error.is_none());
+            audio.stop();
+        }
+        drop((tools, destination));
+        scratch.close().unwrap();
+    }
+
+    #[test]
+    #[ignore = "uses the public YouTube link set in SONIDOS_IMPORT_TEST_URL"]
     fn resolves_public_link_metadata() {
         let operation = operation();
         let url = std::env::var("SONIDOS_IMPORT_TEST_URL").unwrap();
@@ -714,13 +906,18 @@ mod tests {
             .unwrap();
         let job = tempfile::tempdir().unwrap();
         let work = job.path().canonicalize().unwrap();
-        let tools = Tools::prepare(&operation, &cache, &work, || {
-            panic!("pinned test assets must already be present")
-        })
-        .unwrap();
-        let source = Source::parse(&url).unwrap();
-        let media = provider::resolve(source, &operation, &work, &tools).unwrap();
+        let (yt_dlp, _executable) = prepare_yt_dlp(&operation, &cache, &work).unwrap();
+        let Source::Youtube(id) = Source::parse(&url).unwrap() else {
+            panic!("expected a YouTube URL")
+        };
+        let media = provider::youtube(&id, &operation, &work, &yt_dlp).unwrap();
         assert!(media.duration > 0.0);
+        if std::env::var_os("SONIDOS_IMPORT_TEST_YOUTUBE_DOWNLOAD").is_some() {
+            download_audio(&operation, &work, &media, |_| {}).unwrap();
+            let tools = Tools::prepare(&operation, &cache, &work).unwrap();
+            let encoded = convert(&operation, &work, &tools, &media, |_| {}).unwrap();
+            verify(&operation, &work, &tools, &encoded, &media).unwrap();
+        }
         if std::env::var_os("SONIDOS_IMPORT_TEST_CDN_HEAD").is_some() {
             let proxy = Proxy::start(Network::Download, operation.deadline).unwrap();
             let curl = process::system_tool("curl.exe").unwrap();

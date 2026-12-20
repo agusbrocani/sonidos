@@ -15,11 +15,11 @@ import type {
 } from "../types";
 
 export interface ImportProgress {
-  stage: "validating" | "preparing" | "information" | "downloading" | "converting" | "checking" | "saving";
+  stage: "validating" | "preparing" | "information" | "downloading" | "converting" | "checking" | "saving" | "playing";
   fraction: number | null;
 }
 
-type ImportOutcome = { status: "completed"; filename: string } | { status: "cancelled" };
+type ImportOutcome = { status: "completed"; filename: string; playbackError: string | null } | { status: "cancelled" };
 
 export const api = {
   bootstrap: () => invoke<BootstrapData>("bootstrap"),
