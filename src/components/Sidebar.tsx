@@ -1,3 +1,5 @@
+import { getVersion } from "@tauri-apps/api/app";
+import { useEffect, useState } from "react";
 import { displayPath } from "../libraryDisplay";
 import type { Category } from "../types";
 import { Icon } from "./Icon";
@@ -18,12 +20,21 @@ interface Props {
 export const minSidebarWidth = 156;
 
 export function Sidebar({ root, categories, selected, onSelect, onChooseRoot, onCreate, onOpenTrash, width, maxWidth, onResize }: Props) {
+  const [version, setVersion] = useState<string>();
   const shownRoot = root ? displayPath(root) : "";
+
+  useEffect(() => {
+    void getVersion().then(setVersion, () => setVersion(undefined));
+  }, []);
+
   return (
     <aside className="sidebar">
       <div className="brand">
         <span className="brand-mark">S</span>
-        <div><strong>Sonidos</strong><small>soundboard local</small></div>
+        <div>
+          <strong>Sonidos</strong>
+          {version && <small>Versión {version}</small>}
+        </div>
       </div>
       <div className="library-heading">
         <span>BIBLIOTECA</span>

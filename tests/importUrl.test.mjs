@@ -4,14 +4,12 @@ import { importUrlError } from "../src/importUrl.ts";
 
 test("acepta videos individuales junto con parámetros que solo identifican la lista", () => {
   const links = [
-    "https://www.youtube.com/watch?v=c8zq4kAn_O0&list=RDc8zq4kAn_O0&index=1",
+    "https://www.youtube.com/watch?v=U5HUuekZQlE&list=RDU5HUuekZQlE&start_radio=1",
     "https://youtube.com:443/watch?v=c8zq4kAn_O0",
     "https://m.youtube.com/watch?v=c8zq4kAn_O0",
     "https://music.youtube.com/watch?v=c8zq4kAn_O0",
-    "https://www.youtube.com/shorts/c8zq4kAn_O0",
+    "https://www.youtube.com/shorts/eel1OyIfxHM",
     "https://youtu.be/c8zq4kAn_O0",
-    "https://open.spotify.com/track/11dFghVXANMlKmJXsNCbNl?si=test",
-    "https://open.spotify.com/intl-es/track/11dFghVXANMlKmJXsNCbNl",
   ];
   for (const link of links) assert.equal(importUrlError(link), undefined, link);
 });
@@ -21,9 +19,7 @@ test("rechaza colecciones, suplantación de proveedor y enlaces ambiguos", () =>
     "https://www.youtube.com/playlist?list=RDc8zq4kAn_O0",
     "https://www.youtube.com/@channel",
     "https://www.youtube.com/live/c8zq4kAn_O0",
-    "https://open.spotify.com/album/11dFghVXANMlKmJXsNCbNl",
-    "https://open.spotify.com/playlist/11dFghVXANMlKmJXsNCbNl",
-    "https://open.spotify.com//track/11dFghVXANMlKmJXsNCbNl",
+    "https://example.org/watch?v=c8zq4kAn_O0",
     "https://www.youtube.com/watch?v=c8zq4kAn_O0&v=12345678901",
     "https://www.youtube.com/watch?v=--exec%3Ddir",
     "https://youtube.com.evil.example/watch?v=c8zq4kAn_O0",

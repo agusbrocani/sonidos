@@ -93,9 +93,9 @@ button:disabled { opacity: .5; cursor: default; }
 .brand { min-height: 76px; display: flex; align-items: center; gap: 11px; padding: 0 14px; border-bottom: 1px solid var(--line); }
 .brand-mark, .onboarding > span, .splash > span { display: grid; place-items: center; width: 38px; height: 38px; border-radius: 11px; font-weight: 800; background: linear-gradient(145deg, #8b79ff, #6554dc); box-shadow: 0 8px 26px #6654dc42; }
 .brand-mark { flex: none; }
-.brand div { display: flex; flex-direction: column; line-height: 1.2; }
+.brand div { display: flex; flex-direction: column; line-height: 1.2; min-width: 0; }
 .brand strong { font-size: 16px; letter-spacing: .1px; }
-.brand small { color: var(--muted); font-size: 11px; }
+.brand small { color: var(--muted); font-size: 11px; overflow-wrap: anywhere; }
 .library-heading { display: flex; align-items: center; justify-content: space-between; padding: 18px 14px 8px 18px; color: var(--muted); font-size: 10px; font-weight: 700; letter-spacing: 1.2px; }
 .icon-button { display: inline-grid; place-items: center; padding: 0; border: 0; background: transparent; color: var(--muted); cursor: pointer; border-radius: 8px; width: 28px; height: 28px; flex: none; }
 .icon-button:hover { background: var(--raised); color: var(--text); }
@@ -281,6 +281,5 @@ select { color: var(--text-secondary); background: var(--field); border: 1px sol
   .app-shell { grid-template-columns: min(34vw, var(--sidebar-width, 156px)) minmax(0, 1fr); }
   .topbar { flex-wrap: wrap; gap: 6px; padding-block: 8px; }
   .topbar-title { flex-basis: 100%; }
-  .brand small { display: none; }
   .brand { flex-wrap: wrap; gap: 3px; padding-block: 10px; }
 }

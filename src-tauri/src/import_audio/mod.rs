@@ -1,13 +1,12 @@
 mod network;
 mod process;
 mod provider;
-mod spotify;
 mod storage;
 mod tools;
 
 use crate::{AppState, library, models::LibrarySnapshot};
 use anyhow::{Context, Result, ensure};
-use network::{Proxy, Source};
+use network::{Network, Proxy};
 use parking_lot::{Condvar, Mutex};
 use process::Operation;
 use serde::Serialize;
@@ -152,7 +151,7 @@ pub(crate) async fn start_audio_import(
             current_stage.set(stage);
             let _ = progress.send(Progress { stage, fraction });
         };
-        match run(&app, &state, &operation, &url, &root, &category, report) {
+        match run(&app, &operation, &url, &root, &category, report) {
             Ok(outcome) => Ok(outcome),
             Err(_) if operation.cancelled.load(Ordering::Acquire) => Ok(Outcome::Cancelled),
             Err(error) => Err(format!("{} {error}", current_stage.get().failure())),
@@ -195,7 +194,6 @@ pub(crate) fn recover_on_startup(app: AppHandle) {
 
 fn run(
     app: &AppHandle,
-    state: &AppState,
     operation: &Operation,
     url: &str,
     root: &str,
@@ -204,7 +202,8 @@ fn run(
 ) -> Result<Outcome> {
     report(Stage::Validating, None);
     operation.check()?;
-    let source = Source::parse(url)?;
+    let id = network::parse_youtube_id(url)?;
+    let state = app.state::<AppState>();
     let (data_dir, root) = {
         let store = state.settings.lock();
         let current = store
@@ -254,17 +253,9 @@ fn run(
         .tempdir_in(&jobs)
         .context("No se pudo preparar el espacio temporal de importación")?;
     let working = work.path();
-    let media = match source {
-        Source::Youtube(id) => {
-            let (yt_dlp, _executable) = prepare_yt_dlp(operation, &cache, working)?;
-            report(Stage::Information, None);
-            provider::youtube(&id, operation, working, &yt_dlp)?
-        }
-        Source::Spotify(id) => {
-            report(Stage::Information, None);
-            spotify::resolve(&id, operation, working)?
-        }
-    };
+    let (yt_dlp, _executable) = prepare_yt_dlp(operation, &cache, working)?;
+    report(Stage::Information, None);
+    let media = provider::youtube(&id, operation, working, &yt_dlp)?;
     report(Stage::Preparing, None);
     let tools = Tools::prepare(operation, &cache, working)?;
     report(Stage::Downloading, media.size.map(|_| 0.0));
@@ -305,7 +296,7 @@ fn run(
     };
     drop(destination);
     report(Stage::Playing, None);
-    let playback_error = play_imported(app, state, &root, category, &filename).err();
+    let playback_error = play_imported(app, &state, &root, category, &filename).err();
     Ok(Outcome::Completed {
         filename,
         playback_error,
@@ -318,7 +309,7 @@ fn download_audio(
     media: &provider::Media,
     mut progress: impl FnMut(f64),
 ) -> Result<()> {
-    let proxy = Proxy::start(media.network.clone(), operation.deadline)?;
+    let proxy = Proxy::start(Network::Download, operation.deadline)?;
     let content = work.join("source.media");
     let mut previous = 0_u64;
     let downloaded = fetch(
@@ -342,10 +333,6 @@ fn download_audio(
     ensure!(
         downloaded && length > 0,
         "No se pudo descargar el audio. Revisá la conexión o probá más tarde."
-    );
-    ensure!(
-        !matches!(media.network, network::Network::AudiusDownload(_)) || media.size == Some(length),
-        "El archivo descargado de Audius tiene un tamaño distinto del anunciado."
     );
     Ok(())
 }
@@ -450,13 +437,13 @@ fn convert(
         media.input_format,
         "-codec_whitelist",
         media.input_codecs,
+        "-vn",
+        "-sn",
+        "-dn",
         "-i",
         "source.media",
         "-map",
         "0:a:0",
-        "-vn",
-        "-sn",
-        "-dn",
         "-map_metadata",
         "-1",
         "-map_chapters",
@@ -547,15 +534,10 @@ fn verify(
         .pointer("/format/duration")
         .and_then(|value| value.as_str())
         .and_then(|value| value.parse::<f64>().ok());
-    let tolerance = if matches!(media.network, network::Network::AudiusDownload(_)) {
-        2.5
-    } else {
-        6.0
-    };
     ensure!(
         duration.is_some_and(|d| d > 0.0
             && d <= MAX_DURATION + 0.25
-            && (d - media.duration).abs() <= tolerance),
+            && (d - media.duration).abs() <= 6.0),
         "El MP3 resultante está incompleto o tiene una duración inesperada."
     );
     ensure!(
@@ -606,7 +588,6 @@ fn verify(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use network::Network;
 
     fn operation() -> Operation {
         Operation {
@@ -704,17 +685,19 @@ mod tests {
                 )
                 .unwrap()
         );
-        let media = provider::Media {
+        let mut media = provider::Media {
             title: "Tono de prueba".into(),
             duration: 1.0,
             input_format: "mov",
             input_codecs: "aac",
             size: None,
             url: String::new(),
-            network: Network::Download,
         };
         let encoded = convert(&operation, &work, &tools, &media, |_| {}).unwrap();
         verify(&operation, &work, &tools, &encoded, &media).unwrap();
+        media.duration = 8.0;
+        assert!(verify(&operation, &work, &tools, &encoded, &media).is_err());
+        media.duration = 1.0;
         let webm = arguments(&[
             "-nostdin",
             "-hide_banner",
@@ -814,89 +797,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "downloads the artist-enabled Audius recording identified by SONIDOS_IMPORT_TEST_SPOTIFY_URL"]
-    fn imports_a_public_spotify_track_from_audius() {
-        let operation = operation();
-        let url = std::env::var("SONIDOS_IMPORT_TEST_SPOTIFY_URL").unwrap();
-        let cache = PathBuf::from(std::env::var_os("SONIDOS_IMPORT_TEST_TOOLS").unwrap())
-            .canonicalize()
-            .unwrap();
-        let scratch = tempfile::tempdir().unwrap();
-        let work = scratch.path().join("work");
-        let root = scratch.path().join("library");
-        let category = "Importados";
-        fs::create_dir(&work).unwrap();
-        fs::create_dir_all(root.join(category)).unwrap();
-        let root = root.canonicalize().unwrap();
-        let work = work.canonicalize().unwrap();
-        let Source::Spotify(id) = Source::parse(&url).unwrap() else {
-            panic!("expected a Spotify URL")
-        };
-        let media = spotify::resolve(&id, &operation, &work).unwrap();
-        assert!(matches!(media.network, Network::AudiusDownload(_)));
-        download_audio(&operation, &work, &media, |_| {}).unwrap();
-        let tools = Tools::prepare(&operation, &cache, &work).unwrap();
-        let encoded = convert(&operation, &work, &tools, &media, |_| {}).unwrap();
-        verify(&operation, &work, &tools, &encoded, &media).unwrap();
-        let destination = Directory::destination(&root, category).unwrap();
-        let staged = storage::stage(
-            &operation,
-            &destination,
-            &encoded,
-            MAX_OUTPUT,
-            &work,
-            &root,
-            category,
-        )
-        .unwrap();
-        let filename = storage::publish(&destination, &media.title, staged).unwrap();
-        let mut settings =
-            crate::settings::SettingsStore::load(&scratch.path().join("settings")).unwrap();
-        settings.data.settings.root = Some(root.to_string_lossy().into_owned());
-        let library = library::LibraryManager::default();
-        let snapshot = library.scan(&mut settings).unwrap();
-        let imported = imported_sound_id(&snapshot, category, &filename).unwrap();
-        let path = library.sound_path(imported).unwrap();
-        assert_eq!(path, root.join(category).join(filename));
-        let duration = library::mp3_duration(&path).unwrap();
-        assert!(duration > 0);
-        if std::env::var_os("SONIDOS_IMPORT_TEST_PLAYBACK").is_some() {
-            use crate::{
-                audio::AudioEngine,
-                models::{AudioSettings, OutputMode, PlaybackStatus},
-            };
-            let audio_settings = AudioSettings {
-                output_mode: OutputMode::SoloYo,
-                local_volume: 0.0,
-                ..AudioSettings::default()
-            };
-            let audio = AudioEngine::new(&audio_settings);
-            let playback = audio
-                .play(
-                    imported.to_owned(),
-                    media.title,
-                    path,
-                    duration,
-                    &audio_settings,
-                    0,
-                )
-                .unwrap();
-            assert_eq!(playback.status, PlaybackStatus::Reproduciendo);
-            assert_eq!(playback.sound_id.as_deref(), Some(imported));
-            let deadline = Instant::now() + Duration::from_secs(3);
-            while audio.state().position_ms == 0 && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            let playback = audio.state();
-            assert!(playback.position_ms > 0);
-            assert!(playback.error.is_none());
-            audio.stop();
-        }
-        drop((tools, destination));
-        scratch.close().unwrap();
-    }
-
-    #[test]
     #[ignore = "uses the public YouTube link set in SONIDOS_IMPORT_TEST_URL"]
     fn resolves_public_link_metadata() {
         let operation = operation();
@@ -907,9 +807,7 @@ mod tests {
         let job = tempfile::tempdir().unwrap();
         let work = job.path().canonicalize().unwrap();
         let (yt_dlp, _executable) = prepare_yt_dlp(&operation, &cache, &work).unwrap();
-        let Source::Youtube(id) = Source::parse(&url).unwrap() else {
-            panic!("expected a YouTube URL")
-        };
+        let id = network::parse_youtube_id(&url).unwrap();
         let media = provider::youtube(&id, &operation, &work, &yt_dlp).unwrap();
         assert!(media.duration > 0.0);
         if std::env::var_os("SONIDOS_IMPORT_TEST_YOUTUBE_DOWNLOAD").is_some() {

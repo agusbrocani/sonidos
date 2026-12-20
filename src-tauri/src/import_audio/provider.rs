@@ -33,7 +33,6 @@ pub(super) struct Media {
     pub input_codecs: &'static str,
     pub size: Option<u64>,
     pub url: String,
-    pub network: Network,
 }
 
 pub(super) fn youtube(
@@ -141,7 +140,6 @@ impl Video {
             input_codecs,
             url,
             size: self.filesize,
-            network: Network::Download,
         })
     }
 }

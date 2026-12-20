@@ -1,4 +1,4 @@
-import { useRef, useState, type FormEvent } from "react";
+import { useRef, useState } from "react";
 import { api, type ImportProgress } from "../api/tauri";
 import { importUrlError, maxImportUrlLength } from "../importUrl";
 import { displayPath } from "../libraryDisplay";
@@ -39,10 +39,8 @@ export function ImportAudio({ library, selected, trashOpen }: { library: Library
   const root = jobRoot ?? library.root;
   const categoryMissing = Boolean(category && !library.categories.some((item) => item.relativePath === category));
   const validation = importUrlError(url);
-  const spotify = !validation && new URL(url.trim()).hostname === "open.spotify.com";
   const canCancel = Boolean(progress && progress.stage !== "playing" && !cancelling);
   const status = cancelling ? "Cancelando…"
-    : progress?.stage === "information" && spotify ? "Identificando la pista y consultando las descargas públicas de Audius…"
     : progress ? progressLabels[progress.stage] : "Validando enlace y destino…";
 
   function show() {
@@ -65,8 +63,7 @@ export function ImportAudio({ library, selected, trashOpen }: { library: Library
     setResult(undefined);
   }
 
-  async function start(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
+  async function start() {
     if (inFlight.current || validation || !library.root || categoryMissing) return;
     inFlight.current = true;
     setBusy(true);
@@ -75,11 +72,13 @@ export function ImportAudio({ library, selected, trashOpen }: { library: Library
     setProgress(undefined);
     try {
       const outcome = await api.importAudio(url, library.root, category, setProgress);
-      setResult(outcome.status === "completed"
-        ? { status: "completed", text: outcome.playbackError
+      if (outcome.status === "completed") {
+        setResult({ status: "completed", text: outcome.playbackError
             ? `Se guardó ${outcome.filename}. No se pudo iniciar la reproducción. ${outcome.playbackError}`
-            : `Se guardó ${outcome.filename} y empezó a sonar.` }
-        : { status: "cancelled", text: "Importación cancelada." });
+            : `Se guardó ${outcome.filename} y empezó a sonar.` });
+      } else {
+        setResult({ status: "cancelled", text: "Importación cancelada." });
+      }
     } catch (error) {
       setResult({ status: "error", text: String(error) });
     } finally {
@@ -110,10 +109,10 @@ export function ImportAudio({ library, selected, trashOpen }: { library: Library
         <Icon name="download" /> <span>{busy ? "Importando…" : result ? "Ver importación" : "Importar audio"}</span>
       </button>
       {open && <Modal className="editor-panel" aria-labelledby="import-title" onDismiss={dismiss}>
-        <form onSubmit={(event) => void start(event)} noValidate>
+        <form onSubmit={(event) => { event.preventDefault(); void start(); }} noValidate>
           <header><h2 id="import-title">Importar audio</h2></header>
           <div className="editor-body">
-            <label htmlFor="import-url">Enlace de YouTube o Spotify</label>
+            <label htmlFor="import-url">Enlace de YouTube</label>
             <input id="import-url" type="url" inputMode="url" autoFocus value={url} maxLength={maxImportUrlLength}
               readOnly={busy} aria-invalid={Boolean(url.trim() && validation)} aria-describedby={error ? "import-error" : undefined}
               onChange={(event) => { setUrl(event.target.value); clearResult(); }} />
@@ -126,7 +125,6 @@ export function ImportAudio({ library, selected, trashOpen }: { library: Library
             </select>
             <output className="import-path" aria-label="Ruta absoluta de destino">{root ? absolutePath(root, category) : "Elegí una carpeta de biblioteca"}</output>
             <p>Formato de salida <strong>MP3</strong></p>
-            {spotify && !busy && !result && <p>La pista debe tener una coincidencia con descarga pública habilitada en Audius.</p>}
             {!busy && !result && <p>El primer uso puede requerir descargar herramientas verificadas. Importá solo contenido cuya descarga estés autorizado a realizar.</p>}
             {error && <p id="import-error" className="field-error" role="status">{error}</p>}
             {busy && <div className="import-progress">
@@ -142,7 +140,9 @@ export function ImportAudio({ library, selected, trashOpen }: { library: Library
             </> : <>
               <button type="button" className="secondary" onClick={dismiss}>{result ? "Cerrar" : "Cancelar"}</button>
               {result?.status !== "completed" && <button type="submit" className="accent"
-                disabled={Boolean(validation) || !library.root || categoryMissing}>Importar</button>}
+                disabled={Boolean(validation) || !library.root || categoryMissing}>
+                Importar
+              </button>}
             </>}
           </footer>
         </form>

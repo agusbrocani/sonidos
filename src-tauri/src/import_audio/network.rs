@@ -18,12 +18,6 @@ const MAX_CONNECT_HEADER: usize = 8192;
 const MAX_CONNECTIONS: usize = 12;
 const NETWORK_BUDGET: u64 = 240 * 1024 * 1024;
 
-#[derive(Debug, PartialEq, Eq)]
-pub(super) enum Source {
-    Youtube(String),
-    Spotify(String),
-}
-
 const YOUTUBE: &[&str] = &[
     "youtube.com",
     "www.youtube.com",
@@ -39,102 +33,74 @@ pub(super) fn youtube_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
-impl Source {
-    pub fn parse(input: &str) -> Result<Self> {
-        let input = input.trim();
-        ensure!(
-            input.len() <= MAX_URL
-                && !input.contains('\\')
-                && !input.chars().any(|c| c.is_control() || c.is_whitespace()),
-            "El enlace es inválido o demasiado largo."
-        );
-        let (scheme, tail) = input
-            .split_once("://")
-            .context("Pegá un enlace HTTPS válido.")?;
-        let authority = tail.split(['/', '?', '#']).next().unwrap_or_default();
-        ensure!(
-            scheme.eq_ignore_ascii_case("https")
-                && !authority.is_empty()
-                && authority
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b':' | b'-')),
-            "Pegá un enlace HTTPS válido y sin credenciales."
-        );
-        let raw_path = tail[authority.len()..]
-            .split(['?', '#'])
+pub(super) fn parse_youtube_id(input: &str) -> Result<String> {
+    let input = input.trim();
+    ensure!(
+        input.len() <= MAX_URL
+            && !input.contains('\\')
+            && !input.chars().any(|c| c.is_control() || c.is_whitespace()),
+        "El enlace es inválido o demasiado largo."
+    );
+    let (scheme, tail) = input
+        .split_once("://")
+        .context("Pegá un enlace HTTPS válido.")?;
+    let authority = tail.split(['/', '?', '#']).next().unwrap_or_default();
+    ensure!(
+        scheme.eq_ignore_ascii_case("https")
+            && !authority.is_empty()
+            && authority
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b':' | b'-')),
+        "Pegá un enlace HTTPS válido y sin credenciales."
+    );
+    let raw_path = tail[authority.len()..]
+        .split(['?', '#'])
+        .next()
+        .unwrap_or_default();
+    let url = Url::parse(input).context("El enlace tiene un formato inválido.")?;
+    ensure!(
+        matches!(url.host(), Some(Host::Domain(_)))
+            && url.port_or_known_default() == Some(443)
+            && raw_path == url.path(),
+        "El enlace contiene un puerto o una ruta inválida."
+    );
+    let host = url.host_str().unwrap_or_default();
+    ensure!(
+        YOUTUBE.contains(&host),
+        "Solo se admiten enlaces de YouTube."
+    );
+    let id = if host == "youtu.be" {
+        raw_path.strip_prefix('/').unwrap_or_default().to_owned()
+    } else if raw_path == "/watch" {
+        let mut ids = url
+            .query_pairs()
+            .filter_map(|(key, value)| (key == "v").then_some(value));
+        let id = ids
             .next()
-            .unwrap_or_default();
-        let url = Url::parse(input).context("El enlace tiene un formato inválido.")?;
+            .context("Pegá el enlace de un video individual de YouTube.")?;
         ensure!(
-            matches!(url.host(), Some(Host::Domain(_)))
-                && url.port_or_known_default() == Some(443)
-                && raw_path == url.path(),
-            "El enlace contiene un puerto o una ruta inválida."
+            ids.next().is_none(),
+            "El enlace de YouTube contiene varios identificadores."
         );
-        let host = url.host_str().unwrap_or_default();
-        if host == "open.spotify.com" {
-            let parts: Vec<_> = raw_path.trim_start_matches('/').split('/').collect();
-            let id = match parts.as_slice() {
-                ["track", id] => *id,
-                [locale, "track", id]
-                    if locale.strip_prefix("intl-").is_some_and(|language| {
-                        language.len() == 2 && language.bytes().all(|b| b.is_ascii_lowercase())
-                    }) =>
-                {
-                    *id
-                }
-                _ => anyhow::bail!("En Spotify, pegá el enlace de una canción individual."),
-            };
-            ensure!(
-                !raw_path.starts_with("//"),
-                "La ruta de Spotify es inválida."
-            );
-            ensure!(
-                id.len() == 22 && id.bytes().all(|b| b.is_ascii_alphanumeric()),
-                "El identificador de Spotify es inválido."
-            );
-            return Ok(Self::Spotify(id.to_owned()));
-        }
-        ensure!(
-            YOUTUBE.contains(&host),
-            "Solo se admiten enlaces de YouTube y Spotify."
-        );
-        let id = if host == "youtu.be" {
-            raw_path.strip_prefix('/').unwrap_or_default().to_owned()
-        } else if raw_path == "/watch" {
-            let mut ids = url
-                .query_pairs()
-                .filter_map(|(key, value)| (key == "v").then_some(value));
-            let id = ids
-                .next()
-                .context("Pegá el enlace de un video individual de YouTube.")?;
-            ensure!(
-                ids.next().is_none(),
-                "El enlace de YouTube contiene varios identificadores."
-            );
-            id.into_owned()
-        } else {
-            raw_path
-                .strip_prefix("/shorts/")
-                .context("Pegá el enlace de un video, Short o canción individual de YouTube.")?
-                .to_owned()
-        };
-        ensure!(youtube_id(&id), "El identificador de YouTube es inválido.");
-        Ok(Self::Youtube(id))
-    }
+        id.into_owned()
+    } else {
+        raw_path
+            .strip_prefix("/shorts/")
+            .context("Pegá el enlace de un video, Short o canción individual de YouTube.")?
+            .to_owned()
+    };
+    ensure!(youtube_id(&id), "El identificador de YouTube es inválido.");
+    Ok(id)
 }
 
 pub(super) fn youtube_url(id: &str) -> String {
     format!("https://www.youtube.com/watch?v={id}")
 }
 
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 pub(super) enum Network {
     YoutubeMetadata,
     Download,
-    SpotifyMetadata,
-    AudiusMetadata,
-    AudiusDownload(Arc<[String]>),
     Tools,
 }
 
@@ -157,11 +123,6 @@ impl Network {
                     || matches!(host, "youtubei.googleapis.com" | "www.youtube-nocookie.com")
             }
             Self::Download => media_cdn(host),
-            Self::SpotifyMetadata => host == "open.spotify.com",
-            Self::AudiusMetadata => host == "api.audius.co",
-            Self::AudiusDownload(nodes) => {
-                host == "api.audius.co" || nodes.iter().any(|node| node == host)
-            }
             Self::Tools => matches!(
                 host,
                 "github.com"
@@ -242,7 +203,6 @@ impl Proxy {
                     connections.retain(|connection| !connection.is_finished());
                     match listener.accept() {
                         Ok((socket, _)) if connections.len() < MAX_CONNECTIONS => {
-                            let network = network.clone();
                             let (stop, bytes, expected) =
                                 (listener_stop.clone(), bytes.clone(), expected.clone());
                             if let Ok(thread) = thread::Builder::new().spawn(move || {
@@ -425,7 +385,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn accepts_individual_video_variants_and_spotify_tracks() {
+    fn accepts_individual_video_variants() {
         let id = "c8zq4kAn_O0";
         for url in [
             "https://youtube.com/watch?v=c8zq4kAn_O0",
@@ -435,21 +395,23 @@ mod tests {
             "https://www.youtube.com/shorts/c8zq4kAn_O0",
             "https://youtu.be/c8zq4kAn_O0?t=1",
         ] {
-            assert_eq!(Source::parse(url).unwrap(), Source::Youtube(id.into()));
+            assert_eq!(parse_youtube_id(url).unwrap(), id);
         }
         assert_eq!(
             youtube_url(id),
             "https://www.youtube.com/watch?v=c8zq4kAn_O0"
         );
-        for url in [
-            "https://open.spotify.com/track/11dFghVXANMlKmJXsNCbNl?si=test",
-            "https://open.spotify.com/intl-es/track/11dFghVXANMlKmJXsNCbNl",
-        ] {
-            assert_eq!(
-                Source::parse(url).unwrap(),
-                Source::Spotify("11dFghVXANMlKmJXsNCbNl".into())
-            );
-        }
+        assert_eq!(
+            parse_youtube_id(
+                "https://www.youtube.com/watch?v=U5HUuekZQlE&list=RDU5HUuekZQlE&start_radio=1"
+            )
+            .unwrap(),
+            "U5HUuekZQlE"
+        );
+        assert_eq!(
+            parse_youtube_id("https://www.youtube.com/shorts/eel1OyIfxHM").unwrap(),
+            "eel1OyIfxHM"
+        );
     }
 
     #[test]
@@ -470,35 +432,17 @@ mod tests {
             "https://www.youtube.com\\watch?v=c8zq4kAn_O0",
             "https://www.youtube.com/watch?v=c8zq4kAn_O0&v=c8zq4kAn_O0",
             "https://www.youtube.com/watch?v=--exec%3Ddir",
-            "https://open.spotify.com/playlist/11dFghVXANMlKmJXsNCbNl",
-            "https://open.spotify.com/album/11dFghVXANMlKmJXsNCbNl",
-            "https://open.spotify.com/artist/11dFghVXANMlKmJXsNCbNl",
-            "https://open.spotify.com//track/11dFghVXANMlKmJXsNCbNl",
+            "https://example.org/watch?v=c8zq4kAn_O0",
         ] {
-            assert!(Source::parse(input).is_err(), "accepted {input}");
+            assert!(parse_youtube_id(input).is_err(), "accepted {input}");
         }
         assert!(
-            Source::parse(&format!(
+            parse_youtube_id(&format!(
                 "https://youtu.be/c8zq4kAn_O0?q={}",
                 "x".repeat(MAX_URL)
             ))
             .is_err()
         );
-    }
-
-    #[test]
-    fn audius_metadata_and_download_use_distinct_origins() {
-        let nodes =
-            Network::AudiusDownload(vec!["node.example".into(), "mirror.example".into()].into());
-        assert!(nodes.permits("api.audius.co"));
-        assert!(nodes.permits("node.example"));
-        assert!(nodes.permits("mirror.example"));
-        assert!(!nodes.permits("node.example.invalid"));
-        assert!(!nodes.permits("www.youtube.com"));
-        assert!(!nodes.permits("open.spotify.com"));
-        assert!(!Network::AudiusMetadata.permits("node.example"));
-        assert!(!Network::SpotifyMetadata.permits("api.audius.co"));
-        assert!(!Network::YoutubeMetadata.permits("open.spotify.com"));
     }
 
     #[test]
@@ -510,7 +454,6 @@ mod tests {
             "googlevideo.com.example.org",
             "example.org",
             "www.youtube.com",
-            "open.spotify.com",
             "release-assets.githubusercontent.com",
         ] {
             assert!(!Network::Download.permits(host));

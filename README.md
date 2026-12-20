@@ -53,9 +53,9 @@ El contador de **sonidos detectados** cuenta los archivos MP3 que Sonidos encont
 
 ### Importar audio
 
-Hacé clic en **Importar audio**, pegá el enlace de un video individual de YouTube o de una canción de Spotify y elegí **Importar**. El popup propone la categoría actual y muestra la ruta completa. Podés cambiar el destino y seguir usando el reproductor con **Seguir en segundo plano**. Cuando termina, el MP3 se agrega a la biblioteca y se reproduce con la salida de audio activa. Si ya existe un archivo con ese nombre, el nuevo recibe un número al final.
+Hacé clic en **Importar audio**, pegá el enlace de un video de YouTube, un Short o una canción de YouTube Music y elegí **Importar**. Si el enlace viene de una lista o de la radio, Sonidos descarga el video individual. El popup propone la categoría actual y muestra la ruta completa. Podés cambiar el destino y seguir usando el reproductor con **Seguir en segundo plano**. Al terminar la conversión, el MP3 se agrega a la biblioteca y se reproduce con la salida de audio activa. Si ya existe un archivo con ese nombre, el nuevo recibe un número al final.
 
-El primer uso descarga y verifica las herramientas automáticamente. Para los enlaces de Spotify, la pista tiene que estar disponible en Audius con descarga pública habilitada y coincidir en título, artistas y duración. Usá esta función con contenido cuya descarga esté autorizada. [Detalles, dependencias y limitaciones de la importación](docs/importar-audio.md)
+En el primer uso, Sonidos descarga y verifica las herramientas de importación automáticamente. [Detalles, dependencias y limitaciones de la importación](docs/importar-audio.md)
 
 ## Desarrollo en Windows
 
