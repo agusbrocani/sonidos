@@ -250,7 +250,6 @@ export default function App() {
             <button type="button" className="icon-button" onClick={() => { state.dismissError(); setPanel("preferences"); }} title="Preferencias" aria-label="Preferencias"><Icon name="settings" /></button>
           </div>
         </header>
-        <div ref={setImportActivity} />
         <LibraryWarnings key={data.library.root ?? ""} warnings={data.library.warnings} />
         {!data.library.root
           ? <div className="onboarding"><span>S</span><h2>Elegí tu biblioteca</h2><p>Sonidos refleja automáticamente las carpetas y los MP3 que ya tenés en el disco.</p><button onClick={chooseRoot}>Elegir carpeta raíz</button></div>
@@ -262,6 +261,7 @@ export default function App() {
               onRename={(sound) => setEditor({ kind: "rename", sound })}
               onMove={(sound) => setEditor({ kind: "move", sound })}
               onShortcut={(sound) => configureShortcut("sound:" + sound.id, sound.name, sound.shortcut ?? undefined)} onTrash={trashSound} />}
+        <div className="import-activity-slot" ref={setImportActivity} />
       </main>
       <Player state={data.playback} audioStatus={audioStatus} connectingAudio={connectingAudio} canPlay={count > 0}
         shuffle={state.shuffle} settingShuffle={settingShuffle} onShuffle={toggleShuffle}
