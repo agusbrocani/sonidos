@@ -14,7 +14,7 @@ Si querés compartir sonidos en un chat de voz, elegí instalar **VB-CABLE** cua
 
 Si Sonidos ya está instalado, cerralo y ejecutá el instalador de Windows. Elegí la operación que necesites.
 
-- **Actualizar Sonidos** instala la nueva versión sobre la existente y conserva tus datos. La opción se habilita cuando el instalador es más nuevo que la app instalada.
+- **Actualizar Sonidos** instala la nueva versión, limpia cachés regenerables y quita herramientas de importación obsoletas. Conserva tus atajos, preferencias, personalización, biblioteca y papelera. La opción se habilita cuando el instalador es más nuevo que la app instalada.
 - **Reinstalar Sonidos** reemplaza la aplicación y limpia sus cachés y temporales. Conserva los atajos, las preferencias, la biblioteca y el contenido de la papelera de Sonidos.
 - **Desinstalar Sonidos** elimina la aplicación, sus atajos y preferencias, los archivos temporales y todo el contenido de la papelera de Sonidos. Se conservan los MP3 y las categorías que estén en tu biblioteca. También podés desinstalar desde **Aplicaciones instaladas** de Windows.
 
@@ -92,7 +92,7 @@ npm run check
 npm run test:import-url
 npm run build
 cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
-cargo test --manifest-path src-tauri/Cargo.toml --locked
+npm run test:rust
 ```
 
 Las pruebas normales no cambian la entrada de Windows. Las dos pruebas de audio que requieren VB-CABLE están marcadas como ignoradas. Una de ellas cambia temporalmente la entrada predeterminada y comprueba su restauración.
@@ -104,10 +104,12 @@ Para verificar la integración con Windows, abrí en el Explorador el directorio
 Desde Windows x64 y con las dependencias instaladas, ejecutá este comando.
 
 ```powershell
-npx --no-install tauri build --bundles nsis
+npm run tauri -- build --bundles nsis
 ```
 
 El instalador se genera en `src-tauri/target/release/bundle/nsis/`. Al empaquetar, Tauri descarga el instalador autónomo de WebView2 si hace falta. Si `makensis` no encuentra `zlib-x86-unicode`, usá `Get-Command makensis -All` para comprobar qué versión de NSIS está tomando la consola. Podés priorizar en `PATH` la distribución de NSIS que Tauri guarda en `src-tauri/target/.tauri/`.
+
+Los comandos `npm run tauri -- build`, `npm run tauri dev` y `npm run test:rust` limpian los archivos intermedios de Rust al terminar. Durante una sesión de desarrollo siguen disponibles para recompilar. Al generar correctamente un instalador de Sonidos, el comando retira los instaladores anteriores del mismo formato y conserva el paquete de WebView2 más reciente.
 
 Para probar los cambios de tu copia local, cerrá Sonidos y ejecutá el instalador que acabás de generar. Después podés abrirlo desde el acceso directo de siempre.
 

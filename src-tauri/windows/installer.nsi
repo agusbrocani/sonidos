@@ -418,6 +418,22 @@ Section Install
     File /a "/oname={{this}}" "{{no-escape @key}}"
   {{/each}}
 
+  ; The new binary knows which tool archives remain compatible with this release.
+  ReadRegStr $0 SHCTX "${UNINSTKEY}" "DisplayVersion"
+  ${If} $0 != ""
+  ${OrIf} $WixUninstallKey != ""
+  ${OrIf} $UpdateMode = 1
+    ${If} $SonidosOperation != "reinstall"
+      ClearErrors
+      ExecWait '"$INSTDIR\${MAINBINARYNAME}.exe" --installer-update' $0
+      ${If} ${Errors}
+      ${OrIf} $0 != 0
+        DetailPrint "No se pudo completar la limpieza de temporales de Sonidos."
+        ClearErrors
+      ${EndIf}
+    ${EndIf}
+  ${EndIf}
+
   ; Create file associations
   {{#each file_associations as |association| ~}}
     {{#each association.ext as |ext| ~}}

@@ -424,6 +424,25 @@ pub(crate) fn recover_for_maintenance(data_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn remove_obsolete_archives(cache: &Path) -> Result<()> {
+    let cache = Directory::open(cache)?;
+    for entry in fs::read_dir(&cache.path)? {
+        let entry = entry?;
+        let metadata = fs::symlink_metadata(entry.path())?;
+        if metadata.is_file()
+            && !library::is_reparse_point(&metadata)
+            && entry
+                .file_name()
+                .to_str()
+                .is_some_and(tools::obsolete_archive)
+        {
+            fs::remove_file(entry.path())
+                .context("No se pudo quitar un paquete viejo de importación")?;
+        }
+    }
+    Ok(())
+}
+
 fn convert(
     operation: &Operation,
     work: &Path,

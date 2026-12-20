@@ -42,6 +42,26 @@ const FFMPEG: Release = Release {
     maximum: 125 * MIB,
 };
 
+pub(super) fn obsolete_archive(name: &str) -> bool {
+    [
+        (YTDLP.file, "yt-dlp-", "-win.zip"),
+        (FFMPEG.file, "ffmpeg-", "-essentials.zip"),
+    ]
+    .into_iter()
+    .any(|(current, prefix, suffix)| {
+        name != current
+            && name
+                .strip_prefix(prefix)
+                .and_then(|name| name.strip_suffix(suffix))
+                .is_some_and(|version| {
+                    version.split('.').count() >= 2
+                        && version.split('.').all(|part| {
+                            !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())
+                        })
+                })
+    })
+}
+
 pub(super) struct Tools {
     pub ffmpeg: PathBuf,
     pub ffprobe: PathBuf,
