@@ -108,6 +108,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn preserves_the_v056_settings_format_and_values_on_save() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("sonidos.json");
+        let fixture = include_bytes!("../tests/fixtures/sonidos.json");
+        let expected: serde_json::Value = serde_json::from_slice(fixture).unwrap();
+        fs::write(&path, fixture).unwrap();
+
+        let store = SettingsStore::load(directory.path()).unwrap();
+        assert!(store.recovery_warning.is_none());
+        assert_eq!(serde_json::to_value(&store.data).unwrap(), expected);
+        store.save().unwrap();
+
+        let reloaded = SettingsStore::load(directory.path()).unwrap();
+        assert!(reloaded.recovery_warning.is_none());
+        assert_eq!(serde_json::to_value(reloaded.data).unwrap(), expected);
+        assert_eq!(read_json::<serde_json::Value>(&path).unwrap(), expected);
+    }
+
+    #[test]
     fn recovers_from_backup_without_touching_media() {
         let dir = std::env::temp_dir().join(format!("sonidos-settings-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
