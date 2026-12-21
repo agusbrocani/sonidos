@@ -71,3 +71,22 @@ En Windows 10 se verificó el arranque y la reproducción de un MP3 sintético e
 - El frontend conserva los formatos de `sonidos.theme`, `sonidos.tableLayout` y `sonidos.linkedVolumes`. Los límites de los controles de volumen están en el reproductor y el motor aplica sus propios límites.
 - El banco de audio llama las mismas funciones de captura y mezcla que los callbacks reales. El reloj simulado permite comparar deriva, vaciados de cola y uso de memoria bajo las mismas entradas. La prueba dorada fija los resultados actuales de voz, MP3 y mezcla.
 - El traslado mecánico de la captura y mezcla está en `capture_microphone` y `OutputCallback::render_observed` de `src-tauri/src/audio/mod.rs`. Los casos de renombrado en el frontend fijan el texto enviado al backend para que la corrección posterior se pueda verificar por separado.
+
+## Segunda medición en Windows
+
+El watcher se midió con 30 escaneos por variante y 5.000 MP3 temporales. La CPU es del proceso de prueba y se expresa como porcentaje de un núcleo al reconciliar cada tres segundos. El tiempo de COM del Explorador queda fuera de ese banco.
+
+| Operación | Mediana anterior (ms) | Mediana actual (ms) | p95 actual (ms) |
+| --- | ---: | ---: | ---: |
+| Escaneo inicial | 439,35 | 417,47 | 428,11 |
+| Reconciliación sin cambios | 198,91 | 173,57 | 175,85 |
+| Guardado de `sonidos.json` | 5,85 | 5,71 | 6,79 |
+| Montaje de 300 filas en jsdom | 178,71 | 16,75 | 30,61 |
+| Montaje de 5.000 filas en jsdom | 3219,42 | 17,72 | 29,48 |
+| Filtrado y ordenamiento de 5.000 sonidos | 10,39 | 10,05 | 10,42 |
+
+La estimación de CPU de la reconciliación pasó de 6,67 % a 5,83 % de un núcleo. Se conserva el chequeo de archivos cada tres segundos y el de orden del Explorador cada 750 ms. Cuando la tabla usa el orden de una columna, se salta la consulta al Explorador hasta que se vuelve al orden del directorio. Una reconciliación sin cambios conserva `sonidos.json` y su respaldo y no publica un evento de biblioteca.
+
+En Chrome sin ventana, la biblioteca sintética de 5.000 sonidos montó 25 filas con la ventana de 1180 × 740 y 18 con la de 640 × 470. En ambos tamaños se verificaron cinco posiciones de desplazamiento, el salto con teclado a la última fila, el filtrado a un resultado y el alto constante de 53 px por fila. La medición de montaje usa jsdom y la verificación de geometría usa el frontend compilado en Chromium.
+
+El progreso usa eventos e interpolación local mientras hay reproducción. El resguardo pasa de una consulta cada 300 ms a una por segundo mientras la ventana está visible y el audio suena. Las pruebas con reloj simulado cubren pausa, salto, visibilidad y foco. En el flujo de reproducción, el decodificador ya se inicia antes de guardar la estadística. Se conservó la escritura inmediata del conteo para mantener su persistencia ante un cierre forzado.
