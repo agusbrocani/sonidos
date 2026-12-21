@@ -43,6 +43,7 @@ pub fn bootstrap(app: AppHandle, state: State<AppState>) -> CommandResult<Bootst
         sync_default_input(&app, &state, &devices);
         let settings = state.settings.lock().data.settings.clone();
         let repeat_current = state.playback_queue.lock().repeat_current;
+        crate::perf_log::ready();
         Ok(BootstrapData {
             library,
             settings,
@@ -576,10 +577,13 @@ where
 pub fn dispatch_shortcut(app: &AppHandle, target: &str) -> Result<()> {
     let state = app.state::<AppState>();
     if let Some(id) = target.strip_prefix("sound:") {
-        let mut queue = state.playback_queue.lock();
-        let playback = playback::play(app, &state, id)?;
-        queue.record_selection(id);
-        app.emit("playback-changed", playback)?;
+        crate::perf_log::measure_shortcut(|| {
+            let mut queue = state.playback_queue.lock();
+            let playback = playback::play(app, &state, id)?;
+            queue.record_selection(id);
+            app.emit("playback-changed", playback)?;
+            Ok::<_, anyhow::Error>(())
+        })?;
         return Ok(());
     }
     match target.strip_prefix("action:") {

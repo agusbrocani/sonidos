@@ -89,13 +89,17 @@ El comando levanta Vite en el puerto `1420` y abre la ventana de escritorio. El 
 
 ```powershell
 npm run check
-npm run test:import-url
+npm test
 npm run build
 cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
 npm run test:rust
 ```
 
 Las pruebas normales no cambian la entrada de Windows. Las dos pruebas de audio que requieren VB-CABLE están marcadas como ignoradas. Una de ellas cambia temporalmente la entrada predeterminada y comprueba su restauración.
+
+`npm test` ejecuta las pruebas del frontend con el backend de Tauri simulado. Usá `npm run test:watch` para repetirlas al editar o `npm test -- --coverage` para ver la cobertura.
+
+La referencia de rendimiento y los comandos de medición están en [docs/rendimiento.md](docs/rendimiento.md).
 
 Para verificar la integración con Windows, abrí en el Explorador el directorio de sonidos y cambiá su orden mientras Sonidos usa el orden del directorio. Probá también activar **Iniciar minimizada**, cerrar Sonidos y volver a abrirlo para usar un atajo de reproducción.
 

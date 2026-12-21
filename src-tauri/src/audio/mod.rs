@@ -1,6 +1,7 @@
 use crate::models::{
     AudioDevice, AudioDevices, AudioSettings, OutputMode, PlaybackState, PlaybackStatus,
 };
+use crate::perf_log;
 use anyhow::{Context, Result, bail};
 use cpal::{
     ErrorKind, FromSample, Sample, SampleFormat, SizedSample, Stream, StreamConfig,
@@ -388,6 +389,9 @@ impl AudioEngine {
         let generation = self.shared.generation.fetch_add(1, Ordering::SeqCst) + 1;
         self.shared.clear_sound();
         self.shared.paused.store(paused, Ordering::Relaxed);
+        if let Some(trace) = perf_log::current() {
+            trace.new_track(generation);
+        }
         *self.current.lock() = Some(track);
         *self.clock.lock() = Clock {
             status: if paused {
@@ -733,20 +737,18 @@ where
     let rate = config.sample_rate as usize;
     let callback_shared = shared.clone();
     let error_shared = shared.clone();
+    let trace = perf_log::current();
     Ok(device.build_input_stream(
         config,
         move |data: &[T], _| {
-            let mut queue = callback_shared.microphone.lock();
-            let limit = rate * QUEUE_MILLIS / 1000;
-            for frame in data.chunks(channels) {
-                let mono = frame
-                    .iter()
-                    .fold(0.0, |sum, sample| sum + f32::from_sample(*sample))
-                    / channels.max(1) as f32;
-                while queue.len() >= limit {
-                    queue.pop_front();
-                }
-                queue.push_back(mono);
+            let started = trace.map(|_| Instant::now());
+            capture_microphone(&callback_shared, data, channels, rate);
+            if let Some((trace, started)) = trace.zip(started) {
+                trace.input.record(started.elapsed());
+                trace.input_block_us.store(
+                    (data.len() / channels.max(1)) as u64 * 1_000_000 / rate.max(1) as u64,
+                    Ordering::Relaxed,
+                );
             }
         },
         move |error| {
@@ -754,6 +756,26 @@ where
         },
         None,
     )?)
+}
+
+#[inline]
+fn capture_microphone<T>(shared: &AudioShared, data: &[T], channels: usize, rate: usize)
+where
+    T: SizedSample,
+    f32: FromSample<T>,
+{
+    let mut queue = shared.microphone.lock();
+    let limit = rate * QUEUE_MILLIS / 1000;
+    for frame in data.chunks(channels) {
+        let mono = frame
+            .iter()
+            .fold(0.0, |sum, sample| sum + f32::from_sample(*sample))
+            / channels.max(1) as f32;
+        while queue.len() >= limit {
+            queue.pop_front();
+        }
+        queue.push_back(mono);
+    }
 }
 
 fn build_output(
@@ -790,15 +812,11 @@ fn build_output_typed<T>(
 where
     T: SizedSample + FromSample<f32>,
 {
-    let channels = config.channels as usize;
-    let out_rate = config.sample_rate as f64;
-    let mut mic_phase = 0.0f64;
-    let mut monitor = LocalMonitor::default();
-    let delay_samples =
-        (config.sample_rate as usize * LOCAL_MONITOR_DELAY_MS as usize / 1000) * channels;
+    let mut output = OutputCallback::new(config, virtual_output);
     let callback_shared = shared.clone();
     let error_shared = shared.clone();
     let output_active = active.clone();
+    let trace = perf_log::current();
     Ok(device.build_output_stream(
         config,
         move |data: &mut [T], _| {
@@ -806,48 +824,37 @@ where
                 data.fill(T::from_sample(0.0));
                 return;
             }
-            let paused = callback_shared.paused.load(Ordering::Relaxed);
-            let routing = callback_shared.routing.lock().clone();
-            let mode = effective_mode(
-                routing.mode.clone(),
-                callback_shared.virtual_output_active(),
-            );
-            let gain = routing.effect_gain(virtual_output, &mode);
-            // Let the cable deliver each sample before the speakers can play
-            // it and make it part of a voice client's echo reference.
-            let monitor_samples = if !virtual_output && mode == OutputMode::Todos {
-                delay_samples
-            } else {
-                0
-            };
-            monitor.configure(
-                callback_shared.generation.load(Ordering::SeqCst),
-                monitor_samples,
-            );
-            let mut sound = if virtual_output {
-                callback_shared.virtual_out.lock()
-            } else {
-                callback_shared.local.lock()
-            };
-            let mut mic = virtual_output.then(|| callback_shared.microphone.lock());
-            let mic_rate = callback_shared.mic_rate.load(Ordering::Relaxed) as f64;
-            for frame in data.chunks_mut(channels) {
-                let voice = mic.as_deref_mut().map_or(0.0, |queue| {
-                    resample_microphone(queue, &mut mic_phase, mic_rate / out_rate)
-                });
-                for sample in frame {
-                    let effect = if paused {
-                        0.0
-                    } else {
-                        monitor.process(sound.pop_front().unwrap_or(0.0))
-                    };
-                    let mixed = if virtual_output {
-                        soft_limit(voice + effect * gain)
-                    } else {
-                        effect * gain
-                    };
-                    *sample = T::from_sample(mixed.clamp(-1.0, 1.0));
+            if let Some(trace) = trace {
+                let started = Instant::now();
+                let mut observation = OutputObservation::default();
+                output.render_observed(&callback_shared, data, Some(&mut observation));
+                let elapsed = started.elapsed();
+                let block_us =
+                    ((data.len() / output.channels) as f64 / output.out_rate * 1_000_000.0) as u64;
+                if virtual_output {
+                    trace.chat.record(elapsed);
+                    trace.chat_block_us.store(block_us, Ordering::Relaxed);
+                    trace.chat_queue.record(observation.sound_frames);
+                    trace.mic_queue.record(observation.mic_frames);
+                    trace.mic_delay_us.record(observation.mic_delay_us);
+                    trace
+                        .mic_short
+                        .fetch_add(u64::from(observation.mic_short), Ordering::Relaxed);
+                } else {
+                    trace.local.record(elapsed);
+                    trace.local_block_us.store(block_us, Ordering::Relaxed);
+                    trace.local_queue.record(observation.sound_frames);
                 }
+                if observation.sound_short
+                    && trace.track.load(Ordering::Relaxed) == observation.generation
+                {
+                    trace.sound_short.fetch_add(1, Ordering::Relaxed);
+                }
+                if observation.played {
+                    trace.played(observation.generation);
+                }
+            } else {
+                output.render(&callback_shared, data);
             }
         },
         move |error| {
@@ -860,6 +867,126 @@ where
         },
         None,
     )?)
+}
+
+struct OutputCallback {
+    channels: usize,
+    out_rate: f64,
+    virtual_output: bool,
+    mic_phase: f64,
+    monitor: LocalMonitor,
+    delay_samples: usize,
+}
+
+#[derive(Default)]
+struct OutputObservation {
+    generation: u64,
+    sound_frames: usize,
+    sound_short: bool,
+    mic_frames: usize,
+    mic_delay_us: usize,
+    mic_short: bool,
+    played: bool,
+}
+
+impl OutputCallback {
+    fn new(config: StreamConfig, virtual_output: bool) -> Self {
+        let channels = config.channels as usize;
+        Self {
+            channels,
+            out_rate: config.sample_rate as f64,
+            virtual_output,
+            mic_phase: 0.0,
+            monitor: LocalMonitor::default(),
+            delay_samples: (config.sample_rate as usize * LOCAL_MONITOR_DELAY_MS as usize / 1000)
+                * channels,
+        }
+    }
+
+    #[inline]
+    fn render<T>(&mut self, shared: &AudioShared, data: &mut [T])
+    where
+        T: SizedSample + FromSample<f32>,
+    {
+        self.render_observed(shared, data, None);
+    }
+
+    #[inline]
+    fn render_observed<T>(
+        &mut self,
+        shared: &AudioShared,
+        data: &mut [T],
+        observation: Option<&mut OutputObservation>,
+    ) where
+        T: SizedSample + FromSample<f32>,
+    {
+        let Self {
+            channels,
+            out_rate,
+            virtual_output,
+            delay_samples,
+            ..
+        } = *self;
+        let paused = shared.paused.load(Ordering::Relaxed);
+        let routing = shared.routing.lock().clone();
+        let mode = effective_mode(routing.mode.clone(), shared.virtual_output_active());
+        let gain = routing.effect_gain(virtual_output, &mode);
+        // Let the cable deliver each sample before the speakers can play
+        // it and make it part of a voice client's echo reference.
+        let monitor_samples = if !virtual_output && mode == OutputMode::Todos {
+            delay_samples
+        } else {
+            0
+        };
+        self.monitor
+            .configure(shared.generation.load(Ordering::SeqCst), monitor_samples);
+        let mut sound = if virtual_output {
+            shared.virtual_out.lock()
+        } else {
+            shared.local.lock()
+        };
+        let mut mic = virtual_output.then(|| shared.microphone.lock());
+        let mic_rate = shared.mic_rate.load(Ordering::Relaxed) as f64;
+        if let Some(observation) = observation {
+            let generation = shared.generation.load(Ordering::SeqCst);
+            let sound_frames = sound.len() / channels;
+            let frames = data.len().div_ceil(channels);
+            let mic_frames = mic.as_ref().map_or(0, |queue| queue.len());
+            let audible_route = !paused && gain > 0.0 && monitor_samples == 0;
+            *observation = OutputObservation {
+                generation,
+                sound_frames,
+                sound_short: !paused
+                    && gain > 0.0
+                    && sound_frames < frames
+                    && shared.decoded_generation.load(Ordering::Relaxed) < generation
+                    && shared.failed_generation.load(Ordering::Relaxed) < generation,
+                mic_frames,
+                mic_delay_us: (mic_frames as f64 / mic_rate.max(1.0) * 1_000_000.0) as usize,
+                mic_short: virtual_output
+                    && mic_frames <= (frames as f64 * mic_rate / out_rate) as usize,
+                played: audible_route && sound_frames > 0,
+            };
+        }
+        for frame in data.chunks_mut(channels) {
+            let voice = mic.as_deref_mut().map_or(0.0, |queue| {
+                resample_microphone(queue, &mut self.mic_phase, mic_rate / out_rate)
+            });
+            for sample in frame {
+                let effect = if paused {
+                    0.0
+                } else {
+                    self.monitor.process(sound.pop_front().unwrap_or(0.0))
+                };
+                let mixed = if virtual_output {
+                    soft_limit(voice + effect * gain)
+                } else {
+                    effect * gain
+                };
+                *sample = T::from_sample(mixed.clamp(-1.0, 1.0));
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -889,6 +1016,11 @@ impl LocalMonitor {
 }
 
 fn stream_failed(shared: &AudioShared, active: &AtomicBool, label: &str, error: cpal::Error) {
+    if error.kind() == ErrorKind::Xrun
+        && let Some(trace) = perf_log::current()
+    {
+        trace.xruns.fetch_add(1, Ordering::Relaxed);
+    }
     if matches!(
         error.kind(),
         ErrorKind::Xrun | ErrorKind::DeviceChanged | ErrorKind::RealtimeDenied
@@ -920,6 +1052,9 @@ fn resample_microphone(queue: &mut VecDeque<f32>, phase: &mut f64, ratio: f64) -
 fn soft_limit(value: f32) -> f32 {
     value / (1.0 + value.abs())
 }
+
+#[cfg(test)]
+mod performance_tests;
 
 fn decode_into_queues(
     path: &Path,

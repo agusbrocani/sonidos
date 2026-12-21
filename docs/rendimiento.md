@@ -1,0 +1,70 @@
+# Línea de base de Sonidos para la v6
+
+Referencia funcional de Sonidos **v0.5.6**, commit `0c69589`. Las pruebas usan bibliotecas sintéticas y un equipo Windows 10 x64, versión 22H2, compilación 19045.6466, con un AMD Ryzen 7 5800X. Frontend medido con Node 22.14.0 y jsdom.
+
+## Cómo reproducir las mediciones
+
+```powershell
+npm test -- --coverage
+npm run bench
+npm run test:rust -- --offline --release performance_baseline -- --ignored --nocapture --test-threads=1
+```
+
+Ejecutá las mediciones de a una. Los percentiles usan el rango más próximo de la muestra ordenada. Con menos de 100 muestras, el p99 coincide con el máximo. Las mediciones de JavaScript excluyen el desmontaje y las de Rust excluyen la creación de los MP3 de prueba.
+
+| Cobertura del frontend | Casos | Líneas de `src/` sin `main.tsx` |
+| --- | ---: | ---: |
+| Casos originales de enlaces, ejecutados con el mismo recolector | 2 | 1,62 % |
+| Suite de referencia | 36 | 80,12 % |
+
+## Medidas sintéticas del 20 de diciembre de 2026
+
+| Operación | Muestras | Mediana (ms) | p95 (ms) | p99 (ms) | Máx. (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Escaneo inicial de 5000 MP3 | 30 | 445,975 | 462,881 | 468,694 | 468,694 |
+| Reconciliación sin cambios de 5000 MP3 | 30 | 202,494 | 213,173 | 252,945 | 252,945 |
+| Guardado de `sonidos.json` con 5000 sonidos | 30 | 5,866 | 7,445 | 8,016 | 8,016 |
+| Arranque del decodificador hasta el primer bloque en cola | 100 | 0,2043 | 0,2418 | 0,2555 | 0,2655 |
+| Mezcla para chat de un bloque de 10 ms | 1000 | 0,0030 | 0,0031 | 0,0032 | 0,0080 |
+| Resampleo estéreo de 10 s, 44,1 a 48 kHz | 100 | 3,7239 | 3,9629 | 4,1180 | 4,1557 |
+| Montaje de 100 filas en jsdom | 30 | 64,482 | 104,212 | 111,180 | 111,180 |
+| Montaje de 300 filas en jsdom | 30 | 178,708 | 317,057 | 335,469 | 335,469 |
+| Montaje de 5000 filas en jsdom | 12 | 3219,419 | 3441,459 | 3441,459 | 3441,459 |
+| Filtrado y ordenamiento de 5000 sonidos | 100 | 10,394 | 11,041 | 11,755 | 12,248 |
+
+El p99 de la mezcla sintética corresponde al 0,032 % de un bloque de 10 ms y el máximo al 0,080 %. La medición de montaje corresponde al DOM simulado, sin el costo de layout, repintado o desplazamiento de WebView2. El arranque del decodificador incluye el lanzamiento de su hilo y termina al llenar la primera cola, antes de la entrega a un dispositivo.
+
+### Resistencia con reloj simulado
+
+Cada escenario representa tres horas con voz continua y un clip cada 30 segundos. Los relojes se desvían con tasas nominales de 48 kHz en el motor. Los bloques se procesaron en unos 5,2 segundos por escenario.
+
+| Reloj micrófono / salida (Hz) | Bloque | Faltantes del micrófono (frames) | Descartados por cola llena (frames) | Demora de cola inicial → final | Capacidad de colas inicial → final |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 48 000 / 48 000 | 10 ms | 0 | 0 | 20 → 10 ms | 4096 → 73216 B |
+| 48 048 / 48 000 | 10 ms | 0 | 502080 | 20 → 340 ms | 4096 → 200192 B |
+| 48 048 / 48 000 | 20 ms | 0 | 502560 | 40 → 330 ms | 8192 → 207872 B |
+| 48 000 / 48 048 | 10 ms | 517921 | 0 | 20 → 0,02 ms | 4096 → 73216 B |
+| 48 000 / 48 048 | 20 ms | 517441 | 0 | 40 → 0,02 ms | 8192 → 84992 B |
+
+El banco registró cero muestras faltantes de los clips y cero muestras de una generación anterior después de detener en 256 ráfagas. En el escenario con el micrófono más rápido y bloques de 10 ms, la cola quedó entre 480 y 16320 frames, con una media de 16070,7. El mayor crecimiento de memoria residente entre el principio y el fin de un escenario fue de aproximadamente 1,8 MiB, durante el primer escenario. El banco imprime los valores por corrida. Los faltantes y descartes de voz con relojes desfasados son parte de la referencia actual.
+
+## Registro opcional en Windows
+
+Iniciá Sonidos desde una consola con la variable configurada para habilitar el registro.
+
+```powershell
+$env:SONIDOS_PERF_LOG = '1'
+& (Join-Path $env:LOCALAPPDATA 'Sonidos\sonidos.exe')
+Remove-Item Env:SONIDOS_PERF_LOG
+```
+
+El archivo `%LOCALAPPDATA%\com.sonidos.desktop\rendimiento.jsonl` recibe una entrada al terminar `bootstrap`, otra por minuto y una al salir. Incluye tiempos de los callbacks, xruns informados por CPAL, ocupación de las colas, demora aproximada por la cola del micrófono, CPU y memoria residente del proceso Rust. Para atajos asignados a un sonido, registra la demora desde el despacho hasta el primer bloque que tomó muestras del MP3 en la salida con volumen activo. Las mediciones de latencia del registro usan percentiles por cubetas y los máximos observados. [Reloj monotónico de Rust en Windows](https://doc.rust-lang.org/std/time/struct.Instant.html#underlying-system-calls)
+
+`bootstrap_ready` mide hasta que el backend puede responder al frontend. La demora del micrófono se estima a partir de la ocupación de la cola. Para medir la latencia hasta el dispositivo físico, el repintado de WebView2 y los recursos de todo el árbol de procesos, hace falta una corrida con dispositivos reales.
+
+## Qué queda fijado
+
+- `sonidos.json` conserva rutas, estadísticas, la papelera de sonidos y categorías, atajos, preferencias de audio y el estado de restauración de la entrada de Windows.
+- El frontend conserva los formatos de `sonidos.theme`, `sonidos.tableLayout` y `sonidos.linkedVolumes`. Los límites de los controles de volumen están en el reproductor y el motor aplica sus propios límites.
+- El banco de audio llama las mismas funciones de captura y mezcla que los callbacks reales. El reloj simulado permite comparar deriva, vaciados de cola y uso de memoria bajo las mismas entradas. La prueba dorada fija los resultados actuales de voz, MP3 y mezcla.
+- El traslado mecánico de la captura y mezcla está en `capture_microphone` y `OutputCallback::render_observed` de `src-tauri/src/audio/mod.rs`. Los casos de renombrado en el frontend fijan el texto enviado al backend para que la corrección posterior se pueda verificar por separado.

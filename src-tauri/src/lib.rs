@@ -9,11 +9,15 @@ mod library;
 #[cfg(windows)]
 mod maintenance;
 mod models;
+mod perf_log;
 mod playback;
 mod settings;
 mod shortcuts;
 mod trash;
 mod watcher;
+
+#[cfg(test)]
+mod performance_tests;
 
 use audio::AudioEngine;
 use library::LibraryManager;
@@ -53,15 +57,19 @@ pub fn run() {
         std::process::exit(exit_code);
     }
 
+    let performance_start = perf_log::requested();
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             show_window(app);
         }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(shortcuts::plugin())
-        .setup(|app| {
+        .setup(move |app| {
             let data_dir = app.path().app_local_data_dir()?;
             let store = SettingsStore::load(&data_dir)?;
+            if let Some(started) = performance_start {
+                perf_log::start(&data_dir, started);
+            }
             let start_minimized = store.data.settings.start_minimized;
             let audio = AudioEngine::new(&store.data.settings.audio);
             if let Some(warning) = store.recovery_warning.as_deref() {
@@ -154,6 +162,9 @@ pub fn run() {
             #[cfg(windows)]
             state.imports.shutdown();
             let _ = default_audio::restore(&mut state.settings.lock());
+        }
+        if matches!(event, tauri::RunEvent::Exit) {
+            perf_log::flush();
         }
         if let tauri::RunEvent::WindowEvent {
             label,
