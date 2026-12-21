@@ -366,10 +366,13 @@ pub fn configure_audio(
     audio: AudioSettings,
     manage_default_input: Option<bool>,
 ) -> CommandResult<AppSettings> {
-    command((|| {
-        let _queue = state.playback_queue.lock();
-        apply_audio_configuration(&app, &state, audio, manage_default_input)
-    })())
+    let _queue = state.playback_queue.lock();
+    command(apply_audio_configuration(
+        &app,
+        &state,
+        audio,
+        manage_default_input,
+    ))
 }
 
 fn apply_audio_configuration(
