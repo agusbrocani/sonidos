@@ -151,7 +151,30 @@ fn endpoint_id_from_cpal(id: &str) -> &str {
 }
 
 fn same_endpoint(left: &str, right: &str) -> bool {
-    left.eq_ignore_ascii_case(right)
+    endpoint_id_from_cpal(left).eq_ignore_ascii_case(endpoint_id_from_cpal(right))
+}
+
+pub fn verify_activation(target: &str) -> Result<()> {
+    check_input_roles(target, current_default_endpoint)
+}
+
+fn check_input_roles(
+    target: &str,
+    current: impl Fn(InputRole) -> Result<Option<String>>,
+) -> Result<()> {
+    let mut failures = Vec::new();
+    for role in INPUT_ROLES {
+        match current(role) {
+            Ok(Some(id)) if same_endpoint(&id, target) => {}
+            Ok(Some(id)) => failures.push(format!("{}: {id}", role.label())),
+            Ok(None) => failures.push(format!("{}: sin entrada predeterminada", role.label())),
+            Err(error) => failures.push(format!("{}: {error:#}", role.label())),
+        }
+    }
+    if !failures.is_empty() {
+        bail!("Entrada esperada {target}. {}", failures.join("; "));
+    }
+    Ok(())
 }
 
 fn should_restore(current: &str, target: &str) -> bool {
@@ -320,6 +343,22 @@ mod tests {
         let cable = "{0.0.1}.cable";
         assert!(should_restore("{0.0.1}.CABLE", cable));
         assert!(!should_restore("{0.0.1}.headset", cable));
+    }
+
+    #[test]
+    fn verifies_all_roles_with_cpal_and_native_ids() {
+        let cable = "wasapi:{0.0.1}.Cable";
+        assert!(check_input_roles(cable, |_| Ok(Some("{0.0.1}.CABLE".into()))).is_ok());
+        let error = check_input_roles(cable, |role| match role {
+            InputRole::Communications => Ok(Some("{0.0.1}.headset".into())),
+            InputRole::Multimedia => Ok(None),
+            InputRole::Console => Ok(Some("wasapi:{0.0.1}.cable".into())),
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("comunicaciones: {0.0.1}.headset"));
+        assert!(error.contains("multimedia: sin entrada predeterminada"));
+        assert!(!error.contains("uso general"));
     }
 
     #[cfg(windows)]

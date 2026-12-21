@@ -652,7 +652,17 @@ fn sync_default_input(app: &AppHandle, state: &AppState, devices: Option<&AudioD
             &mut store,
             state.audio.has_virtual_output(),
             devices,
-            default_audio::activate,
+            |store, endpoint| {
+                default_audio::activate(store, endpoint)?;
+                if let Err(error) = default_audio::verify_activation(endpoint) {
+                    eprintln!("Windows no confirmó la entrada predeterminada: {error:#}");
+                    emit_error(
+                        app,
+                        "Windows no aplicó el cambio de micrófono. Elegí CABLE Output en Discord o revisá la configuración de sonido.",
+                    );
+                }
+                Ok(())
+            },
             default_audio::restore,
         )
     };
