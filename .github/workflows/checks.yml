@@ -34,6 +34,15 @@ jobs:
       - run: npm ci
       - run: npm test
       - run: npm run build
+      - name: Verificar el paquete incluido de VB-CABLE
+        shell: powershell
+        run: |
+          $script = (Resolve-Path -LiteralPath 'src-tauri/src/install-vb-cable.ps1').Path
+          $work = Join-Path $env:RUNNER_TEMP 'sonidos-verify-vb-cable'
+          New-Item -ItemType Directory -Path $work | Out-Null
+          Copy-Item -LiteralPath 'src-tauri/vendor/VBCABLE_Driver_Pack46.zip' -Destination (Join-Path $work 'driver.zip')
+          Push-Location -LiteralPath $work
+          try { & $script -VerifyOnly } finally { Pop-Location }
       - run: rustup update stable --no-self-update
       - working-directory: src-tauri
         run: cargo +stable fmt --all -- --check
