@@ -14,8 +14,6 @@ Este documento identifica los componentes de terceros que se distribuyen con Son
 
 La función opcional **Importar audio** descarga yt-dlp, FFmpeg y FFprobe desde sus publicaciones oficiales o las compilaciones de Windows enlazadas por FFmpeg. Sonidos verifica los archivos que descarga. Las versiones, licencias, fuentes y procedimiento de actualización están en la [documentación de importación](docs/importar-audio.md).
 
-**JavaScript Obfuscator 5.12.0** transforma el JavaScript durante la compilación y se distribuye bajo BSD-2-Clause. El ZIP de avisos incluye su licencia. [Paquete y licencia](https://www.npmjs.com/package/javascript-obfuscator/v/5.12.0)
-
 Entre las dependencias directas están React y React DOM (MIT), Tauri y sus plugins (MIT o Apache-2.0), CPAL (Apache-2.0), y Symphonia (MPL-2.0). Hay dependencias transitivas con sus propios avisos, entre ellas ICU4X (Unicode-3.0) y otros paquetes MPL-2.0 en el grafo de Rust. Las herramientas de desarrollo, como Vite y Lightning CSS, también tienen sus propias licencias.
 
 Los paquetes MPL-2.0 del grafo de compilación Windows x64 de esta versión incluyen los siguientes. Los enlaces llevan a las versiones exactas de su código fuente en crates.io.
