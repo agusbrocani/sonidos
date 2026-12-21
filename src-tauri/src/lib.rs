@@ -186,8 +186,15 @@ pub fn run() {
 fn build_tray(app: &tauri::App) -> tauri::Result<()> {
     let show = MenuItem::with_id(app, "show", "Mostrar Sonidos", true, None::<&str>)?;
     let stop = MenuItem::with_id(app, "stop", "Detener reproducción", true, None::<&str>)?;
+    let microphone = MenuItem::with_id(
+        app,
+        "restore-microphone",
+        "Restaurar micrófono de Windows",
+        cfg!(windows),
+        None::<&str>,
+    )?;
     let quit = MenuItem::with_id(app, "quit", "Salir", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&show, &stop, &quit])?;
+    let menu = Menu::with_items(app, &[&show, &stop, &microphone, &quit])?;
     let mut tray = TrayIconBuilder::new()
         .menu(&menu)
         .show_menu_on_left_click(false)
@@ -199,6 +206,17 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
         "show" => show_window(app),
         "stop" => {
             let _ = commands::stop_playback(app.clone(), app.state::<AppState>());
+        }
+        "restore-microphone" => {
+            let app = app.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                if let Err(error) = commands::restore_windows_microphone(&app) {
+                    commands::emit_error(
+                        &app,
+                        format!("No se pudo restaurar el micrófono: {error:#}"),
+                    );
+                }
+            });
         }
         "quit" => app.exit(0),
         _ => {}

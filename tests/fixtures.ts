@@ -1,7 +1,7 @@
 import { emit } from "@tauri-apps/api/event";
 import { mockIPC } from "@tauri-apps/api/mocks";
 import type { InvokeArgs } from "@tauri-apps/api/core";
-import type { BootstrapData, Category, LibrarySnapshot, PlaybackState, Sound } from "../src/types";
+import type { AudioSettings, BootstrapData, Category, LibrarySnapshot, PlaybackState, Sound } from "../src/types";
 
 export const root = "C:\\Audio";
 
@@ -49,6 +49,7 @@ interface BackendEvents {
   "backend-error": string;
   "shuffle-changed": boolean;
   "configure-audio-requested": undefined;
+  "audio-settings-changed": AudioSettings;
 }
 
 export function emitBackend<K extends keyof BackendEvents>(name: K, value: BackendEvents[K]) {

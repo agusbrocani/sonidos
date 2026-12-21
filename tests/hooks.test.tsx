@@ -5,6 +5,18 @@ import { useSonidos } from "../src/hooks/useSonidos";
 import { useVolumes } from "../src/hooks/useVolumes";
 import { bootstrap, category, emitBackend, library, mockBackend, playback, sound } from "./fixtures";
 
+test("actualiza la ruta de audio elegida desde la bandeja sin perder las preferencias", async () => {
+  const settings = bootstrap().settings;
+  mockBackend({ bootstrap: () => bootstrap({ settings: { ...settings, manageDefaultInput: false,
+    audio: { ...settings.audio, virtualOutputDevice: "cable" } } }) });
+  const { result } = renderHook(useSonidos);
+  await waitFor(() => expect(result.current.data?.settings.audio.virtualOutputDevice).toBe("cable"));
+  await act(async () => emitBackend("audio-settings-changed", settings.audio));
+  expect(result.current.data?.settings.audio).toEqual(settings.audio);
+  expect(result.current.data?.settings.manageDefaultInput).toBe(false);
+  expect(result.current.data?.settings.root).toBe(settings.root);
+});
+
 test("consulta al reproducir en pantalla y reúne las resincronizaciones de foco y visibilidad", async () => {
   vi.useFakeTimers();
   const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");

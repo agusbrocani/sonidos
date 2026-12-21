@@ -400,6 +400,16 @@ fn apply_audio_configuration(
     Ok(settings)
 }
 
+pub fn restore_windows_microphone(app: &AppHandle) -> Result<()> {
+    let state = app.state::<AppState>();
+    let _queue = state.playback_queue.lock();
+    let mut audio = state.settings.lock().data.settings.audio.clone();
+    audio.virtual_output_device = None;
+    let settings = apply_audio_configuration(app, &state, audio, None)?;
+    app.emit("audio-settings-changed", settings.audio)?;
+    Ok(())
+}
+
 #[tauri::command]
 pub fn open_vb_cable_download() -> CommandResult<()> {
     #[cfg(windows)]

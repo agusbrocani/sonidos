@@ -79,6 +79,7 @@ export async function listenForBackend(
   onError: (message: string) => void,
   onShuffle: (enabled: boolean) => void,
   onConfigureAudio: () => void,
+  onAudioSettings: (audio: AudioSettings) => void,
 ): Promise<UnlistenFn> {
   const unlisteners = await Promise.all([
     listen<LibrarySnapshot>("library-changed", (event) => onLibrary(event.payload)),
@@ -86,6 +87,7 @@ export async function listenForBackend(
     listen<string>("backend-error", (event) => onError(event.payload)),
     listen<boolean>("shuffle-changed", (event) => onShuffle(event.payload)),
     listen("configure-audio-requested", onConfigureAudio),
+    listen<AudioSettings>("audio-settings-changed", (event) => onAudioSettings(event.payload)),
   ]);
   return () => unlisteners.forEach((unlisten) => unlisten());
 }

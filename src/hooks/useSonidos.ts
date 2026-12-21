@@ -37,7 +37,8 @@ export function useSonidos() {
     void (async () => {
       try {
         const unsubscribe = await listenForBackend(replaceLibrary, replacePlayback, setError, setShuffle,
-          () => setAudioRequest((count) => count + 1));
+          () => setAudioRequest((count) => count + 1),
+          (audio) => setData((current) => current && { ...current, settings: { ...current.settings, audio } }));
         if (!mounted) {
           unsubscribe();
           return;
