@@ -67,9 +67,8 @@ pub(crate) fn handle_args(identifier: &str) -> Option<i32> {
             pid > 0 && pid != std::process::id(),
             "Proceso de audio inválido"
         );
-        wait_for_parent(pid)?;
         let directory = crate::maintenance::local_data_dir(identifier)?;
-        recover(&directory, session, crate::default_audio::restore)
+        recover_after_parent_exit(pid, &directory, session)
     })();
     Some(match result {
         Ok(()) => 0,
@@ -78,6 +77,11 @@ pub(crate) fn handle_args(identifier: &str) -> Option<i32> {
             1
         }
     })
+}
+
+fn recover_after_parent_exit(pid: u32, directory: &Path, session: Uuid) -> Result<()> {
+    wait_for_parent(pid)?;
+    recover(directory, session, crate::default_audio::restore)
 }
 
 fn wait_for_parent(pid: u32) -> Result<()> {
@@ -158,15 +162,7 @@ mod tests {
 
     #[test]
     fn waits_for_a_parent_that_is_terminated() {
-        let mut parent = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "audio_guardian::tests::parent_fixture"])
-            .env("SONIDOS_GUARDIAN_TEST_PARENT", "1")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-            .unwrap();
+        let mut parent = spawn_test_parent().unwrap();
         let waiter = std::thread::spawn({
             let pid = parent.id();
             move || wait_for_parent(pid)
@@ -177,6 +173,66 @@ mod tests {
         parent.wait().unwrap();
         waiter.join().unwrap().unwrap();
         assert!(waited_while_running);
+    }
+
+    #[test]
+    #[ignore = "temporarily changes the real Windows input to VB-CABLE and restores it"]
+    fn restores_actual_windows_roles_after_parent_termination() {
+        let devices = crate::audio::AudioEngine::list_devices().unwrap();
+        let cable = devices.recommended_chat_input.unwrap();
+        let before = crate::default_audio::test_default_input_roles();
+        let directory = tempfile::tempdir().unwrap();
+        let session = Uuid::new_v4();
+        let mut store = SettingsStore::load(directory.path()).unwrap();
+        let mut parent = spawn_test_parent().unwrap();
+        let result = (|| -> Result<()> {
+            crate::default_audio::activate(&mut store, &cable, Some(session))?;
+            crate::default_audio::verify_activation(&cable)?;
+            store.data.settings.start_minimized = true;
+            store.save()?;
+
+            let pid = parent.id();
+            std::thread::scope(|scope| {
+                let waiter =
+                    scope.spawn(|| recover_after_parent_exit(pid, directory.path(), session));
+                let terminated = parent.kill().and_then(|()| parent.wait());
+                waiter.join().expect("guardian thread")?;
+                terminated?;
+                Ok::<(), anyhow::Error>(())
+            })?;
+            ensure!(
+                crate::default_audio::test_default_input_roles() == before,
+                "Windows conservó una entrada de prueba"
+            );
+            let finished = SettingsStore::load(directory.path())?;
+            ensure!(
+                finished.data.default_input_restore.is_none(),
+                "Quedó una restauración pendiente"
+            );
+            ensure!(
+                finished.data.settings.start_minimized,
+                "Se sobrescribió la configuración guardada"
+            );
+            Ok(())
+        })();
+        let _ = parent.kill();
+        let _ = parent.wait();
+        // Also restore the original defaults if a check failed before the guardian ran.
+        if result.is_err() {
+            crate::default_audio::restore(&mut store).unwrap();
+        }
+        result.unwrap();
+    }
+
+    fn spawn_test_parent() -> std::io::Result<Child> {
+        Command::new(std::env::current_exe()?)
+            .args(["--exact", "audio_guardian::tests::parent_fixture"])
+            .env("SONIDOS_GUARDIAN_TEST_PARENT", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
     }
 
     #[test]

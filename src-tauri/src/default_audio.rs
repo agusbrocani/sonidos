@@ -14,6 +14,11 @@ const INPUT_ROLES: [InputRole; 3] = [
     InputRole::Communications,
 ];
 
+#[cfg(all(windows, test))]
+pub(crate) fn test_default_input_roles() -> [Option<String>; 3] {
+    INPUT_ROLES.map(|role| current_default_endpoint(role).unwrap())
+}
+
 #[cfg(windows)]
 windows::core::imp::define_interface!(
     IPolicyConfig,
