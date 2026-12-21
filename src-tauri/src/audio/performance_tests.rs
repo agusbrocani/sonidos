@@ -85,27 +85,45 @@ fn chat_callback(route: &OutputRoute, mic: &Arc<Microphone>) -> OutputCallback {
 
 #[test]
 fn chat_mix_preserves_voice_sound_and_both_below_the_ceiling() {
-    let cases = [
-        (0.5, [0.0, 0.0], [0.5, 0.5]),
-        (0.0, [0.5, -0.5], [0.25, -0.25]),
-        (0.5, [0.5, -0.5], [0.75, 0.25]),
-    ];
-    for (voice, effect, expected) in cases {
-        let shared = AudioShared::new(&AudioSettings {
-            transmit_volume: 0.5,
-            ..Default::default()
-        });
-        let route = OutputRoute::new(config());
-        let mic = Arc::new(Microphone::new(RATE as u32));
-        for block in [voice; 1_442].chunks(480) {
-            capture_microphone(&mic, block, 1);
-        }
-        fill(&route, effect);
-        let mut output = chat_callback(&route, &mic);
-        let mut rendered = [0.0f32; CHANNELS];
+    const BLOCK: usize = RATE / 100;
+    const PREROLL: usize = 3 * BLOCK;
+    const BLOCKS: usize = 300;
+    let shared = AudioShared::new(&AudioSettings {
+        transmit_volume: 0.5,
+        ..Default::default()
+    });
+    let route = OutputRoute::new(config());
+    let mic = Arc::new(Microphone::new(RATE as u32));
+    let mut output = chat_callback(&route, &mic);
+    let voice = |frame: usize| match frame / RATE {
+        1 => 0.0,
+        _ => ((frame * 5 % 29) as f32 - 14.0) / 32.0,
+    };
+    let effect = |frame: usize| match frame / RATE {
+        0 => [0.0, 0.0],
+        _ => [
+            ((frame * 3 % 19) as f32 - 9.0) / 16.0,
+            ((frame * 7 % 23) as f32 - 11.0) / 16.0,
+        ],
+    };
+    let capture = |start| {
+        let block: [f32; BLOCK] = std::array::from_fn(|offset| voice(start + offset));
+        capture_microphone(&mic, &block, 1);
+    };
+    for start in (0..PREROLL).step_by(BLOCK) {
+        capture(start);
+    }
+    for start in (0..BLOCKS * BLOCK).step_by(BLOCK) {
+        capture(start + PREROLL);
+        fill(&route, (start..start + BLOCK).flat_map(effect));
+        let mut rendered = [0.0f32; BLOCK * CHANNELS];
         output.render(&shared, &mut rendered);
-        for (actual, expected) in rendered.into_iter().zip(expected) {
-            assert!((actual - expected).abs() < f32::EPSILON);
+        assert_eq!(output.mic.ratio, 1.0);
+        for (frame, actual) in (start..).zip(rendered.chunks_exact(CHANNELS)) {
+            // Independent dry signal reference. All values are binary fractions,
+            // with synchronized clocks and both samples below the limiter ceiling.
+            let expected = effect(frame).map(|effect| voice(frame) + effect / 2.0);
+            assert_eq!(actual, expected, "frame {frame}");
         }
     }
 }
