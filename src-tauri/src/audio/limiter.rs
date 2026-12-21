@@ -1,8 +1,8 @@
 use std::sync::LazyLock;
 
 const ATTACK_SECONDS: f32 = 0.001;
-const RELEASE_SECONDS: f32 = 0.080;
-const UNITY_MARGIN: f32 = 1e-4;
+const RELEASE_SECONDS: f64 = 0.080;
+const UNITY_MARGIN: f64 = 1e-4;
 
 struct Thresholds {
     ceiling: f32,
@@ -17,11 +17,11 @@ static THRESHOLDS: LazyLock<Thresholds> = LazyLock::new(|| Thresholds {
 pub(super) struct Limiter {
     ceiling: f32,
     clip: f32,
-    gain: f32,
+    gain: f64,
     attack_frames: u32,
     attack_remaining: u32,
-    attack_target: f32,
-    release_step: f32,
+    attack_target: f64,
+    release_step: f64,
 }
 
 impl Limiter {
@@ -34,8 +34,8 @@ impl Limiter {
             attack_frames: (rate * ATTACK_SECONDS).floor().max(1.0) as u32,
             attack_remaining: 0,
             attack_target: 1.0,
-            // Recover to within UNITY_MARGIN of 1 after 80 ms of headroom.
-            release_step: 1.0 - UNITY_MARGIN.powf(1.0 / (rate * RELEASE_SECONDS).max(1.0)),
+            // One release time constant closes approximately 63% of the gap to unity.
+            release_step: -(-1.0 / (f64::from(rate) * RELEASE_SECONDS)).exp_m1(),
         }
     }
 
@@ -49,7 +49,7 @@ impl Limiter {
         let target = if peak <= self.ceiling {
             1.0
         } else {
-            self.ceiling / peak
+            f64::from(self.ceiling / peak)
         };
 
         if self.attack_remaining > 0 {
@@ -61,7 +61,7 @@ impl Limiter {
         }
 
         if self.attack_remaining > 0 {
-            self.gain += (self.attack_target - self.gain) / self.attack_remaining as f32;
+            self.gain += (self.attack_target - self.gain) / f64::from(self.attack_remaining);
             self.attack_remaining -= 1;
         } else {
             self.gain = (self.gain + (1.0 - self.gain) * self.release_step).min(target);
@@ -71,7 +71,7 @@ impl Limiter {
         }
 
         for sample in frame {
-            *sample = soft_clip(*sample * self.gain, self.clip);
+            *sample = soft_clip(*sample * self.gain as f32, self.clip);
         }
     }
 }
@@ -129,11 +129,15 @@ mod tests {
     #[test]
     fn returns_to_exact_unity_after_the_release() {
         let mut limiter = Limiter::new(RATE);
-        limiter.process(&mut [1.5]);
-        let mut after_peak = [0.25];
-        limiter.process(&mut after_peak);
-        assert!(after_peak[0] < 0.25);
-        for _ in 0..(RATE * 83 / 1_000) {
+        for _ in 0..(RATE / 100) {
+            limiter.process(&mut [1.5]);
+        }
+        let gap = 1.0 - limiter.gain;
+        for _ in 0..(RATE * 80 / 1_000) {
+            limiter.process(&mut [0.25]);
+        }
+        assert!((1.0 - limiter.gain - gap / std::f64::consts::E).abs() < 1e-9);
+        for _ in 0..RATE {
             limiter.process(&mut [0.25]);
         }
         assert_eq!(limiter.gain, 1.0);
@@ -159,13 +163,21 @@ mod tests {
 
     #[test]
     fn settled_loud_sine_has_less_distortion_than_v056() {
+        for (frequency, limit) in [(50.0, -30.0), (1_000.0, -38.0)] {
+            let (previous, improved) = tone_distortion(frequency);
+            println!("THD+N at {frequency} Hz: v0.5.6 {previous:.2} dB, current {improved:.2} dB");
+            assert!(improved < previous && improved < limit);
+        }
+    }
+
+    fn tone_distortion(frequency: f64) -> (f64, f64) {
         let mut limiter = Limiter::new(RATE);
         let mut reference = Vec::new();
         let mut limited = Vec::new();
-        let samples = RATE as usize / 20;
+        let samples = RATE as usize;
+        let angular = std::f64::consts::TAU * frequency / f64::from(RATE);
         for index in 0..2 * samples {
-            let angle = index as f64 * std::f64::consts::TAU * 1_000.0 / f64::from(RATE);
-            let input = (1.5 * angle.sin()) as f32;
+            let input = (1.5 * (angular * index as f64).sin()) as f32;
             let mut frame = [input];
             limiter.process(&mut frame);
             if index >= samples {
@@ -178,9 +190,7 @@ mod tests {
                 let weighted: f64 = signal
                     .iter()
                     .enumerate()
-                    .map(|(index, sample)| {
-                        sample * (phase + index as f64 * std::f64::consts::TAU / 48.0).sin()
-                    })
+                    .map(|(index, sample)| sample * (phase + angular * index as f64).sin())
                     .sum();
                 2.0 * weighted / signal.len() as f64
             };
@@ -188,15 +198,8 @@ mod tests {
             let cosine = projection(signal, std::f64::consts::FRAC_PI_2);
             let fundamental = (sine * sine + cosine * cosine) / 2.0;
             let power = signal.iter().map(|x| x * x).sum::<f64>() / signal.len() as f64;
-            ((power - fundamental).max(0.0) / fundamental).sqrt()
+            10.0 * ((power - fundamental).max(0.0) / fundamental).log10()
         };
-        let previous = residual(&reference);
-        let improved = residual(&limited);
-        println!(
-            "THD+N v0.5.6: {:.2} dB; proposed: {:.2} dB",
-            20.0 * previous.log10(),
-            20.0 * improved.log10()
-        );
-        assert!(improved < previous);
+        (residual(&reference), residual(&limited))
     }
 }
