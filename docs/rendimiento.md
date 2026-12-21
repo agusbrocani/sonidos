@@ -62,6 +62,8 @@ El archivo `%LOCALAPPDATA%\com.sonidos.desktop\rendimiento.jsonl` recibe una ent
 
 `bootstrap_ready` mide hasta que el backend puede responder al frontend. La demora del micrófono se estima a partir de la ocupación de la cola. Para medir la latencia hasta el dispositivo físico, el repintado de WebView2 y los recursos de todo el árbol de procesos, hace falta una corrida con dispositivos reales.
 
+En Windows 10 se verificó el arranque y la reproducción de un MP3 sintético en un perfil aislado, con el registro activado y desactivado. La corrida activada registró el arranque y 45 callbacks de salida local. La corrida desactivada conservó la reproducción sin generar el archivo. Queda pendiente comparar una sesión de voz real con VB-CABLE y Discord antes de validar cambios de concurrencia, latencia o calidad de audio.
+
 ## Qué queda fijado
 
 - `sonidos.json` conserva rutas, estadísticas, la papelera de sonidos y categorías, atajos, preferencias de audio y el estado de restauración de la entrada de Windows.
