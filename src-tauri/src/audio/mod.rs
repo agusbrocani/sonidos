@@ -8,6 +8,9 @@ use cpal::{
     traits::{DeviceTrait, HostTrait, StreamTrait},
 };
 use parking_lot::Mutex;
+
+mod limiter;
+use limiter::Limiter;
 use std::{
     collections::VecDeque,
     fs::File,
@@ -923,6 +926,7 @@ struct OutputCallback {
     mic_phase: f64,
     monitor: LocalMonitor,
     delay_samples: usize,
+    chat_mix: Option<(Limiter, Box<[f32]>)>,
 }
 
 #[derive(Default)]
@@ -947,6 +951,12 @@ impl OutputCallback {
             monitor: LocalMonitor::default(),
             delay_samples: (config.sample_rate as usize * LOCAL_MONITOR_DELAY_MS as usize / 1000)
                 * channels,
+            chat_mix: virtual_output.then(|| {
+                (
+                    Limiter::new(config.sample_rate),
+                    vec![0.0; channels].into_boxed_slice(),
+                )
+            }),
         }
     }
 
@@ -1019,18 +1029,26 @@ impl OutputCallback {
             let voice = mic.as_deref_mut().map_or(0.0, |queue| {
                 resample_microphone(queue, &mut self.mic_phase, mic_rate / out_rate)
             });
-            for sample in frame {
-                let effect = if paused {
+            let mut effect = || {
+                if paused {
                     0.0
                 } else {
                     self.monitor.process(sound.pop_front().unwrap_or(0.0))
-                };
-                let mixed = if virtual_output {
-                    soft_limit(voice + effect * gain)
-                } else {
-                    effect * gain
-                };
-                *sample = T::from_sample(mixed.clamp(-1.0, 1.0));
+                }
+            };
+            if let Some((limiter, mix)) = self.chat_mix.as_mut() {
+                let mix = &mut mix[..frame.len()];
+                for sample in mix.iter_mut() {
+                    *sample = voice + effect() * gain;
+                }
+                limiter.process(mix);
+                for (sample, mixed) in frame.iter_mut().zip(mix) {
+                    *sample = T::from_sample(mixed.clamp(-1.0, 1.0));
+                }
+            } else {
+                for sample in frame {
+                    *sample = T::from_sample((effect() * gain).clamp(-1.0, 1.0));
+                }
             }
         }
     }
@@ -1094,10 +1112,6 @@ fn resample_microphone(queue: &mut VecDeque<f32>, phase: &mut f64, ratio: f64) -
         }
     }
     value
-}
-
-fn soft_limit(value: f32) -> f32 {
-    value / (1.0 + value.abs())
 }
 
 #[cfg(test)]
@@ -1581,10 +1595,5 @@ mod tests {
         let output = Resampler::default().process(&input, 2, 3, 1, 6);
         assert!(output.len() >= 5);
         assert!(output.iter().all(|value| value.is_finite()));
-    }
-    #[test]
-    fn limiter_is_bounded() {
-        assert!(soft_limit(10.0) < 1.0);
-        assert!(soft_limit(-10.0) > -1.0);
     }
 }

@@ -14,11 +14,11 @@ fn config() -> StreamConfig {
 }
 
 #[test]
-fn chat_mix_matches_v056_for_voice_sound_and_both() {
+fn chat_mix_preserves_voice_sound_and_both_below_the_ceiling() {
     let cases = [
-        (0.5, [0.0, 0.0], [1.0 / 3.0, 1.0 / 3.0]),
-        (0.0, [0.5, -0.5], [0.2, -0.2]),
-        (0.5, [0.5, -0.5], [3.0 / 7.0, 0.2]),
+        (0.5, [0.0, 0.0], [0.5, 0.5]),
+        (0.0, [0.5, -0.5], [0.25, -0.25]),
+        (0.5, [0.5, -0.5], [0.75, 0.25]),
     ];
     for (voice, effect, expected) in cases {
         let shared = AudioShared::new(&AudioSettings {
