@@ -5,6 +5,37 @@ import { useSonidos } from "../src/hooks/useSonidos";
 import { useVolumes } from "../src/hooks/useVolumes";
 import { bootstrap, category, emitBackend, library, mockBackend, playback, sound } from "./fixtures";
 
+test("consulta al reproducir en pantalla y reúne las resincronizaciones de foco y visibilidad", async () => {
+  vi.useFakeTimers();
+  const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+  const calls = mockBackend();
+  const count = () => calls.filter(({ command }) => command === "get_playback_state").length;
+  const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+  const visibilityChange = () => document.dispatchEvent(new Event("visibilitychange"));
+  const { result } = renderHook(useSonidos);
+  await act(async () => {});
+  expect(result.current.data).toBeDefined();
+  await advance(1500);
+  expect(count()).toBe(0);
+  await act(async () => emitBackend("playback-changed", playback({ status: "reproduciendo", revision: 2 })));
+  await advance(999);
+  expect(count()).toBe(0);
+  await advance(1);
+  expect(count()).toBe(1);
+
+  visibility.mockReturnValue("hidden");
+  act(() => { visibilityChange(); });
+  await advance(1500);
+  expect(count()).toBe(1);
+  visibility.mockReturnValue("visible");
+  act(() => { visibilityChange(); window.dispatchEvent(new Event("focus")); });
+  await advance(40);
+  expect(count()).toBe(2);
+  await act(async () => emitBackend("playback-changed", playback({ status: "pausado", revision: 3 })));
+  await advance(1500);
+  expect(count()).toBe(2);
+});
+
 test("acepta solo snapshots más recientes y procesa los eventos del backend", async () => {
   mockBackend();
   const { result } = renderHook(useSonidos);

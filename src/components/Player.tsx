@@ -1,3 +1,4 @@
+import { useLayoutEffect, useState } from "react";
 import type { OutputMode, PlaybackState } from "../types";
 import { Icon } from "./Icon";
 import { formatTime } from "./SoundTable";
@@ -59,19 +60,7 @@ export function Player({ state, audioStatus, connectingAudio, canPlay, shuffle, 
             {continuous ? "Continuar" : "Solo este"}
           </button>
         </div>
-        <div className="progress-row">
-          <span>{formatTime(state.positionMs)}</span>
-          <input
-            aria-label="Progreso"
-            type="range"
-            min={0}
-            max={Math.max(1, state.durationMs)}
-            value={Math.min(state.positionMs, state.durationMs)}
-            onChange={(event) => onSeek(Number(event.target.value))}
-            disabled={!active}
-          />
-          <span>{formatTime(state.durationMs)}</span>
-        </div>
+        <PlaybackProgress state={state} onSeek={onSeek} />
       </div>
       <div className="output-controls">
         <button className="audio-setup-button" type="button" onClick={onConfigureAudio}>
@@ -101,5 +90,42 @@ export function Player({ state, audioStatus, connectingAudio, canPlay, shuffle, 
         </div>
       </div>
     </footer>
+  );
+}
+
+export function PlaybackProgress({ state, onSeek }: { state: PlaybackState; onSeek: Props["onSeek"] }) {
+  const { status, positionMs, durationMs, revision } = state;
+  const [position, setPosition] = useState(positionMs);
+
+  useLayoutEffect(() => {
+    setPosition(positionMs);
+    if (status !== "reproduciendo") return;
+
+    const startedAt = performance.now();
+    let frame: number;
+    const draw = (now: number) => {
+      const elapsed = Math.max(0, Math.round(now - startedAt));
+      const estimate = positionMs + elapsed;
+      setPosition(durationMs > 0 ? Math.min(durationMs, estimate) : estimate);
+      if (durationMs === 0 || estimate < durationMs) frame = requestAnimationFrame(draw);
+    };
+    frame = requestAnimationFrame(draw);
+    return () => cancelAnimationFrame(frame);
+  }, [positionMs, durationMs, status, revision]);
+
+  return (
+    <div className="progress-row">
+      <span>{formatTime(position)}</span>
+      <input
+        aria-label="Progreso"
+        type="range"
+        min={0}
+        max={Math.max(1, durationMs)}
+        value={Math.min(position, durationMs)}
+        onChange={(event) => onSeek(Number(event.target.value))}
+        disabled={status === "detenido"}
+      />
+      <span>{formatTime(durationMs)}</span>
+    </div>
   );
 }

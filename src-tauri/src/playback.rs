@@ -303,6 +303,9 @@ pub fn monitor(app: AppHandle) -> Result<()> {
                     continue;
                 };
                 let Some(completion) = state.audio.completion() else {
+                    if state.audio.has_stream_error() {
+                        let _ = app.emit("playback-changed", state.audio.state());
+                    }
                     continue;
                 };
                 let continuous = state.settings.lock().data.settings.continuous_playback;

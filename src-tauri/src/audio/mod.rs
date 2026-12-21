@@ -567,6 +567,10 @@ impl AudioEngine {
     pub fn has_virtual_output(&self) -> bool {
         self.shared.virtual_output_active()
     }
+
+    pub fn has_stream_error(&self) -> bool {
+        self.shared.last_stream_error.lock().is_some()
+    }
 }
 
 impl Routing {
