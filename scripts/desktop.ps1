@@ -45,7 +45,17 @@ function Remove-OldInstallers([datetime] $started) {
         foreach ($file in $generated) {
             $checksum = "$($file.FullName).sha256"
             Assert-BuildPath $checksum
-            $hash = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            $stream = [IO.File]::OpenRead($file.FullName)
+            try {
+                $sha256 = [Security.Cryptography.SHA256]::Create()
+                try {
+                    $hash = [BitConverter]::ToString($sha256.ComputeHash($stream)).Replace('-', '').ToLowerInvariant()
+                } finally {
+                    $sha256.Dispose()
+                }
+            } finally {
+                $stream.Dispose()
+            }
             [IO.File]::WriteAllText($checksum, "$hash  $($file.Name)`n", [Text.Encoding]::ASCII)
         }
         $packaged = $true
