@@ -40,7 +40,7 @@ Un enlace bien formado puede quedar sin un formato directo disponible, por ejemp
 
 ```powershell
 npm run check
-npm run test:import-url
+npm test
 npm run build
 cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
 npm run test:rust
@@ -61,5 +61,5 @@ En esta revisión, en Windows 10 22H2, pasaron la descarga y conversión desde Y
 
 - Interfaz y validación en `src/App.tsx`, `src/components/ImportAudio.tsx`, `src/components/Icon.tsx`, `src/styles/app.css`, `src/importUrl.ts` y `src/api/tauri.ts`.
 - Servicio, consulta de YouTube, procesos, red y almacenamiento en `src-tauri/src/import_audio/{mod,provider,process,network,storage,tools}.rs`. Registro de comandos y exclusión del directorio privado en `src-tauri/src/{lib,commands,library}.rs`.
-- Dependencias en `src-tauri/Cargo.toml` y `src-tauri/Cargo.lock`. Pruebas del frontend en `tests/importUrl.test.mjs`, `package.json` y `.github/workflows/checks.yml`. Las pruebas de Rust están dentro del módulo.
+- Dependencias en `src-tauri/Cargo.toml` y `src-tauri/Cargo.lock`. Pruebas del frontend en `tests/importUrl.test.ts` y `tests/ImportAudio.test.tsx`. Las pruebas de Rust están dentro del módulo.
 - Uso y distribución en `README.md`, `THIRD_PARTY_NOTICES.md` y `docs/importar-audio.md`.
