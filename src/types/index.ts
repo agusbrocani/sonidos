@@ -54,6 +54,7 @@ export interface AudioSettings {
 }
 
 export interface AppSettings {
+  manageDefaultInput?: boolean;
   root?: string;
   audio: AudioSettings;
   shortcutsEnabled: boolean;

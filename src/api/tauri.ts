@@ -58,7 +58,8 @@ export const api = {
     invoke<PlaybackState>("set_volumes", { localVolume, transmitVolume, persist }),
   devices: () => invoke<AudioDevices>("list_audio_devices"),
   installCable: () => invoke<AudioDevices>("install_vb_cable"),
-  configureAudio: (audio: AudioSettings) => invoke<AppSettings>("configure_audio", { audio }),
+  configureAudio: (audio: AudioSettings, manageDefaultInput: boolean) =>
+    invoke<AppSettings>("configure_audio", { audio, manageDefaultInput }),
   openCableDownload: () => invoke<void>("open_vb_cable_download"),
   setShortcut: (target: string, accelerator?: string) =>
     invoke<AppSettings>("set_shortcut", { target, accelerator: accelerator || null }),

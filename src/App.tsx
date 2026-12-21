@@ -285,8 +285,8 @@ export default function App() {
             (devices) => state.setData((current) => current && { ...current, devices }),
           )}
           onOpenCableDownload={() => { void state.run(api.openCableDownload); }}
-          onSaveAudio={async (audio) => !!await state.run(
-            () => api.configureAudio(audio),
+          onSaveAudio={async (audio, manageDefaultInput) => !!await state.run(
+            () => api.configureAudio(audio, manageDefaultInput),
             (settings) => state.setData((current) => current && { ...current, settings }),
           )}
         />

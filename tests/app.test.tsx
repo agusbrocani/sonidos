@@ -147,7 +147,33 @@ test("conserva el flujo de configuración de audio cuando falta el cable", async
   expect(calls).toContainEqual({ command: "set_output", args: { outputMode: "soloOtros" } });
   expect(calls.some(({ command }) => command === "install_vb_cable")).toBe(true);
   expect(calls).toContainEqual({
-    command: "configure_audio", args: { audio: expect.objectContaining({ outputMode: "soloYo" }) },
+    command: "configure_audio", args: { audio: expect.objectContaining({ outputMode: "soloYo" }), manageDefaultInput: true },
+  });
+});
+
+test("permite conservar el micrófono predeterminado al activar el chat", async () => {
+  const initial = bootstrap();
+  const speaker = { id: "speakers", name: "Parlantes", isDefault: true, isVirtual: false };
+  const microphone = { id: "mic", name: "Micrófono", isDefault: true, isVirtual: false };
+  const cable = { id: "cable", name: "CABLE Input", isDefault: false, isVirtual: true };
+  const devices = { ...initial.devices, outputs: [speaker, cable], inputs: [microphone], virtualAvailable: true,
+    recommendedVirtualOutput: cable.id };
+  const calls = mockBackend({
+    bootstrap: () => bootstrap({ devices }),
+    list_audio_devices: () => devices,
+    configure_audio: (args) => ({ ...initial.settings, ...(args as object) }),
+  });
+  render(<App />);
+  await ready();
+  const user = userEvent.setup();
+  await user.click(button(/Configurar audio/));
+  const toggle = await screen.findByRole("checkbox", { name: "Cambiar automáticamente el micrófono predeterminado de Windows" });
+  expect(toggle).toBeChecked();
+  await user.click(toggle);
+  expect(screen.getByText("En Discord, elegí", { exact: false })).toHaveTextContent("En Discord, elegí CABLE Output como micrófono.");
+  await user.click(button("Activar salida de chat"));
+  expect(calls).toContainEqual({
+    command: "configure_audio", args: { audio: expect.objectContaining({ virtualOutputDevice: cable.id }), manageDefaultInput: false },
   });
 });
 

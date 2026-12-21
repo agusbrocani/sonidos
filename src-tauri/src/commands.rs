@@ -4,7 +4,9 @@ use crate::{
         AppSettings, AudioDevices, AudioSettings, BootstrapData, EmptyTrashResult, LibrarySnapshot,
         OutputChange, OutputMode, PlaybackState, TrashEntry,
     },
-    playback, shortcuts, trash, watcher,
+    playback,
+    settings::SettingsStore,
+    shortcuts, trash, watcher,
 };
 use anyhow::{Context, Result, bail};
 use std::path::PathBuf;
@@ -40,7 +42,7 @@ pub fn bootstrap(app: AppHandle, state: State<AppState>) -> CommandResult<Bootst
             );
         }
         let devices = AudioEngineFacade::devices().unwrap_or_default();
-        sync_default_input(&app, &state, &devices);
+        sync_default_input(&app, &state, Some(&devices));
         let settings = state.settings.lock().data.settings.clone();
         let repeat_current = state.playback_queue.lock().repeat_current;
         crate::perf_log::ready();
@@ -321,7 +323,7 @@ pub fn set_output(
             store.save()?;
         }
         if let Ok(devices) = AudioEngineFacade::devices() {
-            sync_default_input(&app, &state, &devices);
+            sync_default_input(&app, &state, Some(&devices));
         }
         app.emit("playback-changed", &playback)?;
         Ok(OutputChange::Applied { audio, playback })
@@ -361,30 +363,41 @@ pub fn list_audio_devices() -> CommandResult<AudioDevices> {
 pub fn configure_audio(
     app: AppHandle,
     state: State<AppState>,
-    mut audio: AudioSettings,
+    audio: AudioSettings,
+    manage_default_input: Option<bool>,
 ) -> CommandResult<AppSettings> {
     command((|| {
         let _queue = state.playback_queue.lock();
-        if !(0.0..=1.0).contains(&audio.local_volume)
-            || !(0.0..=1.0).contains(&audio.transmit_volume)
-        {
-            bail!("Los volúmenes deben estar entre 0 y 1");
-        }
-        if audio.virtual_output_device.is_none() {
-            audio.output_mode = OutputMode::SoloYo;
-        }
-        state.audio.configure_preserving_playback(&audio)?;
+        apply_audio_configuration(&app, &state, audio, manage_default_input)
+    })())
+}
+
+fn apply_audio_configuration(
+    app: &AppHandle,
+    state: &AppState,
+    mut audio: AudioSettings,
+    manage_default_input: Option<bool>,
+) -> Result<AppSettings> {
+    if !(0.0..=1.0).contains(&audio.local_volume) || !(0.0..=1.0).contains(&audio.transmit_volume) {
+        bail!("Los volúmenes deben estar entre 0 y 1");
+    }
+    if audio.virtual_output_device.is_none() {
+        audio.output_mode = OutputMode::SoloYo;
+    }
+    state.audio.configure_preserving_playback(&audio)?;
+    {
         let mut store = state.settings.lock();
         store.data.settings.audio = audio;
-        store.save()?;
-        drop(store);
-        if let Ok(devices) = AudioEngineFacade::devices() {
-            sync_default_input(&app, &state, &devices);
+        if let Some(manage_default_input) = manage_default_input {
+            store.data.settings.manage_default_input = manage_default_input;
         }
-        let settings = state.settings.lock().data.settings.clone();
-        app.emit("playback-changed", state.audio.state())?;
-        Ok(settings)
-    })())
+        store.save()?;
+    }
+    let devices = AudioEngineFacade::devices().ok();
+    sync_default_input(app, state, devices.as_ref());
+    let settings = state.settings.lock().data.settings.clone();
+    app.emit("playback-changed", state.audio.state())?;
+    Ok(settings)
 }
 
 #[tauri::command]
@@ -632,39 +645,87 @@ impl AudioEngineFacade {
     }
 }
 
-fn sync_default_input(app: &AppHandle, state: &AppState, devices: &AudioDevices) {
+fn sync_default_input(app: &AppHandle, state: &AppState, devices: Option<&AudioDevices>) {
     let result = {
         let mut store = state.settings.lock();
-        if state.audio.has_virtual_output() {
-            if store.data.settings.audio.input_device.is_none()
-                && let Some(input) = devices
-                    .inputs
-                    .iter()
-                    .find(|device| device.is_default && !device.is_virtual)
-                    .or_else(|| devices.inputs.iter().find(|device| !device.is_virtual))
-            {
-                // Pin the physical microphone before CABLE becomes the Windows
-                // default. This prevents the next launch from capturing its own
-                // virtual endpoint after an unclean shutdown.
-                store.data.settings.audio.input_device = Some(input.id.clone());
-            }
-            match devices.chat_input_for_default() {
-                Some(endpoint) => default_audio::activate(&mut store, endpoint),
-                None => {
-                    let _ = default_audio::restore(&mut store);
-                    Err(anyhow::anyhow!(
-                        "No se encontró CABLE Output para seleccionarlo como entrada predeterminada"
-                    ))
-                }
-            }
-        } else {
-            default_audio::restore(&mut store)
-        }
+        apply_default_input(
+            &mut store,
+            state.audio.has_virtual_output(),
+            devices,
+            default_audio::activate,
+            default_audio::restore,
+        )
     };
     if let Err(error) = result {
         emit_error(
             app,
             format!("No se pudo cambiar automáticamente la entrada de Windows: {error:#}"),
         );
+    }
+}
+
+fn apply_default_input(
+    store: &mut SettingsStore,
+    virtual_output: bool,
+    devices: Option<&AudioDevices>,
+    activate: impl FnOnce(&mut SettingsStore, &str) -> Result<()>,
+    restore: impl FnOnce(&mut SettingsStore) -> Result<()>,
+) -> Result<()> {
+    if !virtual_output || !store.data.settings.manage_default_input {
+        return restore(store);
+    }
+    if let Some(devices) = devices {
+        if store.data.settings.audio.input_device.is_none()
+            && let Some(input) = devices
+                .inputs
+                .iter()
+                .find(|device| device.is_default && !device.is_virtual)
+                .or_else(|| devices.inputs.iter().find(|device| !device.is_virtual))
+        {
+            // Pin the physical microphone before CABLE becomes the Windows
+            // default. This prevents the next launch from capturing its own
+            // virtual endpoint after an unclean shutdown.
+            store.data.settings.audio.input_device = Some(input.id.clone());
+        }
+        match devices.chat_input_for_default() {
+            Some(endpoint) => activate(store, endpoint),
+            None => {
+                let _ = restore(store);
+                Err(anyhow::anyhow!(
+                    "No se encontró CABLE Output para seleccionarlo como entrada predeterminada"
+                ))
+            }
+        }
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manual_input_restores_pending_default_without_activating_the_cable() {
+        let scratch = tempfile::tempdir().unwrap();
+        let mut store = SettingsStore::load(scratch.path()).unwrap();
+        assert!(store.data.settings.manage_default_input);
+        store.data.settings.manage_default_input = false;
+        let mut restored = false;
+        apply_default_input(
+            &mut store,
+            true,
+            Some(&AudioDevices::default()),
+            |_, _| panic!("manual input must not activate the cable"),
+            |_| {
+                restored = true;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(restored);
+        store.save().unwrap();
+        let saved = SettingsStore::load(scratch.path()).unwrap();
+        assert!(!saved.data.settings.manage_default_input);
     }
 }

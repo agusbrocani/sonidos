@@ -39,10 +39,16 @@ impl Default for AudioSettings {
 pub struct AppSettings {
     pub root: Option<String>,
     pub audio: AudioSettings,
+    #[serde(skip_serializing_if = "is_enabled")]
+    pub manage_default_input: bool,
     pub shortcuts_enabled: bool,
     pub start_minimized: bool,
     pub continuous_playback: bool,
     pub action_shortcuts: BTreeMap<String, String>,
+}
+
+fn is_enabled(value: &bool) -> bool {
+    *value
 }
 
 impl Default for AppSettings {
@@ -54,6 +60,7 @@ impl Default for AppSettings {
         Self {
             root: None,
             audio: AudioSettings::default(),
+            manage_default_input: true,
             shortcuts_enabled: true,
             start_minimized: false,
             continuous_playback: true,

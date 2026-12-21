@@ -254,6 +254,8 @@ select { color: var(--text-secondary); background: var(--field); border: 1px sol
 .chat-instructions p:first-child { margin-top: 0; }
 .audio-shortcuts { color: var(--muted); font-size: 12px; }
 .audio-shortcuts summary { cursor: pointer; }
+.audio-default-input { display: flex; align-items: center; gap: 8px; color: var(--text-secondary); font-size: 12px; }
+.audio-default-input input { flex: none; margin: 0; accent-color: var(--accent); }
 .audio-setup .setup-feedback { color: var(--success); }
 .audio-setup .setup-error { color: var(--danger); }
 .audio-panel button:disabled { opacity: .5; cursor: default; }
