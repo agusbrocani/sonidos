@@ -21,13 +21,15 @@ Si Sonidos ya está instalado, cerralo y ejecutá el instalador de Windows. Eleg
 ## Primer uso
 
 1. Abrí Sonidos, elegí la carpeta de tu biblioteca y reproducí un MP3. Si querés usar otros auriculares o parlantes, elegilos en **Configurar audio** y guardá la salida local.
-2. Si querés compartir en un chat y Windows todavía no detecta VB-CABLE, abrí **Configurar audio** y elegí **Instalar VB-CABLE**. Sonidos verifica el SHA-256 del ZIP incluido y la firma del instalador antes de abrirlo.
+2. Si querés compartir en un chat y Windows todavía no detecta VB-CABLE, abrí **Configurar audio** y elegí **Instalar VB-CABLE**. Sonidos verifica el SHA-256 del ZIP incluido, la firma del instalador y la huella del certificado de VB-Audio antes de abrirlo.
 3. En Discord, dejá **Micrófono** en **Predeterminado de Windows**. Podés dejar también **Altavoces** en **Predeterminado de Windows** o elegir tus auriculares. Sonidos sólo cambia la entrada predeterminada de Windows.
 4. En Sonidos, seleccioná **Todos**. Con el VB-CABLE estándar, la app detecta **CABLE Input**, abre el micrófono físico y pone temporalmente **CABLE Output** como entrada predeterminada. Podés revisar el micrófono elegido en **Configurar audio**.
 
 Si ya tenés el chat configurado, Sonidos intenta reabrirlo al iniciar. La entrada de Windows es compartida, así que el cambio también puede afectar a otras apps que usan el micrófono predeterminado. Al cerrar con la **X**, elegir **Salir** en la bandeja o pulsar **Usar solo salida local** en la configuración, Sonidos intenta restaurar la entrada anterior si sigue apuntando al cable. Minimizar la ventana mantiene la ruta activa. Tras un cierre inesperado, la recuperación guardada queda disponible en el siguiente inicio. Si necesitás recuperar el micrófono de inmediato, seleccioná tu entrada habitual en **Configuración de Windows → Sistema → Sonido**.
 
 **Cable activo** indica que Sonidos abrió la ruta local de mezcla. Probá con otro participante para confirmar que Discord la recibe. Si la voz llega pero el MP3 se recorta, probá ajustar la sensibilidad o la supresión de ruido en el chat. La compatibilidad depende del cliente de voz y los dispositivos. La selección automática de la entrada corresponde al VB-CABLE estándar.
+
+En **Configurar audio**, desactivá **Cambiar automáticamente el micrófono predeterminado de Windows** si preferís elegir **CABLE Output** como micrófono directamente en Discord. Sonidos restaura la entrada anterior al aplicar esa opción. También podés elegir **Restaurar micrófono de Windows** desde el ícono de Sonidos en la bandeja para volver a la salida local.
 
 ## Modos de reproducción
 
@@ -108,7 +110,7 @@ Para verificar la integración con Windows, abrí en el Explorador el directorio
 Desde Windows x64 y con las dependencias instaladas, ejecutá este comando.
 
 ```powershell
-npm run tauri -- build --bundles nsis
+npm run tauri -- build --bundles nsis -- --locked
 ```
 
 El instalador se genera en `src-tauri/target/release/bundle/nsis/`. Al empaquetar, Tauri descarga el instalador autónomo de WebView2 si hace falta. Si `makensis` no encuentra `zlib-x86-unicode`, usá `Get-Command makensis -All` para comprobar qué versión de NSIS está tomando la consola. Podés priorizar en `PATH` la distribución de NSIS que Tauri guarda en `src-tauri/target/.tauri/`.
@@ -124,3 +126,7 @@ Para probar los cambios de tu copia local, cerrá Sonidos y ejecutá el instalad
 El código propio de Sonidos no tiene una licencia de código abierto declarada. Los componentes de terceros se rigen por sus propias licencias. El repositorio incluye el paquete original de VB-CABLE para instalarlo con Sonidos. Usá y compartí únicamente audio que tengas derecho a usar de esa forma.
 
 Los paquetes de publicación incluyen el instalador, su SHA-256 y un archivo con los avisos de licencia. Los [avisos de terceros](THIRD_PARTY_NOTICES.md) identifican los componentes que se distribuyen e indican cómo acceder a sus fuentes.
+
+El workflow **Preparar release de Sonidos** verifica el código, compila el instalador NSIS y genera su SHA-256. Para un tag `vX.Y.Z` que coincide con la versión de Tauri, crea una release en borrador con el instalador y su archivo de verificación. Se puede ejecutar manualmente sobre una rama para probar la compilación y generar el artefacto. Antes de publicar el borrador, completá los avisos de licencia y las notas de versión.
+
+Para firmar el instalador de un tag, configurá los secretos `SONIDOS_PFX_BASE64` y `SONIDOS_PFX_PASSWORD` y la variable `SONIDOS_TIMESTAMP_URL` en GitHub Actions. El resumen de la corrida indica si el instalador se generó con firma Authenticode. La atestación del artefacto se puede verificar con `gh attestation verify <instalador.exe> --repo agusbrocani/sonidos`. [Firma de código en Tauri](https://v2.tauri.app/distribute/sign/windows/) · [Verificación de atestaciones en GitHub](https://docs.github.com/en/actions/how-tos/secure-your-work/use-artifact-attestations/use-artifact-attestations)
