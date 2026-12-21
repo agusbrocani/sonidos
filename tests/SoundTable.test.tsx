@@ -51,3 +51,41 @@ test("documenta el DOM de la tabla para 100 sonidos", () => {
   ].join(" | ")).join("\n");
   expect(`${headers.join(" | ")}\n${rows}`).toMatchSnapshot();
 });
+
+test("muestra solo las filas cercanas, conserva el orden y permite saltar con el teclado", () => {
+  const tracks = Array.from({ length: 5_000 }, (_, index) => sound(String(index + 1)));
+  const play = vi.fn();
+  const noop = () => {};
+  function Table() {
+    const [selected, setSelected] = useState<string>();
+    const [sort, setSort] = useState<SoundSort>(null);
+    return <SoundTable
+      sounds={sort ? [...tracks].reverse() : tracks} playback={playback()} layout={defaultTableLayout}
+      selectedId={selected} sort={sort} onLayout={noop}
+      onSort={(field) => setSort({ field, direction: "descending" })}
+      onSelect={(track) => setSelected(track.id)} onPlay={play} onToggle={noop}
+      onRename={noop} onMove={noop} onShortcut={noop} onTrash={noop}
+    />;
+  }
+  render(<Table />);
+  const table = screen.getByRole<HTMLTableElement>("table");
+  const viewport = table.parentElement!;
+  const rows = () => [...table.tBodies[0].rows].filter((row) => row.hasAttribute("aria-rowindex"));
+  expect(table).toHaveAttribute("aria-rowcount", "5001");
+  expect(table.tHead!.rows[0]).toHaveAttribute("aria-rowindex", "1");
+  expect(rows().length).toBeLessThan(50);
+  expect(rows().map((row) => Number(row.getAttribute("aria-rowindex")))).toEqual(rows().map((_, index) => index + 2));
+  fireEvent.keyDown(viewport, { key: "End" });
+  expect(viewport.scrollTop).toBeGreaterThan(200_000);
+  const last = rows().at(-1)!;
+  expect(last).toHaveAttribute("aria-rowindex", "5001");
+  expect(last).toHaveAttribute("aria-selected", "true");
+  expect(last).toHaveFocus();
+  fireEvent.doubleClick(last.querySelector("strong")!);
+  expect(play).toHaveBeenCalledWith(tracks.at(-1));
+  fireEvent.click(screen.getByRole("button", { name: "Ordenar por nombre en orden ascendente" }));
+  fireEvent.keyDown(viewport, { key: "Home" });
+  expect(viewport.scrollTop).toBe(0);
+  expect(rows()[0]).toHaveTextContent(tracks.at(-1)!.name);
+  expect(screen.getByRole("columnheader", { name: "Nombre" })).toHaveAttribute("aria-sort", "descending");
+});
