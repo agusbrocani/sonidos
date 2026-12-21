@@ -3,6 +3,7 @@ mod cable_setup;
 mod commands;
 mod default_audio;
 mod explorer;
+mod file_move;
 #[cfg(windows)]
 mod import_audio;
 mod library;

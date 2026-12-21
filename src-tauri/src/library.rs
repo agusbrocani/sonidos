@@ -1,5 +1,6 @@
 use crate::{
     explorer::FolderOrders,
+    file_move::move_without_replace,
     models::{Category, Fingerprint, LibrarySnapshot, Sound, SoundIndexRecord},
     settings::SettingsStore,
 };
@@ -329,11 +330,13 @@ impl LibraryManager {
         validate_name(name)?;
         let root = active_root(store)?;
         let parent = safe_relative(parent)?;
-        let target = root.join(parent).join(name);
-        if target.exists() {
-            bail!("Ya existe una categoría con ese nombre");
+        let target = resolve_category_dir(&root, &parent)?.join(name);
+        if let Err(error) = fs::create_dir(&target) {
+            if error.kind() == std::io::ErrorKind::AlreadyExists {
+                bail!("Ya existe una categoría con ese nombre");
+            }
+            return Err(error).context("No se pudo crear la categoría");
         }
-        fs::create_dir(&target).context("No se pudo crear la categoría")?;
         self.scan(store)
     }
 
@@ -345,18 +348,26 @@ impl LibraryManager {
     ) -> Result<LibrarySnapshot> {
         validate_name(name)?;
         let root = active_root(store)?;
-        let source = root.join(safe_relative(relative)?);
-        if source == root {
+        let relative = safe_relative(relative)?;
+        if relative.as_os_str().is_empty() {
             bail!("No se puede renombrar la carpeta raíz desde Sonidos");
         }
+        let source = resolve_category_dir(&root, &relative)?;
         let target = source.parent().context("Categoría inválida")?.join(name);
-        if target.exists() {
-            bail!("Ya existe una categoría con ese nombre");
-        }
-        fs::rename(&source, &target).with_context(
-            || "No se pudo renombrar la categoría; verificá permisos o archivos en uso",
+        move_library_item(
+            &source,
+            &target,
+            "Ya existe una categoría con ese nombre",
+            "No se pudo renombrar la categoría; verificá permisos o archivos en uso",
         )?;
-        rewrite_known_prefix(store, &source, &target);
+        let mut previous_paths = Vec::new();
+        for (index, record) in store.data.sounds.iter_mut().enumerate() {
+            if let Ok(suffix) = Path::new(&record.absolute_path).strip_prefix(&source) {
+                let path = target.join(suffix).to_string_lossy().into_owned();
+                previous_paths.push((index, std::mem::replace(&mut record.absolute_path, path)));
+            }
+        }
+        save_moved_item(store, &source, &target, previous_paths)?;
         self.scan(store)
     }
 
@@ -366,15 +377,7 @@ impl LibraryManager {
         if relative.as_os_str().is_empty() {
             bail!("No se puede eliminar la carpeta raíz");
         }
-        let mut source = root.clone();
-        for part in relative.components() {
-            source.push(part);
-            let metadata = fs::symlink_metadata(&source)
-                .context("La carpeta ya no existe o no se puede abrir")?;
-            if !metadata.is_dir() || is_reparse_point(&metadata) {
-                bail!("La categoría debe ser una carpeta sin enlaces dentro de la biblioteca");
-            }
-        }
+        let source = resolve_category_dir(&root, &relative)?;
         for entry in WalkDir::new(&source).follow_links(false) {
             let entry = entry.context("No se pudo verificar todo el contenido de la categoría")?;
             let metadata = fs::symlink_metadata(entry.path())?;
@@ -390,10 +393,6 @@ impl LibraryManager {
                 );
             }
         }
-        let source = source.canonicalize()?;
-        if source == root || !source.starts_with(&root) {
-            bail!("La categoría quedó fuera de la biblioteca");
-        }
         Ok(source)
     }
 
@@ -404,13 +403,13 @@ impl LibraryManager {
         name: &str,
     ) -> Result<LibrarySnapshot> {
         validate_name(name)?;
-        let source = self.sound_path(id)?;
-        let extension = source.extension().unwrap_or_default();
-        let target = source
-            .parent()
-            .context("Ruta de sonido inválida")?
-            .join(name)
-            .with_extension(extension);
+        let root = active_root(store)?;
+        let source = self.sound_path_for_edit(&root, id)?;
+        let extension = source.extension().context("El sonido no tiene extensión")?;
+        let mut filename = std::ffi::OsString::from(name);
+        filename.push(".");
+        filename.push(extension);
+        let target = source.with_file_name(filename);
         move_file_preserving_id(store, id, &source, &target)?;
         self.scan(store)
     }
@@ -421,15 +420,24 @@ impl LibraryManager {
         id: &str,
         category: &str,
     ) -> Result<LibrarySnapshot> {
-        let source = self.sound_path(id)?;
         let root = active_root(store)?;
-        let target_dir = root.join(safe_relative(category)?);
-        if !target_dir.is_dir() {
-            bail!("La categoría de destino no existe");
-        }
+        let source = self.sound_path_for_edit(&root, id)?;
+        let target_dir = resolve_category_dir(&root, &safe_relative(category)?)?;
         let target = target_dir.join(source.file_name().context("Nombre de sonido inválido")?);
         move_file_preserving_id(store, id, &source, &target)?;
         self.scan(store)
+    }
+
+    fn sound_path_for_edit(&self, root: &Path, id: &str) -> Result<PathBuf> {
+        let source = self.sound_path(id)?;
+        let parent = source.parent().context("Ruta de sonido inválida")?;
+        let directory = resolve_category_dir(root, parent.strip_prefix(root)?)?;
+        let source = directory.join(source.file_name().context("Nombre de sonido inválido")?);
+        let metadata = fs::symlink_metadata(&source).context("El sonido ya no está disponible")?;
+        if !metadata.is_file() || is_reparse_point(&metadata) {
+            bail!("El sonido debe ser un archivo sin enlaces dentro de la biblioteca");
+        }
+        Ok(source)
     }
 
     fn publish(&self, mut next: LibrarySnapshot) -> LibrarySnapshot {
@@ -654,12 +662,33 @@ fn active_root(store: &SettingsStore) -> Result<PathBuf> {
         .context("No se pudo resolver la carpeta raíz")
 }
 
-fn rewrite_known_prefix(store: &mut SettingsStore, source: &Path, target: &Path) {
-    for record in &mut store.data.sounds {
-        let path = Path::new(&record.absolute_path);
-        if let Ok(suffix) = path.strip_prefix(source) {
-            record.absolute_path = target.join(suffix).to_string_lossy().into_owned();
+fn resolve_category_dir(root: &Path, relative: &Path) -> Result<PathBuf> {
+    let mut directory = root.to_path_buf();
+    for part in relative.components() {
+        let Component::Normal(part) = part else {
+            bail!("La categoría debe estar dentro de la biblioteca");
+        };
+        directory.push(part);
+        let metadata = fs::symlink_metadata(&directory)
+            .context("La categoría no existe o no se puede abrir")?;
+        if !metadata.is_dir() || is_reparse_point(&metadata) {
+            bail!("La categoría debe ser una carpeta sin enlaces dentro de la biblioteca");
         }
+    }
+    let directory = directory.canonicalize()?;
+    if !directory.starts_with(root) {
+        bail!("La categoría quedó fuera de la biblioteca");
+    }
+    Ok(directory)
+}
+
+fn move_library_item(source: &Path, target: &Path, collision: &str, failure: &str) -> Result<()> {
+    if source == target {
+        bail!("{collision}");
+    }
+    match move_without_replace(source, target) {
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => bail!("{collision}"),
+        result => result.with_context(|| failure.to_owned()),
     }
 }
 
@@ -669,28 +698,43 @@ fn move_file_preserving_id(
     source: &Path,
     target: &Path,
 ) -> Result<()> {
-    if target.exists() {
-        bail!("Ya existe un archivo con ese nombre en el destino");
-    }
-    fs::rename(source, target)
-        .with_context(|| "No se pudo mover el archivo; verificá permisos o si está en uso")?;
-    let previous_path = {
-        let record = store
-            .data
-            .sounds
-            .iter_mut()
-            .find(|item| item.id == id)
-            .context("No se encontraron los metadatos del sonido")?;
-        std::mem::replace(
-            &mut record.absolute_path,
-            target.to_string_lossy().into_owned(),
-        )
-    };
-    if let Err(error) = store.save() {
-        if let Some(record) = store.data.sounds.iter_mut().find(|item| item.id == id) {
-            record.absolute_path = previous_path;
+    let index = store
+        .data
+        .sounds
+        .iter()
+        .position(|item| item.id == id)
+        .context("No se encontraron los metadatos del sonido")?;
+    move_library_item(
+        source,
+        target,
+        "Ya existe un archivo con ese nombre en el destino",
+        "No se pudo mover el archivo; verificá permisos o si está en uso",
+    )?;
+    let previous_path = std::mem::replace(
+        &mut store.data.sounds[index].absolute_path,
+        target.to_string_lossy().into_owned(),
+    );
+    save_moved_item(store, source, target, vec![(index, previous_path)])
+}
+
+fn save_moved_item(
+    store: &mut SettingsStore,
+    source: &Path,
+    target: &Path,
+    previous_paths: Vec<(usize, String)>,
+) -> Result<()> {
+    if !previous_paths.is_empty()
+        && let Err(error) = store.save()
+    {
+        if let Err(rollback) = move_without_replace(target, source) {
+            return Err(error).context(format!(
+                "El elemento quedó en «{}» porque no se pudo devolver a su ubicación anterior: {rollback}",
+                target.display()
+            ));
         }
-        let _ = fs::rename(target, source);
+        for (index, previous_path) in previous_paths {
+            store.data.sounds[index].absolute_path = previous_path;
+        }
         return Err(error);
     }
     Ok(())
@@ -707,6 +751,146 @@ pub(crate) fn write_test_mp3(path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn edit_fixture() -> (tempfile::TempDir, PathBuf, SettingsStore, LibraryManager) {
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path().join("library");
+        fs::create_dir(&root).unwrap();
+        let mut store = SettingsStore::load(&scratch.path().join("settings")).unwrap();
+        store.data.settings.root = Some(root.to_string_lossy().into_owned());
+        (scratch, root, store, LibraryManager::default())
+    }
+
+    #[test]
+    fn rename_keeps_dots_extension_spelling_and_sound_id() {
+        let (_scratch, root, mut store, library) = edit_fixture();
+        write_test_mp3(&root.join("hola.MP3"));
+        let first = library.scan(&mut store).unwrap().sounds.remove(0);
+        for name in ["Hola", "Song v1.2", "Intro 2.0 remix", "a.b.c"] {
+            let snapshot = library.rename_sound(&mut store, &first.id, name).unwrap();
+            let sound = &snapshot.sounds[0];
+            assert_eq!(sound.id, first.id);
+            assert_eq!(sound.name, name);
+            assert_eq!(sound.relative_path, format!("{name}.MP3"));
+            assert!(
+                fs::read_dir(&root)
+                    .unwrap()
+                    .any(|entry| { entry.unwrap().file_name() == format!("{name}.MP3").as_str() })
+            );
+        }
+    }
+
+    #[test]
+    fn rename_and_move_leave_existing_targets_intact() {
+        let (_scratch, root, mut store, library) = edit_fixture();
+        fs::create_dir(root.join("destino")).unwrap();
+        let source = root.join("hola.mp3");
+        write_test_mp3(&source);
+        let data = fs::read(&source).unwrap();
+        let targets = [root.join("ocupado.mp3"), root.join("destino/hola.mp3")];
+        for target in &targets {
+            fs::write(target, b"unrelated data").unwrap();
+        }
+        let sound = library
+            .scan(&mut store)
+            .unwrap()
+            .sounds
+            .into_iter()
+            .find(|sound| sound.name == "hola")
+            .unwrap();
+        assert!(
+            library
+                .rename_sound(&mut store, &sound.id, "ocupado")
+                .unwrap_err()
+                .to_string()
+                .contains("Ya existe")
+        );
+        assert!(
+            library
+                .move_sound(&mut store, &sound.id, "destino")
+                .unwrap_err()
+                .to_string()
+                .contains("Ya existe")
+        );
+        assert_eq!(fs::read(&source).unwrap(), data);
+        for target in targets {
+            assert_eq!(fs::read(target).unwrap(), b"unrelated data");
+        }
+    }
+
+    #[test]
+    fn category_rename_keeps_ids_in_the_persisted_index() {
+        let (_scratch, root, mut store, library) = edit_fixture();
+        fs::create_dir(root.join("voces")).unwrap();
+        fs::create_dir(root.join("ocupada")).unwrap();
+        write_test_mp3(&root.join("voces/hola.mp3"));
+        write_test_mp3(&root.join("voces/adiós.mp3"));
+        let before = library.scan(&mut store).unwrap();
+        assert!(
+            library
+                .rename_category(&mut store, "voces", "ocupada")
+                .is_err()
+        );
+        let renamed = library
+            .rename_category(&mut store, "voces", "Voces")
+            .unwrap();
+        let reloaded = SettingsStore::load(store.data_dir()).unwrap();
+        for sound in before.sounds {
+            assert!(
+                renamed
+                    .sounds
+                    .iter()
+                    .any(|entry| entry.id == sound.id && entry.category_path == "Voces")
+            );
+            assert!(reloaded.data.sounds.iter().any(|entry| {
+                entry.id == sound.id
+                    && Path::new(&entry.absolute_path)
+                        .parent()
+                        .unwrap()
+                        .ends_with("Voces")
+            }));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn category_edits_reject_junctions_in_the_selected_path() {
+        use std::os::windows::process::CommandExt;
+
+        let (scratch, root, mut store, library) = edit_fixture();
+        let outside = scratch.path().join("outside");
+        fs::create_dir_all(outside.join("nested")).unwrap();
+        let junction = root.join("alias");
+        let result = std::process::Command::new("cmd.exe")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&outside)
+            .creation_flags(0x08000000)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        write_test_mp3(&root.join("hola.mp3"));
+        let sound = library.scan(&mut store).unwrap().sounds.remove(0);
+        let parent = r"alias\nested";
+        for result in [
+            library.create_category(&mut store, parent, "Voces"),
+            library.move_sound(&mut store, &sound.id, parent),
+            library.rename_category(&mut store, parent, "Voces"),
+            library
+                .category_for_trash(&store, parent)
+                .map(|_| LibrarySnapshot::default()),
+        ] {
+            assert!(result.unwrap_err().to_string().contains("sin enlaces"));
+        }
+        assert!(root.join("hola.mp3").is_file());
+        assert!(
+            fs::read_dir(outside.join("nested"))
+                .unwrap()
+                .next()
+                .is_none()
+        );
+        fs::remove_dir(junction).unwrap();
+    }
     #[test]
     fn extension_is_case_insensitive() {
         assert!(is_mp3(Path::new("ok.Mp3")));

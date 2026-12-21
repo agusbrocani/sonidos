@@ -69,6 +69,11 @@ test("valida los nombres y envía renombrado, movimiento y creación al backend"
   await user.click(button("Guardar"));
   expect(calls).toContainEqual({ command: "rename_sound", args: { soundId: "1", name: "Tema v1.2" } });
   await user.click(actions.getByRole("button", { name: "Acciones para Tema 1" }));
+  await user.click(actions.getByText("Renombrar"));
+  fireEvent.change(screen.getByLabelText("Nombre del sonido"), { target: { value: "tema 1" } });
+  await user.click(button("Guardar"));
+  expect(calls).toContainEqual({ command: "rename_sound", args: { soundId: "1", name: "tema 1" } });
+  await user.click(actions.getByRole("button", { name: "Acciones para Tema 1" }));
   await user.click(actions.getByText("Mover"));
   expect(button("Mover")).toBeDisabled();
   await user.selectOptions(screen.getByLabelText("Categoría de destino"), "Voces");
