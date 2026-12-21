@@ -89,7 +89,7 @@ La estimación de CPU de la reconciliación pasó de 6,67 % a 5,83 % de un núcl
 
 En Chrome sin ventana, la biblioteca sintética de 5.000 sonidos montó 25 filas con la ventana de 1180 × 740 y 18 con la de 640 × 470. En ambos tamaños se verificaron cinco posiciones de desplazamiento, el salto con teclado a la última fila, el filtrado a un resultado y el alto constante de 53 px por fila. La medición de montaje usa jsdom y la verificación de geometría usa el frontend compilado en Chromium.
 
-El progreso usa eventos e interpolación local mientras hay reproducción. El resguardo pasa de una consulta cada 300 ms a una por segundo mientras la ventana está visible y el audio suena. Las pruebas con reloj simulado cubren pausa, salto, visibilidad y foco. En el flujo de reproducción, el decodificador ya se inicia antes de guardar la estadística. Se conservó la escritura inmediata del conteo para mantener su persistencia ante un cierre forzado.
+El progreso usa eventos e interpolación local mientras hay reproducción. El resguardo pasa de una consulta cada 300 ms a una por segundo mientras la ventana está visible y el audio suena. Las pruebas con reloj simulado cubren pausa, salto, visibilidad y foco.
 
 Al retirar la ofuscación de JavaScript, el bundle de producción pasó de 302.038 a 285.715 bytes, con un tamaño comprimido de 107,24 a 89,22 kB según Vite. La compilación conserva la minificación y desactiva los mapas del código fuente.
 

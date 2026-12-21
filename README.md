@@ -63,7 +63,9 @@ La app permite renombrar y mover sonidos dentro de la biblioteca. **Enviar a pap
 
 El contador de **sonidos detectados** incluye los MP3 y, si activás **Incluir WAV, OGG y FLAC** en Preferencias, también esos archivos. La importación de YouTube sigue generando MP3. Para enviar una carpeta a la papelera de Sonidos, mové fuera de ella los enlaces y los archivos de formatos desactivados. Si Windows tiene la carpeta bloqueada, salí de ella en el Explorador, cerrá los archivos en uso y volvé a intentar.
 
-En Preferencias podés activar **Normalizar volumen** para que Sonidos analice los sonidos en segundo plano y ajuste la reproducción a −16 LUFS, con un refuerzo máximo de 12 dB. Con **Recortar reproducción**, en el menú de cada sonido, podés elegir el tramo que querés escuchar. El recorte se guarda en la biblioteca y conserva el archivo original.
+En Preferencias podés activar **Normalizar volumen** para que Sonidos analice los sonidos en segundo plano y ajuste la reproducción hacia −16 LUFS. El refuerzo máximo es de 12 dB y el análisis también limita la ganancia para mantener el pico verdadero medido en −1 dBTP o menos. Sonidos vuelve a analizar los archivos cuyo registro anterior carece de una medición de pico.
+
+Cuando el archivo multicanal declara la posición de los parlantes, Sonidos combina los canales frontales, centrales y envolventes en estéreo. Los diálogos del centro se reproducen por ambos lados y los canales dedicados al subwoofer se omiten. Con **Recortar reproducción**, en el menú de cada sonido, podés elegir el tramo que querés escuchar. El recorte se guarda en la biblioteca y conserva el archivo original.
 
 ### Importar audio
 
