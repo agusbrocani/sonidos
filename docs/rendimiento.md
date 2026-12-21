@@ -110,3 +110,17 @@ Se simularon siete sesiones de tres horas con relojes iguales y con una diferenc
 Se capturaron voz y efecto sintéticos a 48 kHz con los dispositivos reales CABLE Input y CABLE Output. El efecto apareció únicamente durante su reproducción. También se cambió la entrada de Windows a VB-CABLE y se restauraron los tres roles, con configuración temporal. La comparación de una llamada de 2 a 3 horas con un participante remoto en Discord queda pendiente.
 
 Los conteos de reproducción se guardan en lotes después de 900 ms y se vacían al salir normalmente. Una terminación forzada puede perder el lote que aún esté pendiente. La prueba con el formato de la v0.5.6 verifica que la actualización conserva atajos, biblioteca, papelera y preferencias.
+
+## Verificación de Sonidos 0.6.1
+
+| Medición | v0.5.6 | v0.6.1 |
+| --- | ---: | ---: |
+| THD+N con un tono a 50 Hz y amplitud 1,5 | −16,84 dB | −33,40 dB |
+| THD+N con un tono a 1 kHz y amplitud 1,5 | −16,84 dB | −57,31 dB |
+| Primer bloque del decodificador, p95 | 0,242 ms | 0,862 ms |
+| Mezcla del bloque de 10 ms, p99 | 0,0032 ms | 0,0093 ms |
+| Resampleo de 10 s de estéreo de 44,1 a 48 kHz, mediana | 3,724 ms | 65,122 ms |
+
+Los 80 ms del limitador representan una constante de tiempo. Después de un pico aislado, en esos 80 ms se recupera aproximadamente el 63 % de la ganancia perdida. El cálculo interno conserva precisión suficiente para volver a ganancia unitaria.
+
+La suite del frontend pasó 42 pruebas y registró 80,98 % de cobertura de líneas. La referencia de mezcla compara tres segundos cuadro por cuadro. En Windows pasaron 96 pruebas de Rust con los casos de hardware, incluidos la reproducción del canal central de archivos WAV, OGG Vorbis y FLAC 5.1, la captura de la mezcla por VB-CABLE y la restauración de los tres roles de entrada tras terminar el proceso padre. Se volvieron a simular 21 horas y 2.000 cambios rápidos de reproducción. Queda pendiente comparar una llamada prolongada en Discord con la v0.5.6, incluidos la latencia desde el atajo hasta el dispositivo y el consumo de CPU y memoria del proceso completo.
