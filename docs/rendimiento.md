@@ -50,11 +50,12 @@ El banco registró cero muestras faltantes de los clips y cero muestras de una g
 
 ## Registro opcional en Windows
 
-Iniciá Sonidos desde una consola con la variable configurada para habilitar el registro.
+Desde la raíz del proyecto, generá el ejecutable de esta rama y cerrá cualquier instancia de Sonidos que tengas abierta. Ejecutá el binario de referencia desde la misma consola con la variable configurada.
 
 ```powershell
+npm run tauri -- build --no-bundle -- --locked
 $env:SONIDOS_PERF_LOG = '1'
-& (Join-Path $env:LOCALAPPDATA 'Sonidos\sonidos.exe')
+& (Resolve-Path -LiteralPath 'src-tauri/target/release/sonidos.exe').Path
 Remove-Item Env:SONIDOS_PERF_LOG
 ```
 
