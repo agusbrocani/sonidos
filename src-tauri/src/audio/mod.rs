@@ -1415,7 +1415,8 @@ fn decode_into_queues(
         };
         let spec = decoded.spec();
         let in_rate = spec.rate();
-        let in_channels = spec.channels().count();
+        let layout = spec.channels();
+        let in_channels = layout.count();
         samples.clear();
         decoded.copy_to_vec_interleaved(&mut samples);
         let mut reached_end = false;
@@ -1448,11 +1449,16 @@ fn decode_into_queues(
             let Some(route) = route else { continue };
             if !previous
                 .as_ref()
-                .is_some_and(|sinc| sinc.matches(in_rate, route.rate, route.channels))
+                .is_some_and(|sinc| sinc.matches(in_rate, route.rate, route.channels, layout))
             {
-                *previous = Some(TrackResampler::new(in_rate, route.rate, route.channels)?);
+                *previous = Some(TrackResampler::new(
+                    in_rate,
+                    route.rate,
+                    route.channels,
+                    layout,
+                )?);
             }
-            previous.as_mut().unwrap().push(samples, in_channels)?;
+            previous.as_mut().unwrap().push(samples)?;
         }
         if !push_resampled(&routes, &resamplers, generation, shared) {
             if shared.generation.load(Ordering::SeqCst) == generation {

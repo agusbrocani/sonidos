@@ -36,6 +36,34 @@ fn decoder_seeks_and_stops_at_trim_boundaries() {
     assert_eq!(route.samples.len(), 45 * 48 * CHANNELS);
 }
 
+#[test]
+#[ignore = "uses external WAV, OGG Vorbis and FLAC fixtures from SONIDOS_AUDIO_TEST_FIXTURES"]
+fn optional_multichannel_formats_preserve_center_through_playback() {
+    let directory =
+        std::path::PathBuf::from(std::env::var_os("SONIDOS_AUDIO_TEST_FIXTURES").unwrap());
+    for extension in ["wav", "ogg", "flac"] {
+        let shared = AudioShared::new(&AudioSettings::default());
+        let route = OutputRoute::new(config());
+        *shared.local_config.lock() = Some(route.clone());
+        let path = directory.join(format!("center.{extension}"));
+        decode_into_queues(&path, 0, None, 1.0, 0, &shared).unwrap();
+        assert!(route.samples.len() >= RATE * CHANNELS / 10, "{extension}");
+        let mut callback = OutputCallback::new(config(), false, &route, None, None);
+        let mut frames = [0.0f32; 4_800 * CHANNELS];
+        callback.render(&shared, &mut frames);
+        let peak = frames
+            .iter()
+            .fold(0.0f32, |peak, value| peak.max(value.abs()));
+        assert!((0.08..0.4).contains(&peak), "{extension}: peak {peak}");
+        assert!(
+            frames
+                .chunks_exact(2)
+                .all(|frame| (frame[0] - frame[1]).abs() < 0.01),
+            "{extension}"
+        );
+    }
+}
+
 fn fill(route: &OutputRoute, values: impl IntoIterator<Item = f32>) {
     for value in values {
         route.samples.force_push(QueuedSample {
@@ -145,9 +173,15 @@ fn performance_baseline_audio() {
     let mut resample = Vec::new();
     for index in 0..101 {
         let start = Instant::now();
-        let mut converter = TrackResampler::new(44_100, RATE as u32, CHANNELS).unwrap();
+        let mut converter = TrackResampler::new(
+            44_100,
+            RATE as u32,
+            CHANNELS,
+            &symphonia::core::audio::Channels::Discrete(CHANNELS as u16),
+        )
+        .unwrap();
         for packet in input.chunks(1152 * CHANNELS) {
-            converter.push(black_box(packet), CHANNELS).unwrap();
+            converter.push(black_box(packet)).unwrap();
             black_box(&converter.output);
         }
         converter.finish().unwrap();

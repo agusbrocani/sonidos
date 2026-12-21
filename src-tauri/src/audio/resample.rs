@@ -2,6 +2,7 @@ use anyhow::{Result, ensure};
 use rubato::{
     Resampler, SincFixedIn, SincInterpolationParameters, SincInterpolationType, WindowFunction,
 };
+use symphonia::core::audio::{ChannelLabel, Channels, Position};
 
 const BLOCK: usize = 128;
 const MIC_TAPS: usize = 16;
@@ -98,9 +99,71 @@ fn channel(frame: &[f32], index: usize, channels: usize) -> f32 {
     }
 }
 
+pub(crate) struct StereoDownmix(Vec<[f32; 2]>);
+
+impl StereoDownmix {
+    pub(crate) fn new(layout: &Channels) -> Option<Self> {
+        if layout.count() <= 2 {
+            return None;
+        }
+        let weights = |position| {
+            const SIDE: f32 = std::f32::consts::FRAC_1_SQRT_2;
+            match position {
+                Position::FRONT_LEFT => [1.0, 0.0],
+                Position::FRONT_RIGHT => [0.0, 1.0],
+                Position::FRONT_CENTER => [SIDE, SIDE],
+                Position::REAR_LEFT | Position::SIDE_LEFT | Position::FRONT_LEFT_CENTER => {
+                    [SIDE, 0.0]
+                }
+                Position::REAR_RIGHT | Position::SIDE_RIGHT | Position::FRONT_RIGHT_CENTER => {
+                    [0.0, SIDE]
+                }
+                Position::REAR_CENTER => [0.5, 0.5],
+                _ => [0.0, 0.0],
+            }
+        };
+        let mut matrix: Vec<_> = match layout {
+            Channels::Positioned(positions) => positions.iter().map(weights).collect(),
+            Channels::Custom(labels) => labels
+                .iter()
+                .map(|label| match label {
+                    ChannelLabel::Positioned(position) => weights(*position),
+                    _ => [0.0, 0.0],
+                })
+                .collect(),
+            _ => return None,
+        };
+        let sum = matrix
+            .iter()
+            .fold([0.0f32; 2], |[left, right], [l, r]| [left + l, right + r]);
+        if sum == [0.0, 0.0] {
+            return None;
+        }
+        // Use the same headroom for both sides. Correlated full-scale inputs
+        // stay in range without changing the relative placement of channels.
+        let scale = sum[0].max(sum[1]).max(1.0).recip();
+        for pair in &mut matrix {
+            pair[0] *= scale;
+            pair[1] *= scale;
+        }
+        Some(Self(matrix))
+    }
+
+    pub(crate) fn frame(&self, input: &[f32]) -> [f32; 2] {
+        input
+            .iter()
+            .zip(&self.0)
+            .fold([0.0, 0.0], |[left, right], (sample, [l, r])| {
+                [left + sample * l, right + sample * r]
+            })
+    }
+}
+
 pub(super) struct TrackResampler {
     input_rate: u32,
     output_rate: u32,
+    input_layout: Channels,
+    downmix: Option<StereoDownmix>,
     channels: usize,
     sinc: Option<SincFixedIn<f32>>,
     pending: Vec<Vec<f32>>,
@@ -113,10 +176,15 @@ pub(super) struct TrackResampler {
 }
 
 impl TrackResampler {
-    pub(super) fn new(input_rate: u32, output_rate: u32, channels: usize) -> Result<Self> {
+    pub(super) fn new(
+        input_rate: u32,
+        output_rate: u32,
+        channels: usize,
+        input_layout: &Channels,
+    ) -> Result<Self> {
         let ratio = f64::from(output_rate) / f64::from(input_rate);
         ensure!(
-            channels > 0 && (0.025..=40.0).contains(&ratio),
+            channels > 0 && input_layout.count() > 0 && (0.025..=40.0).contains(&ratio),
             "Tasa de audio no compatible"
         );
         let sinc = if input_rate == output_rate {
@@ -143,6 +211,8 @@ impl TrackResampler {
         Ok(Self {
             input_rate,
             output_rate,
+            input_layout: input_layout.clone(),
+            downmix: StereoDownmix::new(input_layout),
             channels,
             sinc,
             converted,
@@ -155,17 +225,31 @@ impl TrackResampler {
         })
     }
 
-    pub(super) fn matches(&self, input_rate: u32, output_rate: u32, channels: usize) -> bool {
-        (self.input_rate, self.output_rate, self.channels) == (input_rate, output_rate, channels)
+    pub(super) fn matches(
+        &self,
+        input_rate: u32,
+        output_rate: u32,
+        channels: usize,
+        layout: &Channels,
+    ) -> bool {
+        (
+            self.input_rate,
+            self.output_rate,
+            self.channels,
+            &self.input_layout,
+        ) == (input_rate, output_rate, channels, layout)
     }
 
-    pub(super) fn push(&mut self, input: &[f32], channels: usize) -> Result<()> {
+    pub(super) fn push(&mut self, input: &[f32]) -> Result<()> {
+        let channels = self.input_layout.count();
         self.output.clear();
         if self.sinc.is_none() && channels == self.channels && channels <= 2 {
             self.output.extend_from_slice(input);
             return Ok(());
         }
         for frame in input.chunks_exact(channels) {
+            let stereo = self.downmix.as_ref().map(|downmix| downmix.frame(frame));
+            let frame = stereo.as_ref().map_or(frame, |frame| &frame[..]);
             if self.sinc.is_none() {
                 self.output
                     .extend((0..self.channels).map(|index| channel(frame, index, self.channels)));
@@ -231,9 +315,53 @@ mod tests {
             (&[0.5], 6, &[0.5, 0.5, 0.0, 0.0, 0.0, 0.0]),
             (&[0.5, -0.25], 6, &[0.5, -0.25, 0.0, 0.0, 0.0, 0.0]),
         ] {
-            let mut resampler = TrackResampler::new(48_000, 48_000, channels).unwrap();
-            resampler.push(input, input.len()).unwrap();
+            let mut resampler = TrackResampler::new(
+                48_000,
+                48_000,
+                channels,
+                &Channels::Discrete(input.len() as u16),
+            )
+            .unwrap();
+            resampler.push(input).unwrap();
             assert_eq!(&resampler.output, expected);
+        }
+    }
+
+    #[test]
+    fn downmix_keeps_center_and_uses_speaker_positions() {
+        for surround in [
+            Position::REAR_LEFT | Position::REAR_RIGHT,
+            Position::SIDE_LEFT | Position::SIDE_RIGHT,
+        ] {
+            let layout = Channels::Positioned(
+                Position::FRONT_LEFT
+                    | Position::FRONT_RIGHT
+                    | Position::FRONT_CENTER
+                    | Position::LFE1
+                    | surround,
+            );
+            let mut converter = TrackResampler::new(48_000, 48_000, 2, &layout).unwrap();
+            converter
+                .push(&[
+                    0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                    1.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0,
+                ])
+                .unwrap();
+            let [
+                center_l,
+                center_r,
+                lfe_l,
+                lfe_r,
+                rear_l,
+                rear_r,
+                peak_l,
+                peak_r,
+            ]: [f32; 8] = converter.output.as_slice().try_into().unwrap();
+            assert_eq!(center_l, center_r);
+            assert!(center_l > 0.25);
+            assert_eq!([lfe_l, lfe_r, rear_r], [0.0; 3]);
+            assert_eq!(rear_l, center_l);
+            assert!(peak_l <= 1.0 && peak_r <= 1.0);
         }
     }
 
@@ -244,10 +372,11 @@ mod tests {
             let input: Vec<f32> = (0..input_rate)
                 .map(|i| (omega(input_rate) * f64::from(i)).sin() as f32)
                 .collect();
-            let mut converter = TrackResampler::new(input_rate, output_rate, 1).unwrap();
+            let mut converter =
+                TrackResampler::new(input_rate, output_rate, 1, &Channels::Discrete(1)).unwrap();
             let mut result = Vec::new();
             for block in input.chunks(1031) {
-                converter.push(block, 1).unwrap();
+                converter.push(block).unwrap();
                 result.extend_from_slice(&converter.output);
             }
             converter.finish().unwrap();
