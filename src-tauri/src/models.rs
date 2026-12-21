@@ -113,6 +113,8 @@ pub struct SoundTrim {
 #[serde(rename_all = "camelCase")]
 pub struct MeasuredLoudness {
     pub centi_lufs: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub centi_dbtp: Option<i32>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]

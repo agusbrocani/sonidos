@@ -13,6 +13,7 @@ use parking_lot::Mutex;
 mod limiter;
 mod resample;
 use limiter::Limiter;
+pub(crate) use resample::StereoDownmix;
 use resample::TrackResampler;
 use std::{
     collections::VecDeque,
