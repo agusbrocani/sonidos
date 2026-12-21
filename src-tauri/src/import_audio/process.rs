@@ -251,6 +251,11 @@ impl Child {
                 Self::spawn_once(executable, args, work, stdout, Some(&sandbox))
             }) {
                 Ok(child) => return Ok(child),
+                #[cfg(test)]
+                Err(error) if sandbox::ENABLE_FOR_TEST.load(Ordering::Relaxed) => {
+                    return Err(error)
+                        .context("La prueba requiere que la herramienta inicie aislada");
+                }
                 Err(error) => eprintln!(
                     "No se pudo iniciar el aislamiento {kind:?} del importador: {error:#}"
                 ),

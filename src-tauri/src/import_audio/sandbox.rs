@@ -20,8 +20,9 @@ use windows_sys::Win32::{
         GetLengthSid, GetSecurityDescriptorSacl,
         Isolation::{CreateAppContainerProfile, DeriveAppContainerSidFromAppContainerName},
         LABEL_SECURITY_INFORMATION, SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES,
-        SUB_CONTAINERS_AND_OBJECTS_INHERIT, SetTokenInformation, TOKEN_DUPLICATE,
-        TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenIntegrityLevel,
+        SUB_CONTAINERS_AND_OBJECTS_INHERIT, SetTokenInformation, TOKEN_ADJUST_DEFAULT,
+        TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
+        TokenIntegrityLevel,
     },
     Storage::FileSystem::FILE_ALL_ACCESS,
     System::{
@@ -238,7 +239,8 @@ fn low_token() -> Result<OwnedHandle> {
     if unsafe {
         OpenProcessToken(
             GetCurrentProcess(),
-            TOKEN_DUPLICATE | TOKEN_QUERY,
+            // CreateRestrictedToken carries these handle rights to the new token.
+            TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ADJUST_DEFAULT | TOKEN_ASSIGN_PRIMARY,
             &mut original,
         )
     } == 0
