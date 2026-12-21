@@ -410,6 +410,50 @@ pub fn restore_windows_microphone(app: &AppHandle) -> Result<()> {
     Ok(())
 }
 
+pub fn restore_after_chat_failure(app: &AppHandle, state: &AppState) -> bool {
+    let details = state.audio.state();
+    let mut store = state.settings.lock();
+    if store.data.default_input_restore.is_none() {
+        drop(store);
+        if let Some(error) = details.error.as_deref() {
+            emit_error(app, error);
+        }
+        let _ = app.emit("playback-changed", details);
+        return false;
+    }
+    let result = default_audio::restore(&mut store);
+    drop(store);
+    let _ = app.emit("playback-changed", &details);
+    let context = details
+        .error
+        .as_deref()
+        .unwrap_or("Se perdió la conexión con la ruta de chat");
+    match result {
+        Ok(()) => {
+            emit_error(
+                app,
+                format!("{context}. Se restauró el micrófono de Windows."),
+            );
+            true
+        }
+        Err(error) => {
+            emit_error(app, format!("{context}. {error:#}"));
+            false
+        }
+    }
+}
+
+pub fn recover_chat_default(app: &AppHandle, state: &AppState) {
+    let store = state.settings.lock();
+    if !store.data.settings.manage_default_input || store.data.default_input_restore.is_some() {
+        return;
+    }
+    drop(store);
+    if let Ok(devices) = AudioEngineFacade::devices() {
+        sync_default_input(app, state, Some(&devices));
+    }
+}
+
 #[tauri::command]
 pub fn open_vb_cable_download() -> CommandResult<()> {
     #[cfg(windows)]

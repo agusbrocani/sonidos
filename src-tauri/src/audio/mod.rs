@@ -14,7 +14,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -43,7 +43,40 @@ struct Routing {
 struct OutputRoute {
     rate: u32,
     channels: usize,
-    active: Arc<AtomicBool>,
+    health: Arc<StreamHealth>,
+}
+
+const STREAM_ACTIVE: u8 = 0;
+const STREAM_FAILED: u8 = 1;
+const STREAM_FAILURE_TAKEN: u8 = 2;
+
+#[derive(Default)]
+struct StreamHealth(AtomicU8);
+
+impl StreamHealth {
+    fn is_active(&self) -> bool {
+        self.0.load(Ordering::Relaxed) == STREAM_ACTIVE
+    }
+
+    fn fail(&self) {
+        let _ = self.0.compare_exchange(
+            STREAM_ACTIVE,
+            STREAM_FAILED,
+            Ordering::Release,
+            Ordering::Relaxed,
+        );
+    }
+
+    fn take_failure(&self) -> bool {
+        self.0
+            .compare_exchange(
+                STREAM_FAILED,
+                STREAM_FAILURE_TAKEN,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            )
+            .is_ok()
+    }
 }
 
 impl OutputRoute {
@@ -51,12 +84,12 @@ impl OutputRoute {
         Self {
             rate: config.sample_rate,
             channels: config.channels as usize,
-            active: Arc::new(AtomicBool::new(true)),
+            health: Arc::new(StreamHealth::default()),
         }
     }
 
     fn is_active(&self) -> bool {
-        self.active.load(Ordering::Relaxed)
+        self.health.is_active()
     }
 }
 
@@ -226,7 +259,7 @@ impl AudioEngine {
             local_format,
             self.shared.clone(),
             false,
-            local_route.active.clone(),
+            local_route.health.clone(),
         )?;
 
         let (virtual_stream, input_stream, virtual_route, mic_rate) =
@@ -248,7 +281,7 @@ impl AudioEngine {
                     output_format,
                     self.shared.clone(),
                     true,
-                    route.active.clone(),
+                    route.health.clone(),
                 )?;
                 let input_device = physical_device(&host, settings.input_device.as_deref(), true)
                     .context("No se encontró el micrófono seleccionado")?;
@@ -262,7 +295,7 @@ impl AudioEngine {
                     input_config,
                     input_format,
                     self.shared.clone(),
-                    route.active.clone(),
+                    route.health.clone(),
                 )?;
                 (
                     Some(output),
@@ -571,6 +604,16 @@ impl AudioEngine {
     pub fn has_stream_error(&self) -> bool {
         self.shared.last_stream_error.lock().is_some()
     }
+
+    pub fn on_chat_stream_failure<T>(&self, restore: impl FnOnce() -> T) -> Option<T> {
+        let failed = self
+            .shared
+            .virtual_config
+            .lock()
+            .as_ref()
+            .is_some_and(|route| route.health.take_failure());
+        failed.then(restore)
+    }
 }
 
 impl Routing {
@@ -715,12 +758,12 @@ fn build_input(
     config: StreamConfig,
     format: SampleFormat,
     shared: Arc<AudioShared>,
-    active: Arc<AtomicBool>,
+    health: Arc<StreamHealth>,
 ) -> Result<Stream> {
     match format {
-        SampleFormat::F32 => build_input_typed::<f32>(device, config, shared, active),
-        SampleFormat::I16 => build_input_typed::<i16>(device, config, shared, active),
-        SampleFormat::U16 => build_input_typed::<u16>(device, config, shared, active),
+        SampleFormat::F32 => build_input_typed::<f32>(device, config, shared, health),
+        SampleFormat::I16 => build_input_typed::<i16>(device, config, shared, health),
+        SampleFormat::U16 => build_input_typed::<u16>(device, config, shared, health),
         other => bail!(
             "El formato de micrófono {other} todavía no está soportado; elegí el formato compartido de Windows"
         ),
@@ -731,7 +774,7 @@ fn build_input_typed<T>(
     device: &cpal::Device,
     config: StreamConfig,
     shared: Arc<AudioShared>,
-    active: Arc<AtomicBool>,
+    health: Arc<StreamHealth>,
 ) -> Result<Stream>
 where
     T: SizedSample,
@@ -756,7 +799,7 @@ where
             }
         },
         move |error| {
-            stream_failed(&error_shared, &active, "El micrófono", error);
+            stream_failed(&error_shared, &health, "El micrófono", error);
         },
         None,
     )?)
@@ -788,17 +831,17 @@ fn build_output(
     format: SampleFormat,
     shared: Arc<AudioShared>,
     virtual_output: bool,
-    active: Arc<AtomicBool>,
+    health: Arc<StreamHealth>,
 ) -> Result<Stream> {
     match format {
         SampleFormat::F32 => {
-            build_output_typed::<f32>(device, config, shared, virtual_output, active)
+            build_output_typed::<f32>(device, config, shared, virtual_output, health)
         }
         SampleFormat::I16 => {
-            build_output_typed::<i16>(device, config, shared, virtual_output, active)
+            build_output_typed::<i16>(device, config, shared, virtual_output, health)
         }
         SampleFormat::U16 => {
-            build_output_typed::<u16>(device, config, shared, virtual_output, active)
+            build_output_typed::<u16>(device, config, shared, virtual_output, health)
         }
         other => bail!(
             "El formato de salida {other} todavía no está soportado; elegí el formato compartido de Windows"
@@ -811,7 +854,7 @@ fn build_output_typed<T>(
     config: StreamConfig,
     shared: Arc<AudioShared>,
     virtual_output: bool,
-    active: Arc<AtomicBool>,
+    health: Arc<StreamHealth>,
 ) -> Result<Stream>
 where
     T: SizedSample + FromSample<f32>,
@@ -819,12 +862,12 @@ where
     let mut output = OutputCallback::new(config, virtual_output);
     let callback_shared = shared.clone();
     let error_shared = shared.clone();
-    let output_active = active.clone();
+    let output_health = health.clone();
     let trace = perf_log::current();
     Ok(device.build_output_stream(
         config,
         move |data: &mut [T], _| {
-            if !output_active.load(Ordering::Relaxed) {
+            if !output_health.is_active() {
                 data.fill(T::from_sample(0.0));
                 return;
             }
@@ -867,7 +910,7 @@ where
             } else {
                 "La salida local"
             };
-            stream_failed(&error_shared, &active, label, error);
+            stream_failed(&error_shared, &health, label, error);
         },
         None,
     )?)
@@ -1019,7 +1062,7 @@ impl LocalMonitor {
     }
 }
 
-fn stream_failed(shared: &AudioShared, active: &AtomicBool, label: &str, error: cpal::Error) {
+fn stream_failed(shared: &AudioShared, health: &StreamHealth, label: &str, error: cpal::Error) {
     if error.kind() == ErrorKind::Xrun
         && let Some(trace) = perf_log::current()
     {
@@ -1031,8 +1074,8 @@ fn stream_failed(shared: &AudioShared, active: &AtomicBool, label: &str, error: 
     ) {
         return;
     }
-    active.store(false, Ordering::Relaxed);
     *shared.last_stream_error.lock() = Some(format!("{label} se desconectó o falló: {error}"));
+    health.fail();
 }
 
 fn resample_microphone(queue: &mut VecDeque<f32>, phase: &mut f64, ratio: f64) -> f32 {
@@ -1282,6 +1325,56 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_a_fatal_chat_stream_error_requests_one_restore() {
+        let engine = AudioEngine::new(&AudioSettings::default());
+        let config = StreamConfig {
+            channels: 2,
+            sample_rate: 48_000,
+            buffer_size: cpal::BufferSize::Default,
+        };
+        let chat = OutputRoute::new(config);
+        let local = OutputRoute::new(config);
+        *engine.shared.virtual_config.lock() = Some(chat.clone());
+        *engine.shared.local_config.lock() = Some(local.clone());
+        for ignored in [
+            ErrorKind::Xrun,
+            ErrorKind::DeviceChanged,
+            ErrorKind::RealtimeDenied,
+        ] {
+            stream_failed(
+                &engine.shared,
+                &chat.health,
+                "chat",
+                cpal::Error::new(ignored),
+            );
+            assert!(engine.has_virtual_output());
+            assert_eq!(engine.on_chat_stream_failure(|| true), None);
+        }
+        stream_failed(
+            &engine.shared,
+            &local.health,
+            "local",
+            cpal::Error::new(ErrorKind::DeviceNotAvailable),
+        );
+        assert_eq!(engine.on_chat_stream_failure(|| true), None);
+        stream_failed(
+            &engine.shared,
+            &chat.health,
+            "micrófono",
+            cpal::Error::new(ErrorKind::DeviceNotAvailable),
+        );
+        assert!(!engine.has_virtual_output());
+        assert_eq!(engine.on_chat_stream_failure(|| true), Some(true));
+        stream_failed(
+            &engine.shared,
+            &chat.health,
+            "chat",
+            cpal::Error::new(ErrorKind::DeviceNotAvailable),
+        );
+        assert_eq!(engine.on_chat_stream_failure(|| true), None);
+    }
+
+    #[test]
     fn playback_completes_after_the_decoder_and_output_have_finished() {
         let engine = AudioEngine::new(&AudioSettings::default());
         engine.clock.lock().status = PlaybackStatus::Reproduciendo;
@@ -1289,7 +1382,7 @@ mod tests {
         *engine.shared.local_config.lock() = Some(OutputRoute {
             channels: 2,
             rate: 48_000,
-            active: Arc::new(AtomicBool::new(true)),
+            health: Arc::new(StreamHealth::default()),
         });
         assert!(engine.completion().is_none());
         engine.shared.local.lock().push_back(0.5);
@@ -1439,7 +1532,7 @@ mod tests {
         let route = OutputRoute {
             rate: 1000,
             channels: 2,
-            active: Arc::new(AtomicBool::new(true)),
+            health: Arc::new(StreamHealth::default()),
         };
         let local = Mutex::new(VecDeque::from(vec![0.1; QUEUE_MILLIS * route.channels]));
         let chat = Mutex::new(VecDeque::new());

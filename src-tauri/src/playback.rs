@@ -296,12 +296,21 @@ pub fn monitor(app: AppHandle) -> Result<()> {
     thread::Builder::new()
         .name("sonidos-playback".into())
         .spawn(move || {
+            let mut recover_chat_default = false;
             loop {
                 thread::sleep(Duration::from_millis(70));
                 let state = app.state::<AppState>();
                 let Some(mut queue) = state.playback_queue.try_lock() else {
                     continue;
                 };
+                if let Some(restored) = state.audio.on_chat_stream_failure(|| {
+                    crate::commands::restore_after_chat_failure(&app, &state)
+                }) {
+                    recover_chat_default |= restored;
+                } else if recover_chat_default && state.audio.has_virtual_output() {
+                    crate::commands::recover_chat_default(&app, &state);
+                    recover_chat_default = false;
+                }
                 let Some(completion) = state.audio.completion() else {
                     if state.audio.has_stream_error() {
                         let _ = app.emit("playback-changed", state.audio.state());
