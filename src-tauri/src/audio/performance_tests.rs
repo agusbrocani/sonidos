@@ -57,7 +57,9 @@ fn optional_multichannel_formats_preserve_center_through_playback() {
         assert!((0.08..0.4).contains(&peak), "{extension}: peak {peak}");
         assert!(
             frames
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .all(|frame| (frame[0] - frame[1]).abs() < 0.01),
             "{extension}"
         );
@@ -119,11 +121,11 @@ fn chat_mix_preserves_voice_sound_and_both_below_the_ceiling() {
         let mut rendered = [0.0f32; BLOCK * CHANNELS];
         output.render(&shared, &mut rendered);
         assert_eq!(output.mic.ratio, 1.0);
-        for (frame, actual) in (start..).zip(rendered.chunks_exact(CHANNELS)) {
+        for (frame, actual) in (start..).zip(rendered.as_chunks::<CHANNELS>().0.iter()) {
             // Independent dry signal reference. All values are binary fractions,
             // with synchronized clocks and both samples below the limiter ceiling.
             let expected = effect(frame).map(|effect| voice(frame) + effect / 2.0);
-            assert_eq!(actual, expected, "frame {frame}");
+            assert_eq!(*actual, expected, "frame {frame}");
         }
     }
 }
@@ -417,8 +419,8 @@ fn sends_test_mix_through_real_vb_cable() {
     let input = resolve_device(&host, devices.recommended_chat_input.as_deref(), true).unwrap();
     let output_supported = output.default_output_config().unwrap();
     let input_supported = input.default_input_config().unwrap();
-    let out_config: StreamConfig = output_supported.clone().into();
-    let in_config: StreamConfig = input_supported.clone().into();
+    let out_config: StreamConfig = output_supported.into();
+    let in_config: StreamConfig = input_supported.into();
     let captured = Arc::new(Mutex::new(Vec::with_capacity(
         in_config.sample_rate as usize * 7,
     )));
