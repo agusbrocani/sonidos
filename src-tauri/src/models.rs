@@ -39,10 +39,24 @@ impl Default for AudioSettings {
 pub struct AppSettings {
     pub root: Option<String>,
     pub audio: AudioSettings,
+    #[serde(skip_serializing_if = "is_enabled")]
+    pub manage_default_input: bool,
+    #[serde(skip_serializing_if = "is_disabled")]
+    pub extra_audio_formats: bool,
+    #[serde(skip_serializing_if = "is_disabled")]
+    pub normalize_audio: bool,
     pub shortcuts_enabled: bool,
     pub start_minimized: bool,
     pub continuous_playback: bool,
     pub action_shortcuts: BTreeMap<String, String>,
+}
+
+fn is_enabled(value: &bool) -> bool {
+    *value
+}
+
+fn is_disabled(value: &bool) -> bool {
+    !value
 }
 
 impl Default for AppSettings {
@@ -54,6 +68,9 @@ impl Default for AppSettings {
         Self {
             root: None,
             audio: AudioSettings::default(),
+            manage_default_input: true,
+            extra_audio_formats: false,
+            normalize_audio: false,
             shortcuts_enabled: true,
             start_minimized: false,
             continuous_playback: true,
@@ -79,6 +96,25 @@ pub struct SoundIndexRecord {
     pub shortcut: Option<String>,
     #[serde(flatten)]
     pub stats: SoundStats,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trim: Option<SoundTrim>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loudness: Option<MeasuredLoudness>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SoundTrim {
+    pub start_ms: u64,
+    pub end_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MeasuredLoudness {
+    pub centi_lufs: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub centi_dbtp: Option<i32>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
@@ -101,6 +137,10 @@ pub struct Sound {
     pub modified_ms: u64,
     #[serde(flatten)]
     pub stats: SoundStats,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trim: Option<SoundTrim>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_duration_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -145,6 +185,10 @@ pub enum TrashContents {
         shortcut: Option<String>,
         #[serde(flatten)]
         stats: SoundStats,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        trim: Option<SoundTrim>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        loudness: Option<MeasuredLoudness>,
     },
 }
 
@@ -230,6 +274,8 @@ pub struct BootstrapData {
     pub repeat_current: bool,
     pub devices: AudioDevices,
     pub trash: Vec<TrashEntry>,
+    #[cfg(windows)]
+    pub tool_updates_available: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]

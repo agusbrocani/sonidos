@@ -12,7 +12,7 @@ const actions = [
   { id: "configureAudio", label: "Configurar audio", icon: "settings" },
 ] as const;
 
-export function PreferencesPanel({ settings, error, visibleColumns, onColumnVisibility, onClose, onStartMinimized, onShortcutsEnabled, onEditShortcut }: {
+export function PreferencesPanel({ settings, error, visibleColumns, onColumnVisibility, onClose, onStartMinimized, onShortcutsEnabled, onMediaPreference, onEditShortcut }: {
   settings: AppSettings;
   error?: string;
   visibleColumns: readonly OptionalColumn[];
@@ -20,6 +20,7 @@ export function PreferencesPanel({ settings, error, visibleColumns, onColumnVisi
   onClose: () => void;
   onStartMinimized: (enabled: boolean) => void;
   onShortcutsEnabled: (enabled: boolean) => void;
+  onMediaPreference: (preference: "extraAudioFormats" | "normalizeAudio", enabled: boolean) => void;
   onEditShortcut: (action: ActionName, label: string, shortcut?: string) => void;
 }) {
   return (
@@ -34,6 +35,19 @@ export function PreferencesPanel({ settings, error, visibleColumns, onColumnVisi
           <label className="preference-toggle">
             <span>Iniciar minimizada</span>
             <input type="checkbox" checked={settings.startMinimized} onChange={(event) => onStartMinimized(event.target.checked)} />
+          </label>
+        </section>
+        <section className="audio-card">
+          <h3>Sonidos</h3>
+          <label className="preference-toggle">
+            <span>Incluir WAV, OGG y FLAC</span>
+            <input type="checkbox" checked={settings.extraAudioFormats ?? false}
+              onChange={(event) => onMediaPreference("extraAudioFormats", event.target.checked)} />
+          </label>
+          <label className="preference-toggle">
+            <span>Normalizar volumen</span>
+            <input type="checkbox" checked={settings.normalizeAudio ?? false}
+              onChange={(event) => onMediaPreference("normalizeAudio", event.target.checked)} />
           </label>
         </section>
         <section className="audio-card">

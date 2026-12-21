@@ -115,7 +115,7 @@ fn media_cdn(host: &str) -> bool {
 }
 
 impl Network {
-    fn permits(&self, host: &str) -> bool {
+    pub(super) fn permits(&self, host: &str) -> bool {
         match self {
             Self::YoutubeMetadata => {
                 YOUTUBE.contains(&host)

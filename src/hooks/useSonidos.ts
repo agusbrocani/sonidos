@@ -13,6 +13,9 @@ export function useSonidos() {
   const [busy, setBusy] = useState(true);
   const [error, setError] = useState<string>();
   const latestLibrary = useRef<LibrarySnapshot | undefined>(undefined);
+  const playbackStatus = data?.playback.status;
+  const directoryOrder = sort === null;
+  const ready = data !== undefined;
 
   const replaceLibrary = useCallback((library: LibrarySnapshot) => {
     if (latestLibrary.current && latestLibrary.current.revision >= library.revision) return;
@@ -34,7 +37,8 @@ export function useSonidos() {
     void (async () => {
       try {
         const unsubscribe = await listenForBackend(replaceLibrary, replacePlayback, setError, setShuffle,
-          () => setAudioRequest((count) => count + 1));
+          () => setAudioRequest((count) => count + 1),
+          (audio) => setData((current) => current && { ...current, settings: { ...current.settings, audio } }));
         if (!mounted) {
           unsubscribe();
           return;
@@ -51,9 +55,6 @@ export function useSonidos() {
         if (mounted) setBusy(false);
       }
     })();
-    const timer = window.setInterval(() => {
-      if (mounted) invokePlayback(replacePlayback);
-    }, 300);
     const refreshLibrary = async () => {
       try {
         const library = await api.librarySnapshot(latestLibrary.current?.revision ?? 0);
@@ -67,11 +68,64 @@ export function useSonidos() {
     return () => {
       mounted = false;
       unlisten?.();
-      window.clearInterval(timer);
       window.clearInterval(libraryTimer);
       window.removeEventListener("focus", refreshLibrary);
     };
   }, [replaceLibrary, replacePlayback]);
+
+  useEffect(() => {
+    if (ready) void api.setLibraryExplorerOrder(directoryOrder).catch(() => {});
+  }, [directoryOrder, ready]);
+
+  useEffect(() => {
+    if (!playbackStatus) return;
+    let poll: number | undefined;
+    let resume: number | undefined;
+    let active = true;
+    let pending = false;
+    const visible = () => document.visibilityState === "visible";
+
+    async function refresh() {
+      if (!visible() || pending) return;
+      pending = true;
+      try {
+        const playback = await api.playbackState();
+        if (active) replacePlayback(playback);
+      } catch {
+        // Live events remain available when a fallback query fails.
+      } finally {
+        pending = false;
+      }
+    }
+
+    function startPolling() {
+      window.clearInterval(poll);
+      if (visible() && playbackStatus === "reproduciendo") {
+        poll = window.setInterval(refresh, 1_000);
+      }
+    }
+
+    function resync() {
+      window.clearTimeout(resume);
+      if (visible()) resume = window.setTimeout(refresh, 32);
+    }
+
+    function onVisibilityChange() {
+      startPolling();
+      resync();
+    }
+
+    startPolling();
+    window.addEventListener("focus", resync);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      active = false;
+      window.clearInterval(poll);
+      window.clearTimeout(resume);
+      window.removeEventListener("focus", resync);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, [playbackStatus, replacePlayback]);
 
   const selectedCategory = data?.library.categories.some((category) => category.relativePath === categoryPath)
     ? categoryPath : "";
@@ -128,12 +182,4 @@ export function useSonidos() {
     replacePlayback,
     replaceTrash: (trash: TrashEntry[]) => setData((current) => current ? { ...current, trash } : current),
   };
-}
-
-async function invokePlayback(apply: (state: PlaybackState) => void) {
-  try {
-    apply(await api.playbackState());
-  } catch {
-    // El evento de error inicial ya informa si no se está ejecutando dentro de Tauri.
-  }
 }

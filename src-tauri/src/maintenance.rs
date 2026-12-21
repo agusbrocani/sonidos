@@ -56,6 +56,7 @@ fn known_folder(id: &GUID) -> Result<PathBuf> {
 }
 
 fn cleanup(local: &Path, roaming: &Path, operation: Operation) -> Result<()> {
+    let _lock = crate::settings::SettingsLock::acquire()?;
     for directory in [local, roaming] {
         if let Some(metadata) = metadata(directory)? {
             ensure!(
@@ -92,6 +93,7 @@ fn cleanup(local: &Path, roaming: &Path, operation: Operation) -> Result<()> {
         import_audio::recover_for_maintenance(local)?;
         remove(&imports)?;
         remove(&installer_temp)?;
+        remove(&local.join(crate::perf_log::FILE_NAME))?;
         if operation == Operation::Reinstall {
             clean_except(&webview, "Default")?;
             clean_except(&webview.join("Default"), "Local Storage")?;
@@ -236,6 +238,7 @@ mod tests {
             tools.join("ffmpeg-9.1-essentials.zip"),
             tools.join("yt-dlp-2026.12.12-win.zip"),
             tools.join("ffmpeg-backup.zip"),
+            local.join(crate::perf_log::FILE_NAME),
         ];
         let obsolete = [
             local.join("EBWebView/Default/Code Cache/data"),
@@ -284,6 +287,7 @@ mod tests {
                 .join(import_audio::DATA_FOLDER)
                 .join("tools/ffmpeg.zip"),
             local.join(INSTALLER_TEMP).join("package/driver.zip"),
+            local.join(crate::perf_log::FILE_NAME),
         ];
         for file in caches.iter().chain([&preference, &trashed]) {
             fs::create_dir_all(file.parent().unwrap()).unwrap();

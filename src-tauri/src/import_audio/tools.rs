@@ -9,8 +9,10 @@ use std::{
 };
 
 use super::{
+    manifest::{Asset, Manifest},
     network::{Network, Proxy},
     process::{Operation, ProcessTimeout, system_tool},
+    sandbox,
     storage::{file_size, lock_file, read_limited},
 };
 
@@ -22,20 +24,39 @@ pub(super) const MEDIA_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(4 * 60);
 const TRANSFER_IDLE_TIMEOUT: Duration = Duration::from_secs(35);
 const MAX_BINARY: u64 = 180 * MIB;
 
-struct Release {
-    url: &'static str,
-    sha256: &'static str,
-    file: &'static str,
+struct Release<'a> {
+    url: &'a str,
+    sha256: &'a str,
+    file: &'a str,
     maximum: u64,
 }
 
-const YTDLP: Release = Release {
+struct VerifiedArchive<'a> {
+    path: PathBuf,
+    file: File,
+    members: Option<&'a [String]>,
+}
+
+impl VerifiedArchive<'_> {
+    fn unpack_path(&mut self, work: &Path, name: &str) -> Result<&Path> {
+        if sandbox::enabled() {
+            let destination = work.join(name);
+            // The offline container can only open the job's copy of the verified archive.
+            self.file.rewind()?;
+            std::io::copy(&mut self.file, &mut File::create_new(&destination)?)?;
+            self.path = destination;
+        }
+        Ok(&self.path)
+    }
+}
+
+const YTDLP: Release<'static> = Release {
     url: "https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.12/yt-dlp_win.zip",
     sha256: "838224680e56894d2873fad6441c29a6f52641d96f7ecfd03dd3c799be53a9d7",
     file: "yt-dlp-2026.12.12-win.zip",
     maximum: 27 * MIB,
 };
-const FFMPEG: Release = Release {
+const FFMPEG: Release<'static> = Release {
     url: "https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-essentials_build.zip",
     sha256: "b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd",
     file: "ffmpeg-9.1-essentials.zip",
@@ -72,7 +93,7 @@ fn prepare_archive(
     operation: &Operation,
     work: &Path,
     path: &Path,
-    spec: &Release,
+    spec: &Release<'_>,
 ) -> Result<File> {
     if let Ok(file) = verified(operation, path, spec) {
         return Ok(file);
@@ -82,20 +103,62 @@ fn prepare_archive(
     provision(operation, &proxy, work, path, spec)
 }
 
+fn select_archive<'a>(
+    operation: &Operation,
+    cache: &Path,
+    work: &Path,
+    default: &Release<'_>,
+    update: Option<&'a Asset>,
+) -> Result<VerifiedArchive<'a>> {
+    if let Some(update) = update {
+        let spec = Release {
+            url: &update.url,
+            sha256: &update.sha256,
+            file: &update.file,
+            maximum: update.maximum,
+        };
+        let path = cache.join(spec.file);
+        match prepare_archive(operation, work, &path, &spec) {
+            Ok(file) => {
+                return Ok(VerifiedArchive {
+                    path,
+                    file,
+                    members: Some(&update.executables),
+                });
+            }
+            Err(error) => eprintln!("Paquete actualizado no disponible: {error:#}"),
+        }
+    }
+    let path = cache.join(default.file);
+    let file = prepare_archive(operation, work, &path, default)?;
+    Ok(VerifiedArchive {
+        path,
+        file,
+        members: None,
+    })
+}
+
 pub(super) fn prepare_yt_dlp(
     operation: &Operation,
     cache: &Path,
     work: &Path,
+    manifest: Option<&Manifest>,
 ) -> Result<(PathBuf, File)> {
-    let archive = cache.join(YTDLP.file);
-    let _archive_file = prepare_archive(operation, work, &archive, &YTDLP)?;
+    let mut archive = select_archive(
+        operation,
+        cache,
+        work,
+        &YTDLP,
+        manifest.map(|item| &item.yt_dlp),
+    )?;
+    let path = archive.unpack_path(work, "yt-dlp-package.zip")?;
     let tar = system_tool("tar.exe")?;
     // The official onedir build avoids unpacking a one-file executable into the user's temp folder.
     let directory = work.join("yt-dlp");
     fs::create_dir(&directory)?;
     let args = [
         "-xf".into(),
-        archive.into_os_string(),
+        path.as_os_str().to_owned(),
         "-C".into(),
         "yt-dlp".into(),
         "--no-same-owner".into(),
@@ -105,30 +168,47 @@ pub(super) fn prepare_yt_dlp(
         operation.run(&tar, &args, work, None, Duration::from_secs(35), || Ok(()))?,
         "No se pudo preparar la versión verificada de yt-dlp."
     );
-    let path = directory.join("yt-dlp.exe");
+    let path = directory.join(
+        archive
+            .members
+            .map_or("yt-dlp.exe", |names| names[0].as_str()),
+    );
     let file =
         lock_file(&path).context("Falta el ejecutable en el paquete verificado de yt-dlp")?;
     Ok((path, file))
 }
 
 impl Tools {
-    pub fn prepare(operation: &Operation, cache: &Path, work: &Path) -> Result<Self> {
-        let archive = cache.join(FFMPEG.file);
-        let _archive_file = prepare_archive(operation, work, &archive, &FFMPEG)?;
+    pub fn prepare(
+        operation: &Operation,
+        cache: &Path,
+        work: &Path,
+        manifest: Option<&Manifest>,
+    ) -> Result<Self> {
+        let mut archive = select_archive(
+            operation,
+            cache,
+            work,
+            &FFMPEG,
+            manifest.map(|item| &item.ffmpeg),
+        )?;
+        let path = archive
+            .unpack_path(work, "ffmpeg-package.zip")?
+            .as_os_str()
+            .to_owned();
         let tar = system_tool("tar.exe")?;
         let ffmpeg = work.join("ffmpeg.exe");
         let ffprobe = work.join("ffprobe.exe");
-        for (output, member) in [
-            (&ffmpeg, "ffmpeg-9.1-essentials_build/bin/ffmpeg.exe"),
-            (&ffprobe, "ffmpeg-9.1-essentials_build/bin/ffprobe.exe"),
-        ] {
+        let members = archive.members.map_or(
+            [
+                "ffmpeg-9.1-essentials_build/bin/ffmpeg.exe",
+                "ffmpeg-9.1-essentials_build/bin/ffprobe.exe",
+            ],
+            |names| [names[0].as_str(), names[1].as_str()],
+        );
+        for (output, member) in [&ffmpeg, &ffprobe].into_iter().zip(members) {
             let stream = File::create_new(output)?;
-            let args = [
-                "-xOf".into(),
-                archive.as_os_str().to_owned(),
-                "--".into(),
-                member.into(),
-            ];
+            let args = ["-xOf".into(), path.clone(), "--".into(), member.into()];
             let extracted = operation.run(
                 &tar,
                 &args,
@@ -154,7 +234,7 @@ impl Tools {
     }
 }
 
-fn verified(operation: &Operation, path: &Path, spec: &Release) -> Result<File> {
+fn verified(operation: &Operation, path: &Path, spec: &Release<'_>) -> Result<File> {
     ensure!(
         file_size(path, spec.maximum)? > 0,
         "Falta la herramienta de importación."
@@ -192,7 +272,7 @@ fn provision(
     proxy: &Proxy,
     work: &Path,
     destination: &Path,
-    spec: &Release,
+    spec: &Release<'_>,
 ) -> Result<File> {
     let download = work.join(spec.file);
     let transferred = fetch(

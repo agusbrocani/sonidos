@@ -1,6 +1,5 @@
-import assert from "node:assert/strict";
-import test from "node:test";
-import { importUrlError } from "../src/importUrl.ts";
+import { expect, test } from "vitest";
+import { importUrlError } from "../src/importUrl";
 
 test("acepta videos individuales junto con parámetros que solo identifican la lista", () => {
   const links = [
@@ -11,7 +10,7 @@ test("acepta videos individuales junto con parámetros que solo identifican la l
     "https://www.youtube.com/shorts/eel1OyIfxHM",
     "https://youtu.be/c8zq4kAn_O0",
   ];
-  for (const link of links) assert.equal(importUrlError(link), undefined, link);
+  for (const link of links) expect(importUrlError(link), link).toBeUndefined();
 });
 
 test("rechaza colecciones, suplantación de proveedor y enlaces ambiguos", () => {
@@ -32,5 +31,5 @@ test("rechaza colecciones, suplantación de proveedor y enlaces ambiguos", () =>
     "file:///c:/sound.mp3",
     `https://youtu.be/c8zq4kAn_O0?${"é".repeat(1100)}`,
   ];
-  for (const link of links) assert.ok(importUrlError(link), link);
+  for (const link of links) expect(importUrlError(link), link).toBeTruthy();
 });

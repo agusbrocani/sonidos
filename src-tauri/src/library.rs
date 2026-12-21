@@ -1,9 +1,10 @@
 use crate::{
     explorer::FolderOrders,
-    models::{Category, Fingerprint, LibrarySnapshot, Sound, SoundIndexRecord},
+    file_move::move_without_replace,
+    models::{Category, Fingerprint, LibrarySnapshot, Sound, SoundIndexRecord, SoundTrim},
     settings::SettingsStore,
 };
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use chrono::Utc;
 use parking_lot::Mutex;
 use std::{
@@ -14,9 +15,7 @@ use std::{
 };
 use symphonia::core::{
     codecs::audio::AudioDecoderOptions,
-    formats::{FormatOptions, TrackType, probe::Hint},
-    io::MediaSourceStream,
-    meta::MetadataOptions,
+    formats::{FormatOptions, TrackType},
 };
 use uuid::Uuid;
 use walkdir::WalkDir;
@@ -48,12 +47,17 @@ impl LibraryManager {
         self.snapshot.lock().clone()
     }
 
+    pub fn revision(&self) -> u64 {
+        self.snapshot.lock().revision
+    }
+
     pub fn snapshot_after(&self, revision: u64) -> Option<LibrarySnapshot> {
         let snapshot = self.snapshot.lock();
         (snapshot.revision > revision).then(|| snapshot.clone())
     }
 
     pub fn scan(&self, store: &mut SettingsStore) -> Result<LibrarySnapshot> {
+        let extra_audio = store.data.settings.extra_audio_formats;
         let Some(root_value) = store.data.settings.root.clone() else {
             return Ok(self.publish(LibrarySnapshot::default()));
         };
@@ -132,7 +136,7 @@ impl LibraryManager {
                 }
                 continue;
             }
-            if !entry.file_type().is_file() || !is_mp3(entry.path()) {
+            if !entry.file_type().is_file() || !is_sound_file(entry.path(), extra_audio) {
                 continue;
             }
             match candidate(entry.path(), &root, &cached) {
@@ -174,6 +178,12 @@ impl LibraryManager {
                 .or_else(|| cached_sound.map(|sound| sound.id.clone()))
                 .unwrap_or_else(|| Uuid::new_v4().to_string());
             let shortcut = chosen.and_then(|known| known.shortcut.clone());
+            let loudness = chosen
+                .filter(|record| record.fingerprint == item.fingerprint)
+                .and_then(|record| record.loudness);
+            let trim = chosen
+                .and_then(|record| record.trim)
+                .filter(|trim| trim.start_ms < trim.end_ms && trim.end_ms <= item.duration_ms);
             let mut stats = chosen
                 .map(|record| record.stats)
                 .or_else(|| cached_sound.map(|sound| sound.stats))
@@ -206,11 +216,13 @@ impl LibraryManager {
                     .into_owned(),
                 relative_path,
                 category_path: category,
-                duration_ms: item.duration_ms,
+                duration_ms: trim.map_or(item.duration_ms, |trim| trim.end_ms - trim.start_ms),
                 shortcut: shortcut.clone(),
                 size: item.fingerprint.size,
                 modified_ms: item.fingerprint.modified_ms,
                 stats,
+                trim,
+                source_duration_ms: trim.map(|_| item.duration_ms),
             });
             current_records.push(SoundIndexRecord {
                 id,
@@ -218,6 +230,8 @@ impl LibraryManager {
                 fingerprint: item.fingerprint,
                 shortcut,
                 stats,
+                trim,
+                loudness,
             });
         }
         if let Some((folder, orders)) = self.explorer_orders.lock().as_ref()
@@ -234,17 +248,21 @@ impl LibraryManager {
             !path.starts_with(&root)
                 || current_root_records.contains(&record.id)
                 || unavailable_paths.contains(&path_key(path))
+                || (!extra_audio && is_sound_file(path, true) && !is_sound_file(path, false))
         });
+        let mut positions = HashMap::with_capacity(store.data.sounds.len());
+        for (index, record) in store.data.sounds.iter().enumerate() {
+            positions.entry(record.id.clone()).or_insert(index);
+        }
         for record in current_records {
-            if let Some(existing) = store
-                .data
-                .sounds
-                .iter_mut()
-                .find(|known| known.id == record.id)
-            {
-                *existing = record;
-            } else {
-                store.data.sounds.push(record);
+            match positions.entry(record.id.clone()) {
+                std::collections::hash_map::Entry::Occupied(index) => {
+                    store.data.sounds[*index.get()] = record;
+                }
+                std::collections::hash_map::Entry::Vacant(index) => {
+                    index.insert(store.data.sounds.len());
+                    store.data.sounds.push(record);
+                }
             }
         }
         if store.data.sounds != known
@@ -313,11 +331,45 @@ impl LibraryManager {
 
         if let Some(record) = store.data.sounds.iter_mut().find(|record| record.id == id) {
             record.stats = stats;
-            store
-                .save()
-                .context("No se pudo guardar el conteo de reproducciones")?;
+            store.schedule_play_save();
         }
         Ok(())
+    }
+
+    pub fn set_trim(
+        &self,
+        store: &mut SettingsStore,
+        id: &str,
+        trim: Option<SoundTrim>,
+    ) -> Result<LibrarySnapshot> {
+        let sound = self
+            .sound(id)
+            .context("El sonido ya no está en la biblioteca")?;
+        let duration = sound.source_duration_ms.unwrap_or(sound.duration_ms);
+        if let Some(trim) = trim {
+            ensure!(
+                trim.start_ms < trim.end_ms && trim.end_ms <= duration,
+                "El recorte debe quedar dentro de la duración del sonido"
+            );
+        }
+        let record = store
+            .data
+            .sounds
+            .iter_mut()
+            .find(|record| record.id == id)
+            .context("No se encontraron los metadatos del sonido")?;
+        let previous = std::mem::replace(&mut record.trim, trim);
+        if let Err(error) = store.save() {
+            store
+                .data
+                .sounds
+                .iter_mut()
+                .find(|record| record.id == id)
+                .unwrap()
+                .trim = previous;
+            return Err(error);
+        }
+        self.scan(store)
     }
 
     pub fn create_category(
@@ -329,11 +381,13 @@ impl LibraryManager {
         validate_name(name)?;
         let root = active_root(store)?;
         let parent = safe_relative(parent)?;
-        let target = root.join(parent).join(name);
-        if target.exists() {
-            bail!("Ya existe una categoría con ese nombre");
+        let target = resolve_category_dir(&root, &parent)?.join(name);
+        if let Err(error) = fs::create_dir(&target) {
+            if error.kind() == std::io::ErrorKind::AlreadyExists {
+                bail!("Ya existe una categoría con ese nombre");
+            }
+            return Err(error).context("No se pudo crear la categoría");
         }
-        fs::create_dir(&target).context("No se pudo crear la categoría")?;
         self.scan(store)
     }
 
@@ -345,18 +399,26 @@ impl LibraryManager {
     ) -> Result<LibrarySnapshot> {
         validate_name(name)?;
         let root = active_root(store)?;
-        let source = root.join(safe_relative(relative)?);
-        if source == root {
+        let relative = safe_relative(relative)?;
+        if relative.as_os_str().is_empty() {
             bail!("No se puede renombrar la carpeta raíz desde Sonidos");
         }
+        let source = resolve_category_dir(&root, &relative)?;
         let target = source.parent().context("Categoría inválida")?.join(name);
-        if target.exists() {
-            bail!("Ya existe una categoría con ese nombre");
-        }
-        fs::rename(&source, &target).with_context(
-            || "No se pudo renombrar la categoría; verificá permisos o archivos en uso",
+        move_library_item(
+            &source,
+            &target,
+            "Ya existe una categoría con ese nombre",
+            "No se pudo renombrar la categoría; verificá permisos o archivos en uso",
         )?;
-        rewrite_known_prefix(store, &source, &target);
+        let mut previous_paths = Vec::new();
+        for (index, record) in store.data.sounds.iter_mut().enumerate() {
+            if let Ok(suffix) = Path::new(&record.absolute_path).strip_prefix(&source) {
+                let path = target.join(suffix).to_string_lossy().into_owned();
+                previous_paths.push((index, std::mem::replace(&mut record.absolute_path, path)));
+            }
+        }
+        save_moved_item(store, &source, &target, previous_paths)?;
         self.scan(store)
     }
 
@@ -366,15 +428,7 @@ impl LibraryManager {
         if relative.as_os_str().is_empty() {
             bail!("No se puede eliminar la carpeta raíz");
         }
-        let mut source = root.clone();
-        for part in relative.components() {
-            source.push(part);
-            let metadata = fs::symlink_metadata(&source)
-                .context("La carpeta ya no existe o no se puede abrir")?;
-            if !metadata.is_dir() || is_reparse_point(&metadata) {
-                bail!("La categoría debe ser una carpeta sin enlaces dentro de la biblioteca");
-            }
-        }
+        let source = resolve_category_dir(&root, &relative)?;
         for entry in WalkDir::new(&source).follow_links(false) {
             let entry = entry.context("No se pudo verificar todo el contenido de la categoría")?;
             let metadata = fs::symlink_metadata(entry.path())?;
@@ -384,15 +438,19 @@ impl LibraryManager {
                     "La carpeta contiene un enlace («{relative}»). Movelo fuera de la carpeta y volvé a intentar."
                 );
             }
-            if !metadata.is_dir() && (!metadata.is_file() || !is_mp3(entry.path())) {
+            if !metadata.is_dir()
+                && (!metadata.is_file()
+                    || !is_sound_file(entry.path(), store.data.settings.extra_audio_formats))
+            {
+                if store.data.settings.extra_audio_formats {
+                    bail!(
+                        "La carpeta contiene un archivo de un formato no admitido («{relative}»). Movelo fuera de la carpeta y volvé a intentar."
+                    );
+                }
                 bail!(
                     "La carpeta contiene un archivo que no es MP3 («{relative}»). Mové los archivos que no son MP3 fuera de la carpeta y volvé a intentar."
                 );
             }
-        }
-        let source = source.canonicalize()?;
-        if source == root || !source.starts_with(&root) {
-            bail!("La categoría quedó fuera de la biblioteca");
         }
         Ok(source)
     }
@@ -404,13 +462,13 @@ impl LibraryManager {
         name: &str,
     ) -> Result<LibrarySnapshot> {
         validate_name(name)?;
-        let source = self.sound_path(id)?;
-        let extension = source.extension().unwrap_or_default();
-        let target = source
-            .parent()
-            .context("Ruta de sonido inválida")?
-            .join(name)
-            .with_extension(extension);
+        let root = active_root(store)?;
+        let source = self.sound_path_for_edit(&root, id)?;
+        let extension = source.extension().context("El sonido no tiene extensión")?;
+        let mut filename = std::ffi::OsString::from(name);
+        filename.push(".");
+        filename.push(extension);
+        let target = source.with_file_name(filename);
         move_file_preserving_id(store, id, &source, &target)?;
         self.scan(store)
     }
@@ -421,15 +479,24 @@ impl LibraryManager {
         id: &str,
         category: &str,
     ) -> Result<LibrarySnapshot> {
-        let source = self.sound_path(id)?;
         let root = active_root(store)?;
-        let target_dir = root.join(safe_relative(category)?);
-        if !target_dir.is_dir() {
-            bail!("La categoría de destino no existe");
-        }
+        let source = self.sound_path_for_edit(&root, id)?;
+        let target_dir = resolve_category_dir(&root, &safe_relative(category)?)?;
         let target = target_dir.join(source.file_name().context("Nombre de sonido inválido")?);
         move_file_preserving_id(store, id, &source, &target)?;
         self.scan(store)
+    }
+
+    fn sound_path_for_edit(&self, root: &Path, id: &str) -> Result<PathBuf> {
+        let source = self.sound_path(id)?;
+        let parent = source.parent().context("Ruta de sonido inválida")?;
+        let directory = resolve_category_dir(root, parent.strip_prefix(root)?)?;
+        let source = directory.join(source.file_name().context("Nombre de sonido inválido")?);
+        let metadata = fs::symlink_metadata(&source).context("El sonido ya no está disponible")?;
+        if !metadata.is_file() || is_reparse_point(&metadata) {
+            bail!("El sonido debe ser un archivo sin enlaces dentro de la biblioteca");
+        }
+        Ok(source)
     }
 
     fn publish(&self, mut next: LibrarySnapshot) -> LibrarySnapshot {
@@ -492,44 +559,45 @@ fn temporarily_unavailable(error: &anyhow::Error) -> bool {
 }
 
 fn candidate(path: &Path, root: &Path, cached: &HashMap<&str, &Sound>) -> Result<Candidate> {
+    let fingerprint = fingerprint(path)?;
+    let relative = path.strip_prefix(root)?.to_path_buf();
+    let duration_ms = match cached.get(relative_string(&relative).as_str()) {
+        Some(sound)
+            if sound.size == fingerprint.size && sound.modified_ms == fingerprint.modified_ms =>
+        {
+            sound.source_duration_ms.unwrap_or(sound.duration_ms)
+        }
+        _ => sound_duration(path, is_sound_file(path, false))
+            .context("Audio inválido o todavía en proceso de copia")?,
+    };
+    Ok(Candidate {
+        absolute: path.to_path_buf(),
+        relative,
+        fingerprint,
+        duration_ms,
+    })
+}
+
+pub(crate) fn fingerprint(path: &Path) -> Result<Fingerprint> {
     let metadata = fs::metadata(path)?;
     let modified_ms = metadata
         .modified()
         .ok()
         .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-        .map(|duration| duration.as_millis() as u64)
-        .unwrap_or(0);
-    let relative = path.strip_prefix(root)?.to_path_buf();
-    let duration_ms = match cached.get(relative_string(&relative).as_str()) {
-        Some(sound) if sound.size == metadata.len() && sound.modified_ms == modified_ms => {
-            sound.duration_ms
-        }
-        _ => mp3_duration(path).context("MP3 inválido o todavía en proceso de copia")?,
-    };
-    Ok(Candidate {
-        absolute: path.to_path_buf(),
-        relative,
-        fingerprint: Fingerprint {
-            size: metadata.len(),
-            modified_ms,
-        },
-        duration_ms,
+        .map_or(0, |duration| duration.as_millis() as u64);
+    Ok(Fingerprint {
+        size: metadata.len(),
+        modified_ms,
     })
 }
 
+#[cfg(windows)]
 pub fn mp3_duration(path: &Path) -> Result<u64> {
-    let source = fs::File::open(path)?;
-    let stream = MediaSourceStream::new(Box::new(source), Default::default());
-    let mut hint = Hint::new();
-    hint.with_extension("mp3");
-    let format = symphonia::default::get_probe()
-        .probe(
-            &hint,
-            stream,
-            FormatOptions::default(),
-            MetadataOptions::default(),
-        )
-        .context("el contenido no es un MP3 compatible")?;
+    sound_duration(path, true)
+}
+
+fn sound_duration(path: &Path, require_mp3: bool) -> Result<u64> {
+    let format = crate::audio::open_audio(path, FormatOptions::default())?;
     let track = format
         .default_track(TrackType::Audio)
         .context("el archivo no contiene una pista de audio")?;
@@ -538,6 +606,10 @@ pub fn mp3_duration(path: &Path) -> Result<u64> {
         .as_ref()
         .and_then(|params| params.audio())
         .context("faltan parámetros de audio")?;
+    ensure!(
+        !require_mp3 || params.codec == symphonia::core::codecs::audio::well_known::CODEC_ID_MP3,
+        "el contenido no es un MP3 compatible"
+    );
     symphonia::default::get_codecs()
         .make_audio_decoder(params, &AudioDecoderOptions::default())
         .context("no hay decodificador para esta pista")?;
@@ -550,9 +622,15 @@ pub fn mp3_duration(path: &Path) -> Result<u64> {
     Ok((seconds.max(0.0) * 1000.0).round() as u64)
 }
 
-pub fn is_mp3(path: &Path) -> bool {
-    path.extension()
-        .is_some_and(|ext| ext.to_string_lossy().eq_ignore_ascii_case("mp3"))
+pub fn is_sound_file(path: &Path, extra: bool) -> bool {
+    let Some(ext) = path.extension() else {
+        return false;
+    };
+    ext.eq_ignore_ascii_case("mp3")
+        || (extra
+            && ["wav", "ogg", "flac"]
+                .iter()
+                .any(|format| ext.eq_ignore_ascii_case(format)))
 }
 fn is_link(path: &Path) -> bool {
     fs::symlink_metadata(path)
@@ -654,12 +732,33 @@ fn active_root(store: &SettingsStore) -> Result<PathBuf> {
         .context("No se pudo resolver la carpeta raíz")
 }
 
-fn rewrite_known_prefix(store: &mut SettingsStore, source: &Path, target: &Path) {
-    for record in &mut store.data.sounds {
-        let path = Path::new(&record.absolute_path);
-        if let Ok(suffix) = path.strip_prefix(source) {
-            record.absolute_path = target.join(suffix).to_string_lossy().into_owned();
+fn resolve_category_dir(root: &Path, relative: &Path) -> Result<PathBuf> {
+    let mut directory = root.to_path_buf();
+    for part in relative.components() {
+        let Component::Normal(part) = part else {
+            bail!("La categoría debe estar dentro de la biblioteca");
+        };
+        directory.push(part);
+        let metadata = fs::symlink_metadata(&directory)
+            .context("La categoría no existe o no se puede abrir")?;
+        if !metadata.is_dir() || is_reparse_point(&metadata) {
+            bail!("La categoría debe ser una carpeta sin enlaces dentro de la biblioteca");
         }
+    }
+    let directory = directory.canonicalize()?;
+    if !directory.starts_with(root) {
+        bail!("La categoría quedó fuera de la biblioteca");
+    }
+    Ok(directory)
+}
+
+fn move_library_item(source: &Path, target: &Path, collision: &str, failure: &str) -> Result<()> {
+    if source == target {
+        bail!("{collision}");
+    }
+    match move_without_replace(source, target) {
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => bail!("{collision}"),
+        result => result.with_context(|| failure.to_owned()),
     }
 }
 
@@ -669,28 +768,43 @@ fn move_file_preserving_id(
     source: &Path,
     target: &Path,
 ) -> Result<()> {
-    if target.exists() {
-        bail!("Ya existe un archivo con ese nombre en el destino");
-    }
-    fs::rename(source, target)
-        .with_context(|| "No se pudo mover el archivo; verificá permisos o si está en uso")?;
-    let previous_path = {
-        let record = store
-            .data
-            .sounds
-            .iter_mut()
-            .find(|item| item.id == id)
-            .context("No se encontraron los metadatos del sonido")?;
-        std::mem::replace(
-            &mut record.absolute_path,
-            target.to_string_lossy().into_owned(),
-        )
-    };
-    if let Err(error) = store.save() {
-        if let Some(record) = store.data.sounds.iter_mut().find(|item| item.id == id) {
-            record.absolute_path = previous_path;
+    let index = store
+        .data
+        .sounds
+        .iter()
+        .position(|item| item.id == id)
+        .context("No se encontraron los metadatos del sonido")?;
+    move_library_item(
+        source,
+        target,
+        "Ya existe un archivo con ese nombre en el destino",
+        "No se pudo mover el archivo; verificá permisos o si está en uso",
+    )?;
+    let previous_path = std::mem::replace(
+        &mut store.data.sounds[index].absolute_path,
+        target.to_string_lossy().into_owned(),
+    );
+    save_moved_item(store, source, target, vec![(index, previous_path)])
+}
+
+fn save_moved_item(
+    store: &mut SettingsStore,
+    source: &Path,
+    target: &Path,
+    previous_paths: Vec<(usize, String)>,
+) -> Result<()> {
+    if !previous_paths.is_empty()
+        && let Err(error) = store.save()
+    {
+        if let Err(rollback) = move_without_replace(target, source) {
+            return Err(error).context(format!(
+                "El elemento quedó en «{}» porque no se pudo devolver a su ubicación anterior: {rollback}",
+                target.display()
+            ));
         }
-        let _ = fs::rename(target, source);
+        for (index, previous_path) in previous_paths {
+            store.data.sounds[index].absolute_path = previous_path;
+        }
         return Err(error);
     }
     Ok(())
@@ -705,12 +819,246 @@ pub(crate) fn write_test_mp3(path: &Path) {
 }
 
 #[cfg(test)]
+pub(crate) fn write_test_wav(path: &Path, milliseconds: usize) {
+    let frames = milliseconds * 48;
+    let payload = (frames * 2) as u32;
+    let mut wav = Vec::with_capacity(payload as usize + 44);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(payload + 36).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&48_000u32.to_le_bytes());
+    wav.extend_from_slice(&96_000u32.to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&payload.to_le_bytes());
+    for index in 0..frames {
+        let value = (8_000.0 * (index as f32 * std::f32::consts::TAU / 48.0).sin()) as i16;
+        wav.extend_from_slice(&value.to_le_bytes());
+    }
+    fs::write(path, wav).unwrap();
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wav_and_nondestructive_trim_keep_metadata_when_formats_are_hidden() {
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path().join("Temas");
+        fs::create_dir(&root).unwrap();
+        let path = root.join("pulso.WAV");
+        write_test_wav(&path, 1_000);
+        let original = fs::read(&path).unwrap();
+        let mut store = SettingsStore::load(&scratch.path().join("settings")).unwrap();
+        store.data.settings.root = Some(root.to_string_lossy().into_owned());
+        let library = LibraryManager::default();
+        assert!(library.scan(&mut store).unwrap().sounds.is_empty());
+        store.data.settings.extra_audio_formats = true;
+        let sound = library.scan(&mut store).unwrap().sounds.remove(0);
+        assert_eq!(sound.duration_ms, 1_000);
+        let trim = SoundTrim {
+            start_ms: 100,
+            end_ms: 350,
+        };
+        let edited = library
+            .set_trim(&mut store, &sound.id, Some(trim))
+            .unwrap()
+            .sounds
+            .remove(0);
+        assert_eq!(edited.duration_ms, 250);
+        assert_eq!(edited.source_duration_ms, Some(1_000));
+        store.data.settings.extra_audio_formats = false;
+        assert!(library.scan(&mut store).unwrap().sounds.is_empty());
+        store.data.settings.extra_audio_formats = true;
+        let again = library.scan(&mut store).unwrap().sounds.remove(0);
+        assert_eq!(again.id, sound.id);
+        assert_eq!(again.trim, Some(trim));
+        assert_eq!(fs::read(&path).unwrap(), original);
+    }
+
+    #[test]
+    fn play_counts_are_batched_and_an_exit_flush_preserves_them() {
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path().join("audio");
+        fs::create_dir(&root).unwrap();
+        write_test_mp3(&root.join("example.mp3"));
+        let settings = scratch.path().join("settings");
+        let mut store = SettingsStore::load(&settings).unwrap();
+        store.data.settings.root = Some(root.to_string_lossy().into_owned());
+        let library = LibraryManager::default();
+        let sound = library.scan(&mut store).unwrap().sounds.remove(0);
+        for _ in 0..3 {
+            library.record_play(&mut store, &sound.id).unwrap();
+        }
+        assert_eq!(
+            SettingsStore::load(&settings).unwrap().data.sounds[0]
+                .stats
+                .play_count,
+            0
+        );
+        store.flush_plays(true).unwrap();
+        assert_eq!(
+            SettingsStore::load(&settings).unwrap().data.sounds[0]
+                .stats
+                .play_count,
+            3
+        );
+        let saved = fs::read(settings.join("sonidos.json.bak")).unwrap();
+        store.flush_plays(true).unwrap();
+        assert_eq!(fs::read(settings.join("sonidos.json.bak")).unwrap(), saved);
+    }
+
+    fn edit_fixture() -> (tempfile::TempDir, PathBuf, SettingsStore, LibraryManager) {
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path().join("library");
+        fs::create_dir(&root).unwrap();
+        let mut store = SettingsStore::load(&scratch.path().join("settings")).unwrap();
+        store.data.settings.root = Some(root.to_string_lossy().into_owned());
+        (scratch, root, store, LibraryManager::default())
+    }
+
+    #[test]
+    fn rename_keeps_dots_extension_spelling_and_sound_id() {
+        let (_scratch, root, mut store, library) = edit_fixture();
+        write_test_mp3(&root.join("hola.MP3"));
+        let first = library.scan(&mut store).unwrap().sounds.remove(0);
+        for name in ["Hola", "Song v1.2", "Intro 2.0 remix", "a.b.c"] {
+            let snapshot = library.rename_sound(&mut store, &first.id, name).unwrap();
+            let sound = &snapshot.sounds[0];
+            assert_eq!(sound.id, first.id);
+            assert_eq!(sound.name, name);
+            assert_eq!(sound.relative_path, format!("{name}.MP3"));
+            assert!(
+                fs::read_dir(&root)
+                    .unwrap()
+                    .any(|entry| { entry.unwrap().file_name() == format!("{name}.MP3").as_str() })
+            );
+        }
+    }
+
+    #[test]
+    fn rename_and_move_leave_existing_targets_intact() {
+        let (_scratch, root, mut store, library) = edit_fixture();
+        fs::create_dir(root.join("destino")).unwrap();
+        let source = root.join("hola.mp3");
+        write_test_mp3(&source);
+        let data = fs::read(&source).unwrap();
+        let targets = [root.join("ocupado.mp3"), root.join("destino/hola.mp3")];
+        for target in &targets {
+            fs::write(target, b"unrelated data").unwrap();
+        }
+        let sound = library
+            .scan(&mut store)
+            .unwrap()
+            .sounds
+            .into_iter()
+            .find(|sound| sound.name == "hola")
+            .unwrap();
+        assert!(
+            library
+                .rename_sound(&mut store, &sound.id, "ocupado")
+                .unwrap_err()
+                .to_string()
+                .contains("Ya existe")
+        );
+        assert!(
+            library
+                .move_sound(&mut store, &sound.id, "destino")
+                .unwrap_err()
+                .to_string()
+                .contains("Ya existe")
+        );
+        assert_eq!(fs::read(&source).unwrap(), data);
+        for target in targets {
+            assert_eq!(fs::read(target).unwrap(), b"unrelated data");
+        }
+    }
+
+    #[test]
+    fn category_rename_keeps_ids_in_the_persisted_index() {
+        let (_scratch, root, mut store, library) = edit_fixture();
+        fs::create_dir(root.join("voces")).unwrap();
+        fs::create_dir(root.join("ocupada")).unwrap();
+        write_test_mp3(&root.join("voces/hola.mp3"));
+        write_test_mp3(&root.join("voces/adiós.mp3"));
+        let before = library.scan(&mut store).unwrap();
+        assert!(
+            library
+                .rename_category(&mut store, "voces", "ocupada")
+                .is_err()
+        );
+        let renamed = library
+            .rename_category(&mut store, "voces", "Voces")
+            .unwrap();
+        let reloaded = SettingsStore::load(store.data_dir()).unwrap();
+        for sound in before.sounds {
+            assert!(
+                renamed
+                    .sounds
+                    .iter()
+                    .any(|entry| entry.id == sound.id && entry.category_path == "Voces")
+            );
+            assert!(reloaded.data.sounds.iter().any(|entry| {
+                entry.id == sound.id
+                    && Path::new(&entry.absolute_path)
+                        .parent()
+                        .unwrap()
+                        .ends_with("Voces")
+            }));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn category_edits_reject_junctions_in_the_selected_path() {
+        use std::os::windows::process::CommandExt;
+
+        let (scratch, root, mut store, library) = edit_fixture();
+        let outside = scratch.path().join("outside");
+        fs::create_dir_all(outside.join("nested")).unwrap();
+        let junction = root.join("alias");
+        let result = std::process::Command::new("cmd.exe")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&outside)
+            .creation_flags(0x08000000)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        write_test_mp3(&root.join("hola.mp3"));
+        let sound = library.scan(&mut store).unwrap().sounds.remove(0);
+        let parent = r"alias\nested";
+        for result in [
+            library.create_category(&mut store, parent, "Voces"),
+            library.move_sound(&mut store, &sound.id, parent),
+            library.rename_category(&mut store, parent, "Voces"),
+            library
+                .category_for_trash(&store, parent)
+                .map(|_| LibrarySnapshot::default()),
+        ] {
+            assert!(result.unwrap_err().to_string().contains("sin enlaces"));
+        }
+        assert!(root.join("hola.mp3").is_file());
+        assert!(
+            fs::read_dir(outside.join("nested"))
+                .unwrap()
+                .next()
+                .is_none()
+        );
+        fs::remove_dir(junction).unwrap();
+    }
     #[test]
     fn extension_is_case_insensitive() {
-        assert!(is_mp3(Path::new("ok.Mp3")));
-        assert!(!is_mp3(Path::new("no.wav")));
+        assert!(is_sound_file(Path::new("ok.Mp3"), false));
+        assert!(!is_sound_file(Path::new("no.wav"), false));
+        assert!(is_sound_file(Path::new("ok.WAV"), true));
+        assert!(is_sound_file(Path::new("ok.OGG"), true));
+        assert!(is_sound_file(Path::new("ok.FLAC"), true));
     }
 
     #[cfg(windows)]
@@ -767,6 +1115,8 @@ mod tests {
             },
             shortcut: Some("Control+Numpad1".into()),
             stats: Default::default(),
+            trim: None,
+            loudness: None,
         });
         move_file_preserving_id(&mut store, "stable-id", &source, &target).unwrap();
         let record = store

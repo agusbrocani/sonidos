@@ -2,9 +2,11 @@ use crate::{
     AppState, default_audio,
     models::{
         AppSettings, AudioDevices, AudioSettings, BootstrapData, EmptyTrashResult, LibrarySnapshot,
-        OutputChange, OutputMode, PlaybackState, TrashEntry,
+        OutputChange, OutputMode, PlaybackState, SoundTrim, TrashEntry,
     },
-    playback, shortcuts, trash, watcher,
+    playback,
+    settings::SettingsStore,
+    shortcuts, trash, watcher,
 };
 use anyhow::{Context, Result, bail};
 use std::path::PathBuf;
@@ -40,9 +42,10 @@ pub fn bootstrap(app: AppHandle, state: State<AppState>) -> CommandResult<Bootst
             );
         }
         let devices = AudioEngineFacade::devices().unwrap_or_default();
-        sync_default_input(&app, &state, &devices);
+        sync_default_input(&app, &state, Some(&devices));
         let settings = state.settings.lock().data.settings.clone();
         let repeat_current = state.playback_queue.lock().repeat_current;
+        crate::perf_log::ready();
         Ok(BootstrapData {
             library,
             settings,
@@ -50,6 +53,8 @@ pub fn bootstrap(app: AppHandle, state: State<AppState>) -> CommandResult<Bootst
             repeat_current,
             devices,
             trash: trash_entries,
+            #[cfg(windows)]
+            tool_updates_available: crate::import_audio::manifest::enabled(),
         })
     })())
 }
@@ -93,6 +98,11 @@ pub fn rescan_library(app: AppHandle, state: State<AppState>) -> CommandResult<L
 #[tauri::command]
 pub fn library_snapshot(state: State<AppState>, after_revision: u64) -> Option<LibrarySnapshot> {
     state.library.snapshot_after(after_revision)
+}
+
+#[tauri::command]
+pub fn set_library_explorer_order(state: State<AppState>, enabled: bool) {
+    state.directory_order.lock().set_enabled(enabled);
 }
 
 #[tauri::command]
@@ -315,7 +325,7 @@ pub fn set_output(
             store.save()?;
         }
         if let Ok(devices) = AudioEngineFacade::devices() {
-            sync_default_input(&app, &state, &devices);
+            sync_default_input(&app, &state, Some(&devices));
         }
         app.emit("playback-changed", &playback)?;
         Ok(OutputChange::Applied { audio, playback })
@@ -355,30 +365,98 @@ pub fn list_audio_devices() -> CommandResult<AudioDevices> {
 pub fn configure_audio(
     app: AppHandle,
     state: State<AppState>,
-    mut audio: AudioSettings,
+    audio: AudioSettings,
+    manage_default_input: Option<bool>,
 ) -> CommandResult<AppSettings> {
-    command((|| {
-        let _queue = state.playback_queue.lock();
-        if !(0.0..=1.0).contains(&audio.local_volume)
-            || !(0.0..=1.0).contains(&audio.transmit_volume)
-        {
-            bail!("Los volúmenes deben estar entre 0 y 1");
-        }
-        if audio.virtual_output_device.is_none() {
-            audio.output_mode = OutputMode::SoloYo;
-        }
-        state.audio.configure_preserving_playback(&audio)?;
+    let _queue = state.playback_queue.lock();
+    command(apply_audio_configuration(
+        &app,
+        &state,
+        audio,
+        manage_default_input,
+    ))
+}
+
+fn apply_audio_configuration(
+    app: &AppHandle,
+    state: &AppState,
+    mut audio: AudioSettings,
+    manage_default_input: Option<bool>,
+) -> Result<AppSettings> {
+    if !(0.0..=1.0).contains(&audio.local_volume) || !(0.0..=1.0).contains(&audio.transmit_volume) {
+        bail!("Los volúmenes deben estar entre 0 y 1");
+    }
+    if audio.virtual_output_device.is_none() {
+        audio.output_mode = OutputMode::SoloYo;
+    }
+    state.audio.configure_preserving_playback(&audio)?;
+    {
         let mut store = state.settings.lock();
         store.data.settings.audio = audio;
-        store.save()?;
-        drop(store);
-        if let Ok(devices) = AudioEngineFacade::devices() {
-            sync_default_input(&app, &state, &devices);
+        if let Some(manage_default_input) = manage_default_input {
+            store.data.settings.manage_default_input = manage_default_input;
         }
-        let settings = state.settings.lock().data.settings.clone();
-        app.emit("playback-changed", state.audio.state())?;
-        Ok(settings)
-    })())
+        store.save()?;
+    }
+    let devices = AudioEngineFacade::devices().ok();
+    sync_default_input(app, state, devices.as_ref());
+    let settings = state.settings.lock().data.settings.clone();
+    app.emit("playback-changed", state.audio.state())?;
+    Ok(settings)
+}
+
+pub fn restore_windows_microphone(app: &AppHandle) -> Result<()> {
+    let state = app.state::<AppState>();
+    let _queue = state.playback_queue.lock();
+    let mut audio = state.settings.lock().data.settings.audio.clone();
+    audio.virtual_output_device = None;
+    let settings = apply_audio_configuration(app, &state, audio, None)?;
+    app.emit("audio-settings-changed", settings.audio)?;
+    Ok(())
+}
+
+pub fn restore_after_chat_failure(app: &AppHandle, state: &AppState) -> bool {
+    let details = state.audio.state();
+    let mut store = state.settings.lock();
+    if store.data.default_input_restore.is_none() {
+        drop(store);
+        if let Some(error) = details.error.as_deref() {
+            emit_error(app, error);
+        }
+        let _ = app.emit("playback-changed", details);
+        return false;
+    }
+    let result = default_audio::restore(&mut store);
+    drop(store);
+    let _ = app.emit("playback-changed", &details);
+    let context = details
+        .error
+        .as_deref()
+        .unwrap_or("Se perdió la conexión con la ruta de chat");
+    match result {
+        Ok(()) => {
+            emit_error(
+                app,
+                format!("{context}. Se restauró el micrófono de Windows."),
+            );
+            true
+        }
+        Err(error) => {
+            emit_error(app, format!("{context}. {error:#}"));
+            false
+        }
+    }
+}
+
+pub fn recover_chat_default(app: &AppHandle, state: &AppState) {
+    let store = state.settings.lock();
+    if !store.data.settings.manage_default_input || store.data.default_input_restore.is_some() {
+        return;
+    }
+    drop(store);
+    if let Ok(devices) = AudioEngineFacade::devices() {
+        sync_default_input(app, state, Some(&devices));
+    }
 }
 
 #[tauri::command]
@@ -520,6 +598,53 @@ pub fn set_start_minimized(state: State<AppState>, enabled: bool) -> CommandResu
 }
 
 #[tauri::command]
+pub fn set_media_preferences(
+    app: AppHandle,
+    state: State<AppState>,
+    extra_audio_formats: Option<bool>,
+    normalize_audio: Option<bool>,
+) -> CommandResult<AppSettings> {
+    command((|| {
+        let (settings, library) = {
+            let mut store = state.settings.lock();
+            let previous = store.data.settings.clone();
+            if let Some(extra) = extra_audio_formats {
+                store.data.settings.extra_audio_formats = extra;
+            }
+            if let Some(normalize) = normalize_audio {
+                store.data.settings.normalize_audio = normalize;
+            }
+            if let Err(error) = store.save() {
+                store.data.settings = previous;
+                return Err(error);
+            }
+            let library = extra_audio_formats
+                .map(|_| state.library.scan(&mut store))
+                .transpose()?;
+            (store.data.settings.clone(), library)
+        };
+        state.loudness.set_enabled(settings.normalize_audio);
+        if let Some(library) = library {
+            shortcuts::register_all(&app)?;
+            app.emit("library-changed", library)?;
+        }
+        Ok(settings)
+    })())
+}
+
+#[tauri::command]
+pub fn set_sound_trim(
+    app: AppHandle,
+    state: State<AppState>,
+    sound_id: String,
+    trim: Option<SoundTrim>,
+) -> CommandResult<LibrarySnapshot> {
+    mutate_library(&app, &state, |library, store| {
+        library.set_trim(store, &sound_id, trim)
+    })
+}
+
+#[tauri::command]
 pub fn trash_sound(
     app: AppHandle,
     state: State<AppState>,
@@ -576,10 +701,13 @@ where
 pub fn dispatch_shortcut(app: &AppHandle, target: &str) -> Result<()> {
     let state = app.state::<AppState>();
     if let Some(id) = target.strip_prefix("sound:") {
-        let mut queue = state.playback_queue.lock();
-        let playback = playback::play(app, &state, id)?;
-        queue.record_selection(id);
-        app.emit("playback-changed", playback)?;
+        crate::perf_log::measure_shortcut(|| {
+            let mut queue = state.playback_queue.lock();
+            let playback = playback::play(app, &state, id)?;
+            queue.record_selection(id);
+            app.emit("playback-changed", playback)?;
+            Ok::<_, anyhow::Error>(())
+        })?;
         return Ok(());
     }
     match target.strip_prefix("action:") {
@@ -623,39 +751,105 @@ impl AudioEngineFacade {
     }
 }
 
-fn sync_default_input(app: &AppHandle, state: &AppState, devices: &AudioDevices) {
+fn sync_default_input(app: &AppHandle, state: &AppState, devices: Option<&AudioDevices>) {
     let result = {
         let mut store = state.settings.lock();
-        if state.audio.has_virtual_output() {
-            if store.data.settings.audio.input_device.is_none()
-                && let Some(input) = devices
-                    .inputs
-                    .iter()
-                    .find(|device| device.is_default && !device.is_virtual)
-                    .or_else(|| devices.inputs.iter().find(|device| !device.is_virtual))
-            {
-                // Pin the physical microphone before CABLE becomes the Windows
-                // default. This prevents the next launch from capturing its own
-                // virtual endpoint after an unclean shutdown.
-                store.data.settings.audio.input_device = Some(input.id.clone());
-            }
-            match devices.chat_input_for_default() {
-                Some(endpoint) => default_audio::activate(&mut store, endpoint),
-                None => {
-                    let _ = default_audio::restore(&mut store);
-                    Err(anyhow::anyhow!(
-                        "No se encontró CABLE Output para seleccionarlo como entrada predeterminada"
-                    ))
+        apply_default_input(
+            &mut store,
+            state.audio.has_virtual_output(),
+            devices,
+            |store, endpoint| {
+                #[cfg(windows)]
+                let session = state
+                    .guardian
+                    .arm()
+                    .map_err(|error| eprintln!("{error:#}"))
+                    .ok();
+                #[cfg(not(windows))]
+                let session = None;
+                default_audio::activate(store, endpoint, session)?;
+                if let Err(error) = default_audio::verify_activation(endpoint) {
+                    eprintln!("Windows no confirmó la entrada predeterminada: {error:#}");
+                    emit_error(
+                        app,
+                        "Windows no aplicó el cambio de micrófono. Elegí CABLE Output en Discord o revisá la configuración de sonido.",
+                    );
                 }
-            }
-        } else {
-            default_audio::restore(&mut store)
-        }
+                Ok(())
+            },
+            default_audio::restore,
+        )
     };
     if let Err(error) = result {
         emit_error(
             app,
             format!("No se pudo cambiar automáticamente la entrada de Windows: {error:#}"),
         );
+    }
+}
+
+fn apply_default_input(
+    store: &mut SettingsStore,
+    virtual_output: bool,
+    devices: Option<&AudioDevices>,
+    activate: impl FnOnce(&mut SettingsStore, &str) -> Result<()>,
+    restore: impl FnOnce(&mut SettingsStore) -> Result<()>,
+) -> Result<()> {
+    if !virtual_output || !store.data.settings.manage_default_input {
+        return restore(store);
+    }
+    if let Some(devices) = devices {
+        if store.data.settings.audio.input_device.is_none()
+            && let Some(input) = devices
+                .inputs
+                .iter()
+                .find(|device| device.is_default && !device.is_virtual)
+                .or_else(|| devices.inputs.iter().find(|device| !device.is_virtual))
+        {
+            // Pin the physical microphone before CABLE becomes the Windows
+            // default. This prevents the next launch from capturing its own
+            // virtual endpoint after an unclean shutdown.
+            store.data.settings.audio.input_device = Some(input.id.clone());
+        }
+        match devices.chat_input_for_default() {
+            Some(endpoint) => activate(store, endpoint),
+            None => {
+                let _ = restore(store);
+                Err(anyhow::anyhow!(
+                    "No se encontró CABLE Output para seleccionarlo como entrada predeterminada"
+                ))
+            }
+        }
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manual_input_restores_pending_default_without_activating_the_cable() {
+        let scratch = tempfile::tempdir().unwrap();
+        let mut store = SettingsStore::load(scratch.path()).unwrap();
+        assert!(store.data.settings.manage_default_input);
+        store.data.settings.manage_default_input = false;
+        let mut restored = false;
+        apply_default_input(
+            &mut store,
+            true,
+            Some(&AudioDevices::default()),
+            |_, _| panic!("manual input must not activate the cable"),
+            |_| {
+                restored = true;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(restored);
+        store.save().unwrap();
+        let saved = SettingsStore::load(scratch.path()).unwrap();
+        assert!(!saved.data.settings.manage_default_input);
     }
 }

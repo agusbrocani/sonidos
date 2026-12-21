@@ -10,7 +10,7 @@ interface Props {
   onClose: () => void;
   onRefresh: () => Promise<void>;
   onInstallCable: () => Promise<AudioDevices | undefined>;
-  onSaveAudio: (audio: AudioSettings) => Promise<boolean>;
+  onSaveAudio: (audio: AudioSettings, manageDefaultInput: boolean) => Promise<boolean>;
   onOpenCableDownload: () => void;
 }
 
@@ -21,6 +21,7 @@ export function SettingsPanel({
   const [localDevice, setLocalDevice] = useState(settings.audio.localOutputDevice ?? "");
   const [inputDevice, setInputDevice] = useState(settings.audio.inputDevice ?? "");
   const [virtualDevice, setVirtualDevice] = useState<string>();
+  const [manageDefaultInput, setManageDefaultInput] = useState(settings.manageDefaultInput ?? true);
   const [busy, setBusy] = useState(false);
   const [installing, setInstalling] = useState(false);
   const [message, setMessage] = useState("");
@@ -78,7 +79,7 @@ export function SettingsPanel({
         outputMode: toChat ? requestedMode ?? (chatActive ? playback.outputMode : "todos") : "soloYo",
         localVolume: playback.localVolume,
         transmitVolume: playback.transmitVolume,
-      });
+      }, manageDefaultInput);
       if (saved) {
         setMessage(toChat ? "Salida de chat guardada." : "Escucha local guardada.");
         if (!toChat) setVirtualDevice(undefined);
@@ -135,10 +136,17 @@ export function SettingsPanel({
                 <summary>Salida de chat avanzada</summary>
                 <DeviceSelect label="Dispositivo de chat" value={virtualDevice ?? chosenCable} devices={cables} onChange={setVirtualDevice} placeholder={devices.recommendedVirtualOutput ? "Automático" : "Elegí un dispositivo"} />
               </details>
+              <label className="audio-default-input">
+                <input type="checkbox" checked={manageDefaultInput} disabled={busy || installing}
+                  onChange={(event) => setManageDefaultInput(event.target.checked)} />
+                Cambiar automáticamente el micrófono predeterminado de Windows
+              </label>
               {!hasMic && <p role="status">Elegí un micrófono físico disponible para activar el chat.</p>}
               {cable && (
                 <div className="chat-instructions">
-                  {isVbCable
+                  {isVbCable && !manageDefaultInput
+                    ? <p>En Discord, elegí <strong>CABLE Output</strong> como micrófono.</p>
+                    : isVbCable
                     ? <p>En Discord → Voz y video, dejá <strong>Micrófono</strong> y <strong>Altavoces</strong> en <strong>Predeterminado de Windows</strong>. Sonidos selecciona temporalmente <strong>CABLE Output</strong> como entrada y restaura tu micrófono al salir.</p>
                     : <p>En Discord → Voz y video, elegí como entrada el extremo de grabación de este cable.</p>}
                   <p>Tu micrófono físico se elige acá. En <strong>Solo yo</strong>, Discord recibe tu voz y el MP3 queda en tu escucha local. En <strong>Todos</strong>, el MP3 también va al chat.</p>

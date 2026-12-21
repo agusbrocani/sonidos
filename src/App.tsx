@@ -3,7 +3,7 @@ import { flushSync } from "react-dom";
 import { api } from "./api/tauri";
 import { Icon } from "./components/Icon";
 import { ImportAudio } from "./components/ImportAudio";
-import { ConfirmDialog, MoveDialog, NameDialog, ShortcutDialog } from "./components/LibraryDialogs";
+import { ConfirmDialog, MoveDialog, NameDialog, ShortcutDialog, TrimDialog } from "./components/LibraryDialogs";
 import { LibraryWarnings } from "./components/LibraryWarnings";
 import { Player } from "./components/Player";
 import { PreferencesPanel } from "./components/PreferencesPanel";
@@ -18,7 +18,7 @@ import { displayPath, type SoundSort } from "./libraryDisplay";
 import { defaultTableLayout, isTableLayout, type OptionalColumn } from "./tableLayout";
 import type { AppSettings, OutputMode, Sound } from "./types";
 
-type Editor = { kind: "category"; parent: string } | { kind: "rename" | "move"; sound: Sound }
+type Editor = { kind: "category"; parent: string } | { kind: "rename" | "move" | "trim"; sound: Sound }
   | { kind: "shortcut"; target: string; label: string; shortcut?: string };
 type Confirmation = { question: string; detail?: string; confirmLabel?: string; action: () => Promise<void> };
 type Theme = "dark" | "light";
@@ -222,7 +222,7 @@ export default function App() {
         onChooseRoot={chooseRoot}
         onCreate={() => setEditor({ kind: "category", parent: state.selectedCategory })}
         onOpenTrash={() => { state.run(api.trash, state.replaceTrash); setTrashOpen(true); }}
-        importControls={<ImportAudio library={data.library} selected={state.selectedCategory} trashOpen={trashOpen} />}
+        importControls={<ImportAudio library={data.library} selected={state.selectedCategory} trashOpen={trashOpen} toolUpdatesAvailable={data.toolUpdatesAvailable} />}
         width={sidebarWidth}
         maxWidth={maxSidebarWidth}
         onResize={(width) => setSidebarWidth(Math.max(minSidebarWidth, Math.min(width, maxSidebarWidth)))}
@@ -251,14 +251,15 @@ export default function App() {
         </header>
         <LibraryWarnings key={data.library.root ?? ""} warnings={data.library.warnings} />
         {!data.library.root
-          ? <div className="onboarding"><span>S</span><h2>Elegí tu biblioteca</h2><p>Sonidos refleja automáticamente las carpetas y los MP3 que ya tenés en el disco.</p><button onClick={chooseRoot}>Elegir carpeta raíz</button></div>
+          ? <div className="onboarding"><span>S</span><h2>Elegí tu biblioteca</h2><p>Sonidos refleja automáticamente las carpetas y los {data.settings.extraAudioFormats ? "archivos de audio" : "MP3"} que ya tenés en el disco.</p><button onClick={chooseRoot}>Elegir carpeta raíz</button></div>
           : <SoundTable sounds={visibleSounds} playback={data.playback} selectedId={selectedSound?.id} sort={state.sort} onSort={state.cycleSort}
-              layout={tableLayout} onLayout={setTableLayout}
+              layout={tableLayout} onLayout={setTableLayout} extraAudioFormats={data.settings.extraAudioFormats}
               onSelect={(sound) => setSelection(sound.id)}
               onPlay={(sound) => state.run(() => api.play(sound.id), state.replacePlayback)}
               onToggle={(sound) => state.run(() => api.play(sound.id, true), state.replacePlayback)}
               onRename={(sound) => setEditor({ kind: "rename", sound })}
               onMove={(sound) => setEditor({ kind: "move", sound })}
+              onTrim={(sound) => setEditor({ kind: "trim", sound })}
               onShortcut={(sound) => configureShortcut("sound:" + sound.id, sound.name, sound.shortcut ?? undefined)} onTrash={trashSound} />}
       </main>
       <Player state={data.playback} audioStatus={audioStatus} connectingAudio={connectingAudio} canPlay={count > 0}
@@ -285,8 +286,8 @@ export default function App() {
             (devices) => state.setData((current) => current && { ...current, devices }),
           )}
           onOpenCableDownload={() => { void state.run(api.openCableDownload); }}
-          onSaveAudio={async (audio) => !!await state.run(
-            () => api.configureAudio(audio),
+          onSaveAudio={async (audio, manageDefaultInput) => !!await state.run(
+            () => api.configureAudio(audio, manageDefaultInput),
             (settings) => state.setData((current) => current && { ...current, settings }),
           )}
         />
@@ -295,6 +296,7 @@ export default function App() {
         visibleColumns={tableLayout.visibleOptional ?? []} onColumnVisibility={setColumnVisibility}
         onClose={() => setPanel(undefined)}
         onStartMinimized={(enabled) => run(() => api.setStartMinimized(enabled), replaceSettings)}
+        onMediaPreference={(preference, enabled) => run(() => api.setMediaPreferences({ [preference]: enabled }), replaceSettings)}
         onShortcutsEnabled={(enabled) => run(() => api.setShortcutsEnabled(enabled), replaceSettings)}
         onEditShortcut={(action, label, shortcut) => configureShortcut("action:" + action, label, shortcut)} />}
       <TrashPanel open={trashOpen} entries={data.trash} onClose={() => setTrashOpen(false)}
@@ -310,6 +312,8 @@ export default function App() {
         onClose={closeEditor} onSave={async (name) => state.replaceLibrary(await api.renameSound(editor.sound.id, name))} />}
       {editor?.kind === "move" && <MoveDialog sound={editor.sound} categories={data.library.categories}
         onClose={closeEditor} onSave={async (path) => state.replaceLibrary(await api.moveSound(editor.sound.id, path))} />}
+      {editor?.kind === "trim" && <TrimDialog sound={editor.sound} onClose={closeEditor}
+        onSave={async (trim) => state.replaceLibrary(await api.setSoundTrim(editor.sound.id, trim))} />}
       {editor?.kind === "shortcut" && <ShortcutDialog label={editor.label} shortcut={editor.shortcut} onClose={closeEditor}
         onSave={async (shortcut) => {
           replaceSettings(await api.setShortcut(editor.target, shortcut));

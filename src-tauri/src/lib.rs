@@ -1,19 +1,27 @@
 mod audio;
+#[cfg(windows)]
+mod audio_guardian;
 mod cable_setup;
 mod commands;
 mod default_audio;
 mod explorer;
+mod file_move;
 #[cfg(windows)]
 mod import_audio;
 mod library;
+mod loudness;
 #[cfg(windows)]
 mod maintenance;
 mod models;
+mod perf_log;
 mod playback;
 mod settings;
 mod shortcuts;
 mod trash;
 mod watcher;
+
+#[cfg(test)]
+mod performance_tests;
 
 use audio::AudioEngine;
 use library::LibraryManager;
@@ -33,12 +41,16 @@ use tauri::{
 pub struct AppState {
     settings: Mutex<SettingsStore>,
     library: LibraryManager,
+    loudness: loudness::Analysis,
     audio: AudioEngine,
     playback_queue: Mutex<playback::PlaybackQueue>,
     capturing_shortcut: AtomicBool,
     shortcut_bindings: ShortcutBindings,
     pressed_shortcuts: PressedShortcuts,
     watcher_generation: AtomicU64,
+    directory_order: Mutex<watcher::DirectoryOrder>,
+    #[cfg(windows)]
+    guardian: audio_guardian::Guardian,
     #[cfg(windows)]
     imports: import_audio::Imports,
 }
@@ -47,22 +59,35 @@ pub struct AppState {
 pub fn run() {
     let context = tauri::generate_context!();
     #[cfg(windows)]
-    if let Some(exit_code) = maintenance::handle_installer_args(&context.config().identifier)
+    if let Some(exit_code) = audio_guardian::handle_args(&context.config().identifier)
+        .or_else(|| maintenance::handle_installer_args(&context.config().identifier))
         .or_else(|| cable_setup::handle_installer_args(&context.config().identifier))
     {
         std::process::exit(exit_code);
     }
 
+    let performance_start = perf_log::requested();
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             show_window(app);
         }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(shortcuts::plugin())
-        .setup(|app| {
+        .setup(move |app| {
             let data_dir = app.path().app_local_data_dir()?;
-            let store = SettingsStore::load(&data_dir)?;
+            let store = {
+                let _lock = settings::SettingsLock::acquire()?;
+                let mut store = SettingsStore::load(&data_dir)?;
+                if let Err(error) = default_audio::restore(&mut store) {
+                    eprintln!("No se pudo recuperar el micrófono al iniciar: {error:#}");
+                }
+                store
+            };
+            if let Some(started) = performance_start {
+                perf_log::start(&data_dir, started);
+            }
             let start_minimized = store.data.settings.start_minimized;
+            let normalize_audio = store.data.settings.normalize_audio;
             let audio = AudioEngine::new(&store.data.settings.audio);
             if let Some(warning) = store.recovery_warning.as_deref() {
                 commands::emit_error(app.handle(), warning);
@@ -70,12 +95,16 @@ pub fn run() {
             app.manage(AppState {
                 settings: Mutex::new(store),
                 library: LibraryManager::default(),
+                loudness: loudness::Analysis::new(normalize_audio),
                 audio,
                 playback_queue: Mutex::default(),
                 capturing_shortcut: AtomicBool::new(false),
                 shortcut_bindings: Mutex::new(HashMap::new()),
                 pressed_shortcuts: Mutex::new(HashSet::new()),
                 watcher_generation: AtomicU64::new(0),
+                directory_order: Mutex::default(),
+                #[cfg(windows)]
+                guardian: audio_guardian::Guardian::default(),
                 #[cfg(windows)]
                 imports: import_audio::Imports::default(),
             });
@@ -83,6 +112,7 @@ pub fn run() {
             import_audio::recover_on_startup(app.handle().clone());
             build_tray(app)?;
             playback::monitor(app.handle().clone())?;
+            loudness::monitor(app.handle().clone())?;
             if let Some(window) = app.get_webview_window("main") {
                 if start_minimized {
                     #[cfg(windows)]
@@ -108,6 +138,7 @@ pub fn run() {
             commands::set_library_root,
             commands::rescan_library,
             commands::library_snapshot,
+            commands::set_library_explorer_order,
             commands::create_category,
             commands::rename_category,
             commands::delete_category,
@@ -133,6 +164,8 @@ pub fn run() {
             commands::set_shortcut_capture,
             commands::set_shortcuts_enabled,
             commands::set_start_minimized,
+            commands::set_media_preferences,
+            commands::set_sound_trim,
             commands::trash_sound,
             commands::restore_trash,
             commands::empty_trash,
@@ -141,6 +174,8 @@ pub fn run() {
             import_audio::start_audio_import,
             #[cfg(windows)]
             import_audio::cancel_audio_import,
+            #[cfg(windows)]
+            import_audio::refresh_import_tools,
         ]);
     let app = builder
         .build(context)
@@ -153,7 +188,12 @@ pub fn run() {
         {
             #[cfg(windows)]
             state.imports.shutdown();
-            let _ = default_audio::restore(&mut state.settings.lock());
+            let mut store = state.settings.lock();
+            let _ = store.flush_plays(true);
+            let _ = default_audio::restore(&mut store);
+        }
+        if matches!(event, tauri::RunEvent::Exit) {
+            perf_log::flush();
         }
         if let tauri::RunEvent::WindowEvent {
             label,
@@ -171,8 +211,15 @@ pub fn run() {
 fn build_tray(app: &tauri::App) -> tauri::Result<()> {
     let show = MenuItem::with_id(app, "show", "Mostrar Sonidos", true, None::<&str>)?;
     let stop = MenuItem::with_id(app, "stop", "Detener reproducción", true, None::<&str>)?;
+    let microphone = MenuItem::with_id(
+        app,
+        "restore-microphone",
+        "Restaurar micrófono de Windows",
+        cfg!(windows),
+        None::<&str>,
+    )?;
     let quit = MenuItem::with_id(app, "quit", "Salir", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&show, &stop, &quit])?;
+    let menu = Menu::with_items(app, &[&show, &stop, &microphone, &quit])?;
     let mut tray = TrayIconBuilder::new()
         .menu(&menu)
         .show_menu_on_left_click(false)
@@ -184,6 +231,17 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
         "show" => show_window(app),
         "stop" => {
             let _ = commands::stop_playback(app.clone(), app.state::<AppState>());
+        }
+        "restore-microphone" => {
+            let app = app.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                if let Err(error) = commands::restore_windows_microphone(&app) {
+                    commands::emit_error(
+                        &app,
+                        format!("No se pudo restaurar el micrófono: {error:#}"),
+                    );
+                }
+            });
         }
         "quit" => app.exit(0),
         _ => {}

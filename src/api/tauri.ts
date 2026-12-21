@@ -11,6 +11,7 @@ import type {
   OutputChange,
   OutputMode,
   PlaybackState,
+  SoundTrim,
   TrashEntry,
 } from "../types";
 
@@ -26,6 +27,7 @@ export const api = {
   importAudio: (url: string, root: string, category: string, onProgress: (value: ImportProgress) => void) =>
     invoke<ImportOutcome>("start_audio_import", { url, root, category, progress: new Channel(onProgress) }),
   cancelImport: () => invoke<void>("cancel_audio_import"),
+  refreshImportTools: () => invoke<void>("refresh_import_tools"),
   chooseRoot: async () => {
     const selected = await open({ directory: true, multiple: false, title: "Elegí la carpeta de sonidos" });
     return typeof selected === "string" ? invoke<LibrarySnapshot>("set_library_root", { path: selected }) : null;
@@ -33,6 +35,7 @@ export const api = {
   rescan: () => invoke<LibrarySnapshot>("rescan_library"),
   librarySnapshot: (afterRevision: number) =>
     invoke<LibrarySnapshot | null>("library_snapshot", { afterRevision }),
+  setLibraryExplorerOrder: (enabled: boolean) => invoke<void>("set_library_explorer_order", { enabled }),
   createCategory: (parent: string, name: string) =>
     invoke<LibrarySnapshot>("create_category", { parent, name }),
   renameCategory: (path: string, name: string) =>
@@ -57,7 +60,8 @@ export const api = {
     invoke<PlaybackState>("set_volumes", { localVolume, transmitVolume, persist }),
   devices: () => invoke<AudioDevices>("list_audio_devices"),
   installCable: () => invoke<AudioDevices>("install_vb_cable"),
-  configureAudio: (audio: AudioSettings) => invoke<AppSettings>("configure_audio", { audio }),
+  configureAudio: (audio: AudioSettings, manageDefaultInput: boolean) =>
+    invoke<AppSettings>("configure_audio", { audio, manageDefaultInput }),
   openCableDownload: () => invoke<void>("open_vb_cable_download"),
   setShortcut: (target: string, accelerator?: string) =>
     invoke<AppSettings>("set_shortcut", { target, accelerator: accelerator || null }),
@@ -65,6 +69,10 @@ export const api = {
   setShortcutsEnabled: (enabled: boolean) =>
     invoke<AppSettings>("set_shortcuts_enabled", { enabled }),
   setStartMinimized: (enabled: boolean) => invoke<AppSettings>("set_start_minimized", { enabled }),
+  setMediaPreferences: (prefs: Pick<AppSettings, "extraAudioFormats" | "normalizeAudio">) =>
+    invoke<AppSettings>("set_media_preferences", prefs),
+  setSoundTrim: (soundId: string, trim: SoundTrim | null) =>
+    invoke<LibrarySnapshot>("set_sound_trim", { soundId, trim }),
   trashSound: (soundId: string) => invoke<LibrarySnapshot>("trash_sound", { soundId }),
   restoreTrash: (entryId: string) => invoke<LibrarySnapshot>("restore_trash", { entryId }),
   emptyTrash: () => invoke<EmptyTrashResult>("empty_trash"),
@@ -77,6 +85,7 @@ export async function listenForBackend(
   onError: (message: string) => void,
   onShuffle: (enabled: boolean) => void,
   onConfigureAudio: () => void,
+  onAudioSettings: (audio: AudioSettings) => void,
 ): Promise<UnlistenFn> {
   const unlisteners = await Promise.all([
     listen<LibrarySnapshot>("library-changed", (event) => onLibrary(event.payload)),
@@ -84,6 +93,7 @@ export async function listenForBackend(
     listen<string>("backend-error", (event) => onError(event.payload)),
     listen<boolean>("shuffle-changed", (event) => onShuffle(event.payload)),
     listen("configure-audio-requested", onConfigureAudio),
+    listen<AudioSettings>("audio-settings-changed", (event) => onAudioSettings(event.payload)),
   ]);
   return () => unlisteners.forEach((unlisten) => unlisten());
 }

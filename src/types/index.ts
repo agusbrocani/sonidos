@@ -13,7 +13,11 @@ export interface Sound {
   modifiedMs: number;
   addedAtMs: number | null;
   playCount: number;
+  trim?: SoundTrim;
+  sourceDurationMs?: number;
 }
+
+export interface SoundTrim { startMs: number; endMs: number; }
 
 export interface Category {
   name: string;
@@ -54,6 +58,9 @@ export interface AudioSettings {
 }
 
 export interface AppSettings {
+  manageDefaultInput?: boolean;
+  extraAudioFormats?: boolean;
+  normalizeAudio?: boolean;
   root?: string;
   audio: AudioSettings;
   shortcutsEnabled: boolean;
@@ -97,6 +104,7 @@ export interface BootstrapData {
   repeatCurrent: boolean;
   devices: AudioDevices;
   trash: TrashEntry[];
+  toolUpdatesAvailable?: boolean;
 }
 
 export interface EmptyTrashResult {

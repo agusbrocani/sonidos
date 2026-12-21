@@ -281,9 +281,30 @@ pub fn play(app: &AppHandle, state: &AppState, id: &str) -> Result<PlaybackState
         .context("El sonido ya no existe en la biblioteca")?;
     let path = state.library.sound_path(id)?;
     let settings = &store.data.settings.audio;
-    let playback = state
-        .audio
-        .play(sound.id, sound.name, path, sound.duration_ms, settings, 0)?;
+    let gain = if store.data.settings.normalize_audio {
+        crate::loudness::gain(
+            store
+                .data
+                .sounds
+                .iter()
+                .find(|record| record.id == id)
+                .and_then(|record| record.loudness),
+        )
+    } else {
+        1.0
+    };
+    let playback = state.audio.play(
+        crate::audio::CurrentTrack {
+            id: sound.id,
+            title: sound.name,
+            path,
+            duration_ms: sound.duration_ms,
+            trim: sound.trim,
+            gain,
+        },
+        settings,
+        0,
+    )?;
     let result = state.library.record_play(&mut store, id);
     drop(store);
     if let Err(error) = result {
@@ -296,13 +317,33 @@ pub fn monitor(app: AppHandle) -> Result<()> {
     thread::Builder::new()
         .name("sonidos-playback".into())
         .spawn(move || {
+            let mut recover_chat_default = false;
             loop {
                 thread::sleep(Duration::from_millis(70));
                 let state = app.state::<AppState>();
+                if let Some(store) = state.settings.try_lock()
+                    && let Err(error) = store.flush_plays(false)
+                {
+                    crate::commands::emit_error(
+                        &app,
+                        format!("No se pudo guardar el conteo de reproducciones: {error:#}"),
+                    );
+                }
                 let Some(mut queue) = state.playback_queue.try_lock() else {
                     continue;
                 };
+                if let Some(restored) = state.audio.on_chat_stream_failure(|| {
+                    crate::commands::restore_after_chat_failure(&app, &state)
+                }) {
+                    recover_chat_default |= restored;
+                } else if recover_chat_default && state.audio.has_virtual_output() {
+                    crate::commands::recover_chat_default(&app, &state);
+                    recover_chat_default = false;
+                }
                 let Some(completion) = state.audio.completion() else {
+                    if state.audio.has_stream_error() {
+                        let _ = app.emit("playback-changed", state.audio.state());
+                    }
                     continue;
                 };
                 let continuous = state.settings.lock().data.settings.continuous_playback;

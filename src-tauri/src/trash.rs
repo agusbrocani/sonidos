@@ -1,4 +1,5 @@
 use crate::{
+    file_move::move_without_replace,
     library::{LibraryManager, is_reparse_point},
     models::{
         EmptyTrashFailure, EmptyTrashResult, LibrarySnapshot, SoundIndexRecord, TrashContents,
@@ -44,6 +45,8 @@ pub fn move_sound_to_trash(
             fingerprint: record.fingerprint,
             shortcut: record.shortcut,
             stats: record.stats,
+            trim: record.trim,
+            loudness: record.loudness,
         },
     )
 }
@@ -171,6 +174,8 @@ pub fn restore(
             fingerprint,
             shortcut,
             stats,
+            trim,
+            loudness,
         } => {
             store.data.sounds.push(SoundIndexRecord {
                 id: sound_id,
@@ -178,6 +183,8 @@ pub fn restore(
                 fingerprint,
                 shortcut,
                 stats,
+                trim,
+                loudness,
             });
         }
     }
@@ -240,36 +247,6 @@ fn move_into_trash(source: &Path, target: &Path, is_category: bool) -> Result<()
         return Err(error).context("No se pudo mover a la papelera de Sonidos");
     }
     Ok(())
-}
-
-#[cfg(windows)]
-fn move_without_replace(source: &Path, target: &Path) -> std::io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
-
-    let source = source
-        .as_os_str()
-        .encode_wide()
-        .chain([0])
-        .collect::<Vec<_>>();
-    let target = target
-        .as_os_str()
-        .encode_wide()
-        .chain([0])
-        .collect::<Vec<_>>();
-    // Keep the move on the same volume and fail if the destination exists.
-    if unsafe { MoveFileExW(source.as_ptr(), target.as_ptr(), 0) } == 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-#[cfg(not(windows))]
-fn move_without_replace(source: &Path, target: &Path) -> std::io::Result<()> {
-    if target.try_exists()? {
-        return Err(std::io::ErrorKind::AlreadyExists.into());
-    }
-    fs::rename(source, target)
 }
 
 pub fn empty(store: &mut SettingsStore) -> Result<EmptyTrashResult> {
@@ -462,6 +439,8 @@ mod tests {
                 },
                 shortcut: None,
                 stats: Default::default(),
+                trim: None,
+                loudness: None,
             },
         });
         let error = restore(&LibraryManager::default(), &mut store, "entry").unwrap_err();

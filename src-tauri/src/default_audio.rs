@@ -14,6 +14,11 @@ const INPUT_ROLES: [InputRole; 3] = [
     InputRole::Communications,
 ];
 
+#[cfg(all(windows, test))]
+pub(crate) fn test_default_input_roles() -> [Option<String>; 3] {
+    INPUT_ROLES.map(|role| current_default_endpoint(role).unwrap())
+}
+
 #[cfg(windows)]
 windows::core::imp::define_interface!(
     IPolicyConfig,
@@ -49,7 +54,12 @@ pub struct IPolicyConfig_Vtbl {
 /// Temporarily makes the capture endpoint paired with VB-CABLE the Windows
 /// default. The previous defaults are persisted before Windows is changed so a
 /// later launch can recover from an unclean shutdown.
-pub fn activate(store: &mut SettingsStore, cpal_endpoint_id: &str) -> Result<()> {
+pub fn activate(
+    store: &mut SettingsStore,
+    cpal_endpoint_id: &str,
+    session: Option<uuid::Uuid>,
+) -> Result<()> {
+    let _lock = crate::settings::SettingsLock::acquire()?;
     let target = endpoint_id_from_cpal(cpal_endpoint_id).to_owned();
     if target.trim().is_empty() {
         bail!("Windows no informó el identificador de CABLE Output");
@@ -66,6 +76,7 @@ pub fn activate(store: &mut SettingsStore, cpal_endpoint_id: &str) -> Result<()>
 
     if store.data.default_input_restore.is_none() {
         let pending = DefaultInputRestore {
+            session,
             target_endpoint: target.clone(),
             console: current_default_endpoint(InputRole::Console).ok().flatten(),
             multimedia: current_default_endpoint(InputRole::Multimedia)
@@ -79,6 +90,11 @@ pub fn activate(store: &mut SettingsStore, cpal_endpoint_id: &str) -> Result<()>
         store
             .save()
             .context("No se pudo guardar el micrófono que debe restaurarse")?;
+    } else if let Some(pending) = store.data.default_input_restore.as_mut()
+        && pending.session != session
+    {
+        pending.session = session;
+        store.save()?;
     }
 
     let mut failures = Vec::new();
@@ -151,7 +167,30 @@ fn endpoint_id_from_cpal(id: &str) -> &str {
 }
 
 fn same_endpoint(left: &str, right: &str) -> bool {
-    left.eq_ignore_ascii_case(right)
+    endpoint_id_from_cpal(left).eq_ignore_ascii_case(endpoint_id_from_cpal(right))
+}
+
+pub fn verify_activation(target: &str) -> Result<()> {
+    check_input_roles(target, current_default_endpoint)
+}
+
+fn check_input_roles(
+    target: &str,
+    current: impl Fn(InputRole) -> Result<Option<String>>,
+) -> Result<()> {
+    let mut failures = Vec::new();
+    for role in INPUT_ROLES {
+        match current(role) {
+            Ok(Some(id)) if same_endpoint(&id, target) => {}
+            Ok(Some(id)) => failures.push(format!("{}: {id}", role.label())),
+            Ok(None) => failures.push(format!("{}: sin entrada predeterminada", role.label())),
+            Err(error) => failures.push(format!("{}: {error:#}", role.label())),
+        }
+    }
+    if !failures.is_empty() {
+        bail!("Entrada esperada {target}. {}", failures.join("; "));
+    }
+    Ok(())
 }
 
 fn should_restore(current: &str, target: &str) -> bool {
@@ -322,6 +361,22 @@ mod tests {
         assert!(!should_restore("{0.0.1}.headset", cable));
     }
 
+    #[test]
+    fn verifies_all_roles_with_cpal_and_native_ids() {
+        let cable = "wasapi:{0.0.1}.Cable";
+        assert!(check_input_roles(cable, |_| Ok(Some("{0.0.1}.CABLE".into()))).is_ok());
+        let error = check_input_roles(cable, |role| match role {
+            InputRole::Communications => Ok(Some("{0.0.1}.headset".into())),
+            InputRole::Multimedia => Ok(None),
+            InputRole::Console => Ok(Some("wasapi:{0.0.1}.cable".into())),
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("comunicaciones: {0.0.1}.headset"));
+        assert!(error.contains("multimedia: sin entrada predeterminada"));
+        assert!(!error.contains("uso general"));
+    }
+
     #[cfg(windows)]
     #[test]
     #[ignore = "temporarily changes and restores the real Windows default input"]
@@ -335,7 +390,7 @@ mod tests {
         let temporary = tempfile::tempdir().unwrap();
         let mut store = SettingsStore::load(temporary.path()).unwrap();
 
-        let activated = activate(&mut store, &cable);
+        let activated = activate(&mut store, &cable, None);
         let during = INPUT_ROLES.map(|role| current_default_endpoint(role).unwrap());
         let restored = restore(&mut store);
         let after = INPUT_ROLES.map(|role| current_default_endpoint(role).unwrap());

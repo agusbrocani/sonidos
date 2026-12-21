@@ -45,7 +45,17 @@ function Remove-OldInstallers([datetime] $started) {
         foreach ($file in $generated) {
             $checksum = "$($file.FullName).sha256"
             Assert-BuildPath $checksum
-            $hash = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            $stream = [IO.File]::OpenRead($file.FullName)
+            try {
+                $sha256 = [Security.Cryptography.SHA256]::Create()
+                try {
+                    $hash = [BitConverter]::ToString($sha256.ComputeHash($stream)).Replace('-', '').ToLowerInvariant()
+                } finally {
+                    $sha256.Dispose()
+                }
+            } finally {
+                $stream.Dispose()
+            }
             [IO.File]::WriteAllText($checksum, "$hash  $($file.Name)`n", [Text.Encoding]::ASCII)
         }
         $packaged = $true
@@ -80,7 +90,7 @@ function Remove-OldWebViewInstallers {
     }
 }
 
-if ($command -notin @('dev', 'build', 'bundle', 'rust-test')) {
+if ($command -notin @('dev', 'build', 'bundle', 'rust-test', 'rust-clippy')) {
     & node $tauri @args
     exit $LASTEXITCODE
 }
@@ -102,9 +112,10 @@ try {
     $env:CARGO_TARGET_DIR = $target
     $env:CARGO_BUILD_BUILD_DIR = $intermediates
     $started = [datetime]::UtcNow
-    if ($command -eq 'rust-test') {
-        $testArguments = @($args | Select-Object -Skip 1)
-        & cargo test --manifest-path $manifest --locked @testArguments
+    if ($command -in @('rust-test', 'rust-clippy')) {
+        $cargoCommand = $command.Substring('rust-'.Length)
+        $cargoArguments = @($args | Select-Object -Skip 1)
+        & cargo $cargoCommand --manifest-path $manifest --locked @cargoArguments
     } else {
         & node $tauri @args
     }

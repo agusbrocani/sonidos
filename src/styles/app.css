@@ -127,6 +127,7 @@ button:disabled { opacity: .5; cursor: default; }
 .search-clear { width: 22px; height: 22px; border-radius: 5px; }
 .search-clear:hover { background: var(--hover); }
 .sound-table-wrap { flex: 1; overflow: auto; padding: 0 20px 20px; }
+.sound-table-wrap[data-virtual] { overflow-anchor: none; }
 .sound-table { width: 100%; table-layout: fixed; border-collapse: separate; border-spacing: 0; font-size: 12px; }
 .sound-table thead { position: sticky; top: 0; z-index: 1; }
 .sound-table th { padding: 9px 11px; text-align: left; color: var(--muted); font-size: 10px; text-transform: uppercase; letter-spacing: .7px; border-bottom: 1px solid var(--line); position: relative; background: var(--background); cursor: grab; touch-action: none; user-select: none; }
@@ -145,6 +146,8 @@ button:disabled { opacity: .5; cursor: default; }
 .sound-table tbody tr:hover, .sound-table tbody tr.playing { background: var(--panel-2); }
 .sound-table tbody tr.selected { background: var(--accent-bg); }
 .sound-table tbody tr.playing { box-shadow: inset 3px 0 var(--accent); }
+.sound-table tbody .table-spacer { pointer-events: none; }
+.sound-table tbody .table-spacer > td { padding: 0; border: 0; }
 .sound-table :is(td, th)[data-column="play"], .sound-table :is(td, th)[data-column="actions"] { padding-inline: 4px; text-align: center; }
 .sound-table th[data-column="play"] .column-heading, .sound-table th[data-column="actions"] .column-heading { justify-content: center; }
 .sound-table td > strong { color: var(--text); display: block; font-weight: 600; }
@@ -251,6 +254,8 @@ select { color: var(--text-secondary); background: var(--field); border: 1px sol
 .chat-instructions p:first-child { margin-top: 0; }
 .audio-shortcuts { color: var(--muted); font-size: 12px; }
 .audio-shortcuts summary { cursor: pointer; }
+.audio-default-input { display: flex; align-items: center; gap: 8px; color: var(--text-secondary); font-size: 12px; }
+.audio-default-input input { flex: none; margin: 0; accent-color: var(--accent); }
 .audio-setup .setup-feedback { color: var(--success); }
 .audio-setup .setup-error { color: var(--danger); }
 .audio-panel button:disabled { opacity: .5; cursor: default; }

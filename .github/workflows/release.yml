@@ -1,0 +1,137 @@
+name: Preparar release de Sonidos
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sonidos-release-${{ github.ref }}
+
+jobs:
+  checks:
+    uses: ./.github/workflows/checks.yml
+
+  build:
+    needs: checks
+    runs-on: windows-2025
+    timeout-minutes: 35
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22.x'
+      - name: Verificar la versión
+        run: |
+          $version = (Get-Content -LiteralPath 'src-tauri/tauri.conf.json' -Raw | ConvertFrom-Json).version
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -cne "v$version") {
+            throw 'El tag debe coincidir con la versión del instalador.'
+          }
+      - run: npm ci
+      - run: rustup update stable --no-self-update
+      - name: Preparar la firma opcional
+        if: github.ref_type == 'tag'
+        env:
+          SONIDOS_PFX_BASE64: ${{ secrets.SONIDOS_PFX_BASE64 }}
+          SONIDOS_PFX_PASSWORD: ${{ secrets.SONIDOS_PFX_PASSWORD }}
+          SONIDOS_TIMESTAMP_URL: ${{ vars.SONIDOS_TIMESTAMP_URL }}
+        run: |
+          if (!$env:SONIDOS_PFX_BASE64 -and !$env:SONIDOS_PFX_PASSWORD) { return }
+          if (!$env:SONIDOS_PFX_BASE64 -or !$env:SONIDOS_PFX_PASSWORD -or !$env:SONIDOS_TIMESTAMP_URL) {
+            throw 'La firma requiere el PFX, su contraseña y la URL del servidor de sellado de tiempo.'
+          }
+          $pfx = Join-Path $env:RUNNER_TEMP 'sonidos-signing.pfx'
+          try {
+            [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:SONIDOS_PFX_BASE64))
+            $password = ConvertTo-SecureString $env:SONIDOS_PFX_PASSWORD -AsPlainText -Force
+            $certificate = @(Import-PfxCertificate -FilePath $pfx -CertStoreLocation Cert:\CurrentUser\My -Password $password |
+              Where-Object HasPrivateKey)
+            if ($certificate.Count -ne 1) { throw 'El PFX debe identificar un único certificado con clave privada.' }
+            $config = Join-Path $env:RUNNER_TEMP 'sonidos-signing.json'
+            @{bundle=@{windows=@{certificateThumbprint=$certificate[0].Thumbprint; digestAlgorithm='sha256'; timestampUrl=$env:SONIDOS_TIMESTAMP_URL}}} |
+              ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $config -Encoding utf8NoBOM
+            "SONIDOS_SIGNING_CONFIG=$config" >> $env:GITHUB_ENV
+            "SONIDOS_SIGNING_THUMBPRINT=$($certificate[0].Thumbprint)" >> $env:GITHUB_ENV
+          } finally {
+            if (Test-Path -LiteralPath $pfx) { Remove-Item -LiteralPath $pfx }
+          }
+      - name: Generar el instalador y su SHA-256
+        env:
+          RUSTUP_TOOLCHAIN: stable
+        run: |
+          $options = @()
+          if ($env:SONIDOS_SIGNING_CONFIG) { $options = @('--config', $env:SONIDOS_SIGNING_CONFIG) }
+          npm run tauri -- build --bundles nsis @options -- --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $installer = @(Get-ChildItem -LiteralPath 'src-tauri/target/release/bundle/nsis' -Filter 'Sonidos_*_x64-setup.exe' -File)
+          if ($installer.Count -ne 1 -or !(Test-Path -LiteralPath ($installer[0].FullName + '.sha256'))) {
+            throw 'Falta el instalador o su archivo de verificación.'
+          }
+          if ($env:SONIDOS_SIGNING_THUMBPRINT) {
+            $signature = Get-AuthenticodeSignature -LiteralPath $installer[0].FullName
+            if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Thumbprint -ne $env:SONIDOS_SIGNING_THUMBPRINT) {
+              throw 'Windows no pudo verificar la firma del instalador generado.'
+            }
+            'Instalador firmado con Authenticode.' >> $env:GITHUB_STEP_SUMMARY
+          } else {
+            'Instalador generado sin firma Authenticode.' >> $env:GITHUB_STEP_SUMMARY
+          }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        id: upload
+        with:
+          name: instalador-sonidos
+          path: |
+            src-tauri/target/release/bundle/nsis/Sonidos_*_x64-setup.exe
+            src-tauri/target/release/bundle/nsis/Sonidos_*_x64-setup.exe.sha256
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  attest:
+    needs: build
+    runs-on: windows-2025
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact-id }}
+          path: installer
+          merge-multiple: true
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: installer/*.exe
+
+  draft:
+    if: github.ref_type == 'tag'
+    needs: [build, attest]
+    runs-on: windows-2025
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact-id }}
+          path: installer
+          merge-multiple: true
+      - name: Crear el borrador de GitHub Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $installer = @(Get-ChildItem -LiteralPath installer -Filter 'Sonidos_*_x64-setup.exe' -File)
+          if ($installer.Count -ne 1) { throw 'Se esperaba exactamente un instalador.' }
+          $checksum = $installer[0].FullName + '.sha256'
+          $expected = (Get-FileHash -LiteralPath $installer[0].FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ((Get-Content -LiteralPath $checksum -Raw).Trim() -cne "$expected  $($installer[0].Name)") {
+            throw 'El SHA-256 del instalador descargado no coincide.'
+          }
+          gh release create $env:GITHUB_REF_NAME $installer[0].FullName $checksum --repo $env:GITHUB_REPOSITORY --verify-tag --draft --generate-notes

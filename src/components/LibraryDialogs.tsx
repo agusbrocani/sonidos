@@ -1,6 +1,6 @@
 import { useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
 import { displayPath, nameError } from "../libraryDisplay";
-import type { Category, Sound } from "../types";
+import type { Category, Sound, SoundTrim } from "../types";
 import { Modal } from "./Modal";
 
 type Save = (value: string) => Promise<void>;
@@ -108,6 +108,36 @@ export function MoveDialog({ sound, categories, onClose, onSave }: {
           {error && <FieldError>{error}</FieldError>}
         </>
       )}
+    </Editor>
+  );
+}
+
+export function TrimDialog({ sound, onClose, onSave }: {
+  sound: Sound;
+  onClose: () => void;
+  onSave: (trim: SoundTrim | null) => Promise<void>;
+}) {
+  const duration = sound.sourceDurationMs ?? sound.durationMs;
+  const [start, setStart] = useState(String((sound.trim?.startMs ?? 0) / 1000));
+  const [end, setEnd] = useState(String((sound.trim?.endMs ?? duration) / 1000));
+  const startMs = Math.round(Number(start) * 1000);
+  const endMs = Math.round(Number(end) * 1000);
+  const valid = start !== "" && end !== "" && startMs >= 0 && startMs < endMs && endMs <= duration;
+  return (
+    <Editor title="Recortar reproducción" hint={sound.name} submitLabel="Guardar recorte"
+      value={`${start}|${end}`} invalid={!valid} onClose={onClose}
+      onSave={(value) => onSave(value ? { startMs, endMs } : null)}
+      extra={sound.trim ? (save, busy) => <button type="button" className="secondary" disabled={busy}
+        onClick={() => void save("")}>Quitar recorte</button> : undefined}>
+      {(error, busy) => <>
+        <label htmlFor="trim-start">Inicio (segundos)</label>
+        <input id="trim-start" data-editor-field autoFocus readOnly={busy} type="number" step="0.001" min="0"
+          max={duration / 1000} value={start} onChange={(event) => setStart(event.target.value)} />
+        <label htmlFor="trim-end">Fin (segundos)</label>
+        <input id="trim-end" readOnly={busy} type="number" step="0.001" min="0"
+          max={duration / 1000} value={end} onChange={(event) => setEnd(event.target.value)} />
+        {error && <FieldError>{error}</FieldError>}
+      </>}
     </Editor>
   );
 }

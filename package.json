@@ -1,16 +1,20 @@
 {
   "name": "sonidos",
   "private": true,
-  "version": "0.5.6",
+  "version": "0.6.1",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
     "preview": "vite preview",
     "tauri": "\"%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\" -NoProfile -ExecutionPolicy Bypass -File scripts/desktop.ps1",
-    "check": "tsc --noEmit",
-    "test:import-url": "node --experimental-strip-types tests/importUrl.test.mjs",
-    "test:rust": "npm run tauri -- rust-test"
+    "check": "tsc --noEmit && tsc --project tsconfig.test.json",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "bench": "vitest bench --run && node -e \"console.table(require('./coverage/sonidos-benchmarks.json'))\"",
+    "test:import-url": "vitest run tests/importUrl.test.ts",
+    "test:rust": "npm run tauri -- rust-test",
+    "lint:rust": "npm run tauri -- rust-clippy"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.13.0",
@@ -20,11 +24,18 @@
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2.13.0",
+    "@testing-library/dom": "10.4.2",
+    "@testing-library/jest-dom": "8.0.0",
+    "@testing-library/react": "16.3.3",
+    "@testing-library/user-event": "14.6.15",
+    "@types/node": "22.20.8",
     "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^6.3.1",
-    "javascript-obfuscator": "5.12.0",
+    "@vitest/coverage-v8": "5.1.2",
+    "jsdom": "27.0.0",
     "typescript": "^7.0.2",
-    "vite": "^8.4.2"
+    "vite": "^8.4.2",
+    "vitest": "5.1.2"
   }
 }
