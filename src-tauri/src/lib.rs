@@ -1,4 +1,6 @@
 mod audio;
+#[cfg(windows)]
+mod audio_guardian;
 mod cable_setup;
 mod commands;
 mod default_audio;
@@ -7,6 +9,7 @@ mod file_move;
 #[cfg(windows)]
 mod import_audio;
 mod library;
+mod loudness;
 #[cfg(windows)]
 mod maintenance;
 mod models;
@@ -38,6 +41,7 @@ use tauri::{
 pub struct AppState {
     settings: Mutex<SettingsStore>,
     library: LibraryManager,
+    loudness: loudness::Analysis,
     audio: AudioEngine,
     playback_queue: Mutex<playback::PlaybackQueue>,
     capturing_shortcut: AtomicBool,
@@ -46,6 +50,8 @@ pub struct AppState {
     watcher_generation: AtomicU64,
     directory_order: Mutex<watcher::DirectoryOrder>,
     #[cfg(windows)]
+    guardian: audio_guardian::Guardian,
+    #[cfg(windows)]
     imports: import_audio::Imports,
 }
 
@@ -53,7 +59,8 @@ pub struct AppState {
 pub fn run() {
     let context = tauri::generate_context!();
     #[cfg(windows)]
-    if let Some(exit_code) = maintenance::handle_installer_args(&context.config().identifier)
+    if let Some(exit_code) = audio_guardian::handle_args(&context.config().identifier)
+        .or_else(|| maintenance::handle_installer_args(&context.config().identifier))
         .or_else(|| cable_setup::handle_installer_args(&context.config().identifier))
     {
         std::process::exit(exit_code);
@@ -68,11 +75,19 @@ pub fn run() {
         .plugin(shortcuts::plugin())
         .setup(move |app| {
             let data_dir = app.path().app_local_data_dir()?;
-            let store = SettingsStore::load(&data_dir)?;
+            let store = {
+                let _lock = settings::SettingsLock::acquire()?;
+                let mut store = SettingsStore::load(&data_dir)?;
+                if let Err(error) = default_audio::restore(&mut store) {
+                    eprintln!("No se pudo recuperar el micrófono al iniciar: {error:#}");
+                }
+                store
+            };
             if let Some(started) = performance_start {
                 perf_log::start(&data_dir, started);
             }
             let start_minimized = store.data.settings.start_minimized;
+            let normalize_audio = store.data.settings.normalize_audio;
             let audio = AudioEngine::new(&store.data.settings.audio);
             if let Some(warning) = store.recovery_warning.as_deref() {
                 commands::emit_error(app.handle(), warning);
@@ -80,6 +95,7 @@ pub fn run() {
             app.manage(AppState {
                 settings: Mutex::new(store),
                 library: LibraryManager::default(),
+                loudness: loudness::Analysis::new(normalize_audio),
                 audio,
                 playback_queue: Mutex::default(),
                 capturing_shortcut: AtomicBool::new(false),
@@ -88,12 +104,15 @@ pub fn run() {
                 watcher_generation: AtomicU64::new(0),
                 directory_order: Mutex::default(),
                 #[cfg(windows)]
+                guardian: audio_guardian::Guardian::default(),
+                #[cfg(windows)]
                 imports: import_audio::Imports::default(),
             });
             #[cfg(windows)]
             import_audio::recover_on_startup(app.handle().clone());
             build_tray(app)?;
             playback::monitor(app.handle().clone())?;
+            loudness::monitor(app.handle().clone())?;
             if let Some(window) = app.get_webview_window("main") {
                 if start_minimized {
                     #[cfg(windows)]
@@ -145,6 +164,8 @@ pub fn run() {
             commands::set_shortcut_capture,
             commands::set_shortcuts_enabled,
             commands::set_start_minimized,
+            commands::set_media_preferences,
+            commands::set_sound_trim,
             commands::trash_sound,
             commands::restore_trash,
             commands::empty_trash,
@@ -153,6 +174,8 @@ pub fn run() {
             import_audio::start_audio_import,
             #[cfg(windows)]
             import_audio::cancel_audio_import,
+            #[cfg(windows)]
+            import_audio::refresh_import_tools,
         ]);
     let app = builder
         .build(context)
@@ -165,7 +188,9 @@ pub fn run() {
         {
             #[cfg(windows)]
             state.imports.shutdown();
-            let _ = default_audio::restore(&mut state.settings.lock());
+            let mut store = state.settings.lock();
+            let _ = store.flush_plays(true);
+            let _ = default_audio::restore(&mut store);
         }
         if matches!(event, tauri::RunEvent::Exit) {
             perf_log::flush();

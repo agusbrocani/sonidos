@@ -45,6 +45,8 @@ pub fn move_sound_to_trash(
             fingerprint: record.fingerprint,
             shortcut: record.shortcut,
             stats: record.stats,
+            trim: record.trim,
+            loudness: record.loudness,
         },
     )
 }
@@ -172,6 +174,8 @@ pub fn restore(
             fingerprint,
             shortcut,
             stats,
+            trim,
+            loudness,
         } => {
             store.data.sounds.push(SoundIndexRecord {
                 id: sound_id,
@@ -179,6 +183,8 @@ pub fn restore(
                 fingerprint,
                 shortcut,
                 stats,
+                trim,
+                loudness,
             });
         }
     }
@@ -433,6 +439,8 @@ mod tests {
                 },
                 shortcut: None,
                 stats: Default::default(),
+                trim: None,
+                loudness: None,
             },
         });
         let error = restore(&LibraryManager::default(), &mut store, "entry").unwrap_err();

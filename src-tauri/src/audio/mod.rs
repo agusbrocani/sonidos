@@ -1,5 +1,5 @@
 use crate::models::{
-    AudioDevice, AudioDevices, AudioSettings, OutputMode, PlaybackState, PlaybackStatus,
+    AudioDevice, AudioDevices, AudioSettings, OutputMode, PlaybackState, PlaybackStatus, SoundTrim,
 };
 use crate::perf_log;
 use anyhow::{Context, Result, bail};
@@ -7,17 +7,20 @@ use cpal::{
     ErrorKind, FromSample, Sample, SampleFormat, SizedSample, Stream, StreamConfig,
     traits::{DeviceTrait, HostTrait, StreamTrait},
 };
+use crossbeam_queue::ArrayQueue;
 use parking_lot::Mutex;
 
 mod limiter;
+mod resample;
 use limiter::Limiter;
+use resample::TrackResampler;
 use std::{
     collections::VecDeque,
     fs::File,
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -25,7 +28,7 @@ use std::{
 use symphonia::core::{
     codecs::audio::AudioDecoderOptions,
     errors::Error as SymphoniaError,
-    formats::{FormatOptions, SeekMode, SeekTo, TrackType, probe::Hint},
+    formats::{FormatOptions, FormatReader, SeekMode, SeekTo, TrackType, probe::Hint},
     io::MediaSourceStream,
     meta::MetadataOptions,
     units::Time,
@@ -47,6 +50,206 @@ struct OutputRoute {
     rate: u32,
     channels: usize,
     health: Arc<StreamHealth>,
+    samples: Arc<ArrayQueue<QueuedSample>>,
+}
+
+#[derive(Clone, Copy)]
+struct QueuedSample {
+    generation: u64,
+    value: f32,
+}
+
+struct AtomicRouting {
+    mode: AtomicU8,
+    local: AtomicU32,
+    chat: AtomicU32,
+}
+
+impl AtomicRouting {
+    fn new(settings: &AudioSettings) -> Self {
+        let routing = Self {
+            mode: AtomicU8::default(),
+            local: AtomicU32::default(),
+            chat: AtomicU32::default(),
+        };
+        routing.store(Routing::from_settings(settings));
+        routing
+    }
+
+    fn store(&self, routing: Routing) {
+        self.local
+            .store(routing.local_volume.to_bits(), Ordering::Relaxed);
+        self.chat
+            .store(routing.transmit_volume.to_bits(), Ordering::Relaxed);
+        self.mode.store(
+            match routing.mode {
+                OutputMode::SoloYo => 0,
+                OutputMode::SoloOtros => 1,
+                OutputMode::Todos => 2,
+            },
+            Ordering::Release,
+        );
+    }
+
+    fn mode(&self) -> OutputMode {
+        match self.mode.load(Ordering::Acquire) {
+            0 => OutputMode::SoloYo,
+            1 => OutputMode::SoloOtros,
+            _ => OutputMode::Todos,
+        }
+    }
+
+    fn load(&self) -> Routing {
+        Routing {
+            mode: self.mode(),
+            local_volume: f32::from_bits(self.local.load(Ordering::Relaxed)),
+            transmit_volume: f32::from_bits(self.chat.load(Ordering::Relaxed)),
+        }
+    }
+}
+
+struct Microphone {
+    samples: ArrayQueue<f32>,
+    rate: usize,
+    largest_block: AtomicUsize,
+    dropped: AtomicUsize,
+    captured: AtomicUsize,
+}
+
+const MIC_TARGET_MS: usize = 30;
+const MIC_HEADROOM_MS: usize = 90;
+const MIC_CAPACITY_MS: usize = 500;
+const MIC_MAX_ADJUST: f64 = 0.01;
+
+impl Microphone {
+    fn new(rate: u32) -> Self {
+        let rate = rate as usize;
+        Self {
+            samples: ArrayQueue::new((rate * MIC_CAPACITY_MS / 1000).max(1)),
+            rate,
+            largest_block: AtomicUsize::default(),
+            dropped: AtomicUsize::default(),
+            captured: AtomicUsize::default(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct MicCursor {
+    first: Option<f32>,
+    second: Option<f32>,
+    phase: f64,
+    ratio: f64,
+    adjustment: f64,
+    clock_skew: f64,
+    previous_capture: Option<usize>,
+    started: bool,
+    sinc: Option<resample::MicSinc>,
+}
+
+impl MicCursor {
+    fn with_rates(in_rate: usize, out_rate: u32) -> Self {
+        Self {
+            sinc: (in_rate != out_rate as usize).then(|| resample::MicSinc::new(in_rate, out_rate)),
+            ..Self::default()
+        }
+    }
+
+    fn prepare(&mut self, mic: &Microphone, output_frames: usize, nominal: f64) {
+        let output_block = (output_frames as f64 * nominal).ceil() as usize;
+        let largest = mic.largest_block.load(Ordering::Relaxed).max(output_block);
+        let capacity = mic.samples.capacity();
+        let target = (mic.rate * MIC_TARGET_MS / 1_000)
+            .max(2 * largest)
+            .min(capacity.saturating_sub(1).max(1));
+        let maximum = target.saturating_add((mic.rate * MIC_HEADROOM_MS / 1_000).max(2 * largest));
+        let mut available = mic.samples.len() + self.buffered();
+        if available > maximum {
+            self.reset();
+            for _ in 0..mic.samples.len().saturating_sub(target) {
+                if mic.samples.pop().is_some() {
+                    mic.dropped.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            available = mic.samples.len();
+        }
+        if !self.started && available >= target {
+            self.started = true;
+        }
+        // For large hardware packets, center the excursion from a missed or
+        // doubled packet around the target. Regular packets leave this bias alone.
+        let captured = mic.captured.load(Ordering::Relaxed);
+        if let Some(previous) = self.previous_capture.replace(captured) {
+            let difference = captured.wrapping_sub(previous) as f64 - output_block as f64;
+            if difference.abs() >= largest as f64 * 0.5 {
+                self.clock_skew += 0.5 * (difference.signum() - self.clock_skew);
+            }
+        }
+        let bias = if largest * 100 > mic.rate {
+            -0.45 * largest as f64 * self.clock_skew
+        } else {
+            0.0
+        };
+        let error = available as f64 - (target as f64 + output_block as f64 + bias);
+        if self.started {
+            let desired = (error / (mic.rate as f64 * 0.5)).clamp(-MIC_MAX_ADJUST, MIC_MAX_ADJUST);
+            self.adjustment += 0.25 * (desired - self.adjustment);
+        }
+        self.ratio = nominal * (1.0 + self.adjustment);
+    }
+
+    fn reset(&mut self) {
+        self.phase = 0.0;
+        self.first = None;
+        self.second = None;
+        self.started = false;
+        if let Some(filter) = self.sinc.as_mut() {
+            filter.reset();
+        }
+    }
+
+    fn next(&mut self, queue: &ArrayQueue<f32>, ratio: f64) -> Option<f32> {
+        if self.first.is_none() {
+            self.first = queue.pop();
+        }
+        if self.second.is_none() {
+            self.second = queue.pop();
+        }
+        let (first, second) = self.first.zip(self.second)?;
+        let value = first + (second - first) * self.phase as f32;
+        self.phase += ratio.max(0.01);
+        while self.phase >= 1.0 {
+            self.phase -= 1.0;
+            self.first = self.second;
+            self.second = queue.pop();
+            if self.second.is_none() {
+                break;
+            }
+        }
+        Some(value)
+    }
+
+    fn render(&mut self, queue: &ArrayQueue<f32>) -> f32 {
+        if !self.started {
+            return 0.0;
+        }
+        let frame = if let Some(filter) = self.sinc.as_mut() {
+            filter.next(queue, self.ratio)
+        } else {
+            self.next(queue, self.ratio)
+        };
+        if let Some(frame) = frame {
+            return frame;
+        }
+        self.reset();
+        0.0
+    }
+
+    fn buffered(&self) -> usize {
+        usize::from(self.first.is_some())
+            + usize::from(self.second.is_some())
+            + self.sinc.as_ref().map_or(0, resample::MicSinc::buffered)
+    }
 }
 
 const STREAM_ACTIVE: u8 = 0;
@@ -88,6 +291,10 @@ impl OutputRoute {
             rate: config.sample_rate,
             channels: config.channels as usize,
             health: Arc::new(StreamHealth::default()),
+            samples: Arc::new(ArrayQueue::new(
+                ((config.sample_rate as usize * QUEUE_MILLIS / 1000) * config.channels as usize)
+                    .max(1),
+            )),
         }
     }
 
@@ -97,44 +304,37 @@ impl OutputRoute {
 }
 
 struct AudioShared {
-    local: Mutex<VecDeque<f32>>,
-    virtual_out: Mutex<VecDeque<f32>>,
-    microphone: Mutex<VecDeque<f32>>,
     local_config: Mutex<Option<OutputRoute>>,
     virtual_config: Mutex<Option<OutputRoute>>,
-    mic_rate: AtomicU64,
-    routing: Mutex<Routing>,
+    routing: AtomicRouting,
     paused: AtomicBool,
     generation: AtomicU64,
     decoded_generation: AtomicU64,
     failed_generation: AtomicU64,
     last_stream_error: Mutex<Option<String>>,
+    stream_errors: ArrayQueue<(&'static str, ErrorKind)>,
 }
 
 impl AudioShared {
     fn new(settings: &AudioSettings) -> Self {
         Self {
-            local: Mutex::new(VecDeque::new()),
-            virtual_out: Mutex::new(VecDeque::new()),
-            microphone: Mutex::new(VecDeque::new()),
             local_config: Mutex::new(None),
             virtual_config: Mutex::new(None),
-            mic_rate: AtomicU64::new(48_000),
-            routing: Mutex::new(Routing {
-                mode: settings.output_mode.clone(),
-                local_volume: settings.local_volume,
-                transmit_volume: settings.transmit_volume,
-            }),
+            routing: AtomicRouting::new(settings),
             paused: AtomicBool::new(false),
             generation: AtomicU64::new(0),
             decoded_generation: AtomicU64::new(0),
             failed_generation: AtomicU64::new(0),
             last_stream_error: Mutex::new(None),
+            stream_errors: ArrayQueue::new(8),
         }
     }
     fn clear_sound(&self) {
-        self.local.lock().clear();
-        self.virtual_out.lock().clear();
+        for route in [&self.local_config, &self.virtual_config] {
+            if let Some(route) = route.lock().as_ref() {
+                while route.samples.pop().is_some() {}
+            }
+        }
     }
 
     fn virtual_output_active(&self) -> bool {
@@ -154,11 +354,13 @@ struct AudioStreams {
 }
 
 #[derive(Clone)]
-struct CurrentTrack {
-    id: String,
-    title: String,
-    path: PathBuf,
-    duration_ms: u64,
+pub(crate) struct CurrentTrack {
+    pub id: String,
+    pub title: String,
+    pub path: PathBuf,
+    pub duration_ms: u64,
+    pub trim: Option<SoundTrim>,
+    pub gain: f32,
 }
 
 struct Clock {
@@ -244,7 +446,7 @@ impl AudioEngine {
             && local_active
             && (settings.virtual_output_device.is_none() || self.has_virtual_output())
         {
-            *self.shared.routing.lock() = Routing::from_settings(settings);
+            self.shared.routing.store(Routing::from_settings(settings));
             return Ok(());
         }
         let host = cpal::default_host();
@@ -256,16 +458,7 @@ impl AudioEngine {
         let local_format = local_supported.sample_format();
         let local_config: StreamConfig = local_supported.into();
         let local_route = OutputRoute::new(local_config);
-        let local_stream = build_output(
-            &local_device,
-            local_config,
-            local_format,
-            self.shared.clone(),
-            false,
-            local_route.health.clone(),
-        )?;
-
-        let (virtual_stream, input_stream, virtual_route, mic_rate) =
+        let (virtual_stream, input_stream, virtual_route) =
             if let Some(virtual_id) = settings.virtual_output_device.as_deref() {
                 let virtual_device = resolve_device(&host, Some(virtual_id), false)
                     .context("El dispositivo virtual seleccionado ya no está conectado")?;
@@ -278,14 +471,6 @@ impl AudioEngine {
                 let output_format = supported.sample_format();
                 let config: StreamConfig = supported.into();
                 let route = OutputRoute::new(config);
-                let output = build_output(
-                    &virtual_device,
-                    config,
-                    output_format,
-                    self.shared.clone(),
-                    true,
-                    route.health.clone(),
-                )?;
                 let input_device = physical_device(&host, settings.input_device.as_deref(), true)
                     .context("No se encontró el micrófono seleccionado")?;
                 let input_supported = input_device
@@ -293,22 +478,47 @@ impl AudioEngine {
                     .context("El micrófono no tiene una configuración compatible")?;
                 let input_format = input_supported.sample_format();
                 let input_config: StreamConfig = input_supported.into();
+                let microphone = Arc::new(Microphone::new(input_config.sample_rate));
+                let output = build_output(
+                    &virtual_device,
+                    config,
+                    output_format,
+                    self.shared.clone(),
+                    route.health.clone(),
+                    OutputCallback::new(
+                        config,
+                        true,
+                        &route,
+                        Some(microphone.clone()),
+                        Some(route.health.clone()),
+                    ),
+                )?;
                 let input = build_input(
                     &input_device,
                     input_config,
                     input_format,
                     self.shared.clone(),
                     route.health.clone(),
+                    microphone,
                 )?;
-                (
-                    Some(output),
-                    Some(input),
-                    Some(route),
-                    input_config.sample_rate,
-                )
+                (Some(output), Some(input), Some(route))
             } else {
-                (None, None, None, 48_000)
+                (None, None, None)
             };
+        let local_stream = build_output(
+            &local_device,
+            local_config,
+            local_format,
+            self.shared.clone(),
+            local_route.health.clone(),
+            OutputCallback::new(
+                local_config,
+                false,
+                &local_route,
+                None,
+                virtual_route.as_ref().map(|route| route.health.clone()),
+            ),
+        )?;
         local_stream
             .play()
             .context("No se pudo iniciar la salida local")?;
@@ -334,13 +544,9 @@ impl AudioEngine {
         streams.virtual_out = virtual_stream;
         streams.input = input_stream;
         streams.configured = Some(settings.clone());
-        self.shared.microphone.lock().clear();
-        self.shared
-            .mic_rate
-            .store(u64::from(mic_rate), Ordering::Relaxed);
         *self.shared.local_config.lock() = Some(local_route);
         *self.shared.virtual_config.lock() = virtual_route;
-        *self.shared.routing.lock() = Routing::from_settings(settings);
+        self.shared.routing.store(Routing::from_settings(settings));
         Ok(())
     }
 
@@ -391,24 +597,12 @@ impl AudioEngine {
 
     pub fn play(
         &self,
-        id: String,
-        title: String,
-        path: PathBuf,
-        duration_ms: u64,
+        track: CurrentTrack,
         settings: &AudioSettings,
         start_ms: u64,
     ) -> Result<PlaybackState> {
         self.configure_for_playback(settings)?;
-        self.start_track(
-            CurrentTrack {
-                id,
-                title,
-                path,
-                duration_ms,
-            },
-            start_ms,
-            false,
-        )?;
+        self.start_track(track, start_ms, false)?;
         Ok(self.state())
     }
 
@@ -417,6 +611,8 @@ impl AudioEngine {
             bail!("El archivo fue eliminado o no está disponible");
         }
         let path = track.path.clone();
+        let trim = track.trim;
+        let gain = track.gain;
         let position = if track.duration_ms == 0 {
             start_ms
         } else {
@@ -443,11 +639,11 @@ impl AudioEngine {
         let decoder = thread::Builder::new()
             .name("sonidos-decoder".into())
             .spawn(move || {
-                let result = decode_into_queues(&path, position, generation, &shared);
+                let result = decode_into_queues(&path, position, trim, gain, generation, &shared);
                 if shared.generation.load(Ordering::SeqCst) == generation {
                     if let Err(error) = result {
                         *shared.last_stream_error.lock() =
-                            Some(format!("No se pudo reproducir el MP3: {error:#}"));
+                            Some(format!("No se pudo reproducir el sonido: {error:#}"));
                         shared
                             .failed_generation
                             .fetch_max(generation, Ordering::SeqCst);
@@ -517,15 +713,9 @@ impl AudioEngine {
 
     pub fn seek(&self, position_ms: u64, settings: &AudioSettings) -> Result<PlaybackState> {
         let current = self.current.lock();
-        let track = current.as_ref().context("No hay un sonido activo")?;
-        let args = (
-            track.id.clone(),
-            track.title.clone(),
-            track.path.clone(),
-            track.duration_ms,
-        );
+        let track = current.clone().context("No hay un sonido activo")?;
         drop(current);
-        self.play(args.0, args.1, args.2, args.3, settings, position_ms)
+        self.play(track, settings, position_ms)
     }
 
     pub fn set_output(
@@ -534,11 +724,11 @@ impl AudioEngine {
         local_volume: f32,
         transmit_volume: f32,
     ) -> PlaybackState {
-        let mut routing = self.shared.routing.lock();
-        routing.mode = mode;
-        routing.local_volume = local_volume.clamp(0.0, 1.0);
-        routing.transmit_volume = transmit_volume.clamp(0.0, 1.0);
-        drop(routing);
+        self.shared.routing.store(Routing {
+            mode,
+            local_volume: local_volume.clamp(0.0, 1.0),
+            transmit_volume: transmit_volume.clamp(0.0, 1.0),
+        });
         self.state()
     }
 
@@ -561,12 +751,18 @@ impl AudioEngine {
             .as_ref()
             .is_some_and(OutputRoute::is_active);
         let virtual_active = self.has_virtual_output();
-        if (local_active && !self.shared.local.lock().is_empty())
-            || (virtual_active && !self.shared.virtual_out.lock().is_empty())
+        if [&self.shared.local_config, &self.shared.virtual_config]
+            .iter()
+            .any(|route| {
+                route
+                    .lock()
+                    .as_ref()
+                    .is_some_and(|route| route.is_active() && !route.samples.is_empty())
+            })
         {
             return None;
         }
-        if local_active && virtual_active && self.shared.routing.lock().mode == OutputMode::Todos {
+        if local_active && virtual_active && self.shared.routing.mode() == OutputMode::Todos {
             let drained_at = clock.drained_at.get_or_insert_with(Instant::now);
             if drained_at.elapsed() < Duration::from_millis(LOCAL_MONITOR_DELAY_MS) {
                 return None;
@@ -578,7 +774,7 @@ impl AudioEngine {
     pub fn state(&self) -> PlaybackState {
         let current = self.current.lock();
         let clock = self.clock.lock();
-        let routing = self.shared.routing.lock().clone();
+        let routing = self.shared.routing.load();
         let virtual_output_active = self.has_virtual_output();
         let output_mode = effective_mode(routing.mode, virtual_output_active);
         let position = clock_position(&clock);
@@ -596,7 +792,12 @@ impl AudioEngine {
             virtual_output_active,
             local_volume: routing.local_volume,
             transmit_volume: routing.transmit_volume,
-            error: self.shared.last_stream_error.lock().take(),
+            error: self.shared.last_stream_error.lock().take().or_else(|| {
+                self.shared
+                    .stream_errors
+                    .pop()
+                    .map(|(label, kind)| format!("{label} se desconectó o falló: {kind}"))
+            }),
         }
     }
 
@@ -605,7 +806,7 @@ impl AudioEngine {
     }
 
     pub fn has_stream_error(&self) -> bool {
-        self.shared.last_stream_error.lock().is_some()
+        !self.shared.stream_errors.is_empty() || self.shared.last_stream_error.lock().is_some()
     }
 
     pub fn on_chat_stream_failure<T>(&self, restore: impl FnOnce() -> T) -> Option<T> {
@@ -762,11 +963,12 @@ fn build_input(
     format: SampleFormat,
     shared: Arc<AudioShared>,
     health: Arc<StreamHealth>,
+    microphone: Arc<Microphone>,
 ) -> Result<Stream> {
     match format {
-        SampleFormat::F32 => build_input_typed::<f32>(device, config, shared, health),
-        SampleFormat::I16 => build_input_typed::<i16>(device, config, shared, health),
-        SampleFormat::U16 => build_input_typed::<u16>(device, config, shared, health),
+        SampleFormat::F32 => build_input_typed::<f32>(device, config, shared, health, microphone),
+        SampleFormat::I16 => build_input_typed::<i16>(device, config, shared, health, microphone),
+        SampleFormat::U16 => build_input_typed::<u16>(device, config, shared, health, microphone),
         other => bail!(
             "El formato de micrófono {other} todavía no está soportado; elegí el formato compartido de Windows"
         ),
@@ -778,6 +980,7 @@ fn build_input_typed<T>(
     config: StreamConfig,
     shared: Arc<AudioShared>,
     health: Arc<StreamHealth>,
+    microphone: Arc<Microphone>,
 ) -> Result<Stream>
 where
     T: SizedSample,
@@ -785,14 +988,13 @@ where
 {
     let channels = config.channels as usize;
     let rate = config.sample_rate as usize;
-    let callback_shared = shared.clone();
-    let error_shared = shared.clone();
+    let error_shared = shared;
     let trace = perf_log::current();
     Ok(device.build_input_stream(
         config,
         move |data: &[T], _| {
             let started = trace.map(|_| Instant::now());
-            capture_microphone(&callback_shared, data, channels, rate);
+            capture_microphone(&microphone, data, channels);
             if let Some((trace, started)) = trace.zip(started) {
                 trace.input.record(started.elapsed());
                 trace.input_block_us.store(
@@ -809,23 +1011,25 @@ where
 }
 
 #[inline]
-fn capture_microphone<T>(shared: &AudioShared, data: &[T], channels: usize, rate: usize)
+fn capture_microphone<T>(microphone: &Microphone, data: &[T], channels: usize)
 where
     T: SizedSample,
     f32: FromSample<T>,
 {
-    let mut queue = shared.microphone.lock();
-    let limit = rate * QUEUE_MILLIS / 1000;
+    let frames = data.len().div_ceil(channels);
+    microphone
+        .largest_block
+        .fetch_max(frames, Ordering::Relaxed);
     for frame in data.chunks(channels) {
         let mono = frame
             .iter()
             .fold(0.0, |sum, sample| sum + f32::from_sample(*sample))
             / channels.max(1) as f32;
-        while queue.len() >= limit {
-            queue.pop_front();
+        if microphone.samples.force_push(mono).is_some() {
+            microphone.dropped.fetch_add(1, Ordering::Relaxed);
         }
-        queue.push_back(mono);
     }
+    microphone.captured.fetch_add(frames, Ordering::Relaxed);
 }
 
 fn build_output(
@@ -833,19 +1037,13 @@ fn build_output(
     config: StreamConfig,
     format: SampleFormat,
     shared: Arc<AudioShared>,
-    virtual_output: bool,
     health: Arc<StreamHealth>,
+    output: OutputCallback,
 ) -> Result<Stream> {
     match format {
-        SampleFormat::F32 => {
-            build_output_typed::<f32>(device, config, shared, virtual_output, health)
-        }
-        SampleFormat::I16 => {
-            build_output_typed::<i16>(device, config, shared, virtual_output, health)
-        }
-        SampleFormat::U16 => {
-            build_output_typed::<u16>(device, config, shared, virtual_output, health)
-        }
+        SampleFormat::F32 => build_output_typed::<f32>(device, config, shared, health, output),
+        SampleFormat::I16 => build_output_typed::<i16>(device, config, shared, health, output),
+        SampleFormat::U16 => build_output_typed::<u16>(device, config, shared, health, output),
         other => bail!(
             "El formato de salida {other} todavía no está soportado; elegí el formato compartido de Windows"
         ),
@@ -856,13 +1054,13 @@ fn build_output_typed<T>(
     device: &cpal::Device,
     config: StreamConfig,
     shared: Arc<AudioShared>,
-    virtual_output: bool,
     health: Arc<StreamHealth>,
+    mut output: OutputCallback,
 ) -> Result<Stream>
 where
     T: SizedSample + FromSample<f32>,
 {
-    let mut output = OutputCallback::new(config, virtual_output);
+    let virtual_output = output.virtual_output;
     let callback_shared = shared.clone();
     let error_shared = shared.clone();
     let output_health = health.clone();
@@ -923,7 +1121,11 @@ struct OutputCallback {
     channels: usize,
     out_rate: f64,
     virtual_output: bool,
-    mic_phase: f64,
+    microphone: Option<Arc<Microphone>>,
+    mic: MicCursor,
+    track: Arc<ArrayQueue<QueuedSample>>,
+    pending: Option<QueuedSample>,
+    chat_health: Option<Arc<StreamHealth>>,
     monitor: LocalMonitor,
     delay_samples: usize,
     chat_mix: Option<(Limiter, Box<[f32]>)>,
@@ -941,16 +1143,33 @@ struct OutputObservation {
 }
 
 impl OutputCallback {
-    fn new(config: StreamConfig, virtual_output: bool) -> Self {
+    fn new(
+        config: StreamConfig,
+        virtual_output: bool,
+        route: &OutputRoute,
+        microphone: Option<Arc<Microphone>>,
+        chat_health: Option<Arc<StreamHealth>>,
+    ) -> Self {
         let channels = config.channels as usize;
+        let delay_samples =
+            (config.sample_rate as usize * LOCAL_MONITOR_DELAY_MS as usize / 1000) * channels;
+        let mic = microphone.as_ref().map_or_else(MicCursor::default, |mic| {
+            MicCursor::with_rates(mic.rate, config.sample_rate)
+        });
         Self {
             channels,
             out_rate: config.sample_rate as f64,
             virtual_output,
-            mic_phase: 0.0,
-            monitor: LocalMonitor::default(),
-            delay_samples: (config.sample_rate as usize * LOCAL_MONITOR_DELAY_MS as usize / 1000)
-                * channels,
+            microphone,
+            mic,
+            track: route.samples.clone(),
+            pending: None,
+            chat_health,
+            monitor: LocalMonitor {
+                delay: VecDeque::with_capacity(delay_samples),
+                generation: 0,
+            },
+            delay_samples,
             chat_mix: virtual_output.then(|| {
                 (
                     Limiter::new(config.sample_rate),
@@ -985,8 +1204,12 @@ impl OutputCallback {
             ..
         } = *self;
         let paused = shared.paused.load(Ordering::Relaxed);
-        let routing = shared.routing.lock().clone();
-        let mode = effective_mode(routing.mode.clone(), shared.virtual_output_active());
+        let routing = shared.routing.load();
+        let chat_active = self
+            .chat_health
+            .as_ref()
+            .is_some_and(|health| health.is_active());
+        let mode = effective_mode(routing.mode.clone(), chat_active);
         let gain = routing.effect_gain(virtual_output, &mode);
         // Let the cable deliver each sample before the speakers can play
         // it and make it part of a voice client's echo reference.
@@ -995,20 +1218,23 @@ impl OutputCallback {
         } else {
             0
         };
-        self.monitor
-            .configure(shared.generation.load(Ordering::SeqCst), monitor_samples);
-        let mut sound = if virtual_output {
-            shared.virtual_out.lock()
-        } else {
-            shared.local.lock()
-        };
-        let mut mic = virtual_output.then(|| shared.microphone.lock());
-        let mic_rate = shared.mic_rate.load(Ordering::Relaxed) as f64;
+        let generation = shared.generation.load(Ordering::SeqCst);
+        self.monitor.configure(generation, monitor_samples);
+        let mic_rate = self
+            .microphone
+            .as_ref()
+            .map_or(out_rate, |mic| mic.rate as f64);
+        if let Some(mic) = self.microphone.as_ref() {
+            self.mic
+                .prepare(mic, data.len().div_ceil(channels), mic_rate / out_rate);
+        }
         if let Some(observation) = observation {
-            let generation = shared.generation.load(Ordering::SeqCst);
-            let sound_frames = sound.len() / channels;
+            let sound_frames = self.track.len() / channels;
             let frames = data.len().div_ceil(channels);
-            let mic_frames = mic.as_ref().map_or(0, |queue| queue.len());
+            let mic_frames = self
+                .microphone
+                .as_ref()
+                .map_or(0, |mic| mic.samples.len() + self.mic.buffered());
             let audible_route = !paused && gain > 0.0 && monitor_samples == 0;
             *observation = OutputObservation {
                 generation,
@@ -1026,14 +1252,16 @@ impl OutputCallback {
             };
         }
         for frame in data.chunks_mut(channels) {
-            let voice = mic.as_deref_mut().map_or(0.0, |queue| {
-                resample_microphone(queue, &mut self.mic_phase, mic_rate / out_rate)
-            });
+            let voice = self
+                .microphone
+                .as_ref()
+                .map_or(0.0, |mic| self.mic.render(&mic.samples));
             let mut effect = || {
-                if paused {
+                if paused || shared.generation.load(Ordering::Relaxed) != generation {
                     0.0
                 } else {
-                    self.monitor.process(sound.pop_front().unwrap_or(0.0))
+                    self.monitor
+                        .process(take_sample(&self.track, &mut self.pending, generation))
                 }
             };
             if let Some((limiter, mix)) = self.chat_mix.as_mut() {
@@ -1054,6 +1282,23 @@ impl OutputCallback {
     }
 }
 
+fn take_sample(
+    queue: &ArrayQueue<QueuedSample>,
+    pending: &mut Option<QueuedSample>,
+    generation: u64,
+) -> f32 {
+    while let Some(sample) = pending.take().or_else(|| queue.pop()) {
+        if sample.generation == generation {
+            return sample.value;
+        }
+        if sample.generation > generation {
+            *pending = Some(sample);
+            break;
+        }
+    }
+    0.0
+}
+
 #[derive(Default)]
 struct LocalMonitor {
     delay: VecDeque<f32>,
@@ -1064,7 +1309,8 @@ impl LocalMonitor {
     fn configure(&mut self, generation: u64, samples: usize) {
         if self.generation != generation || self.delay.len() != samples {
             self.delay.clear();
-            self.delay.resize(samples, 0.0);
+            self.delay
+                .extend(std::iter::repeat_n(0.0, samples.min(self.delay.capacity())));
             self.generation = generation;
         }
     }
@@ -1080,7 +1326,12 @@ impl LocalMonitor {
     }
 }
 
-fn stream_failed(shared: &AudioShared, health: &StreamHealth, label: &str, error: cpal::Error) {
+fn stream_failed(
+    shared: &AudioShared,
+    health: &StreamHealth,
+    label: &'static str,
+    error: cpal::Error,
+) {
     if error.kind() == ErrorKind::Xrun
         && let Some(trace) = perf_log::current()
     {
@@ -1092,26 +1343,8 @@ fn stream_failed(shared: &AudioShared, health: &StreamHealth, label: &str, error
     ) {
         return;
     }
-    *shared.last_stream_error.lock() = Some(format!("{label} se desconectó o falló: {error}"));
+    shared.stream_errors.force_push((label, error.kind()));
     health.fail();
-}
-
-fn resample_microphone(queue: &mut VecDeque<f32>, phase: &mut f64, ratio: f64) -> f32 {
-    if queue.len() < 2 {
-        return 0.0;
-    }
-    let a = queue.front().copied().unwrap_or(0.0);
-    let b = queue.get(1).copied().unwrap_or(a);
-    let value = a + (b - a) * *phase as f32;
-    *phase += ratio.max(0.01);
-    while *phase >= 1.0 {
-        *phase -= 1.0;
-        queue.pop_front();
-        if queue.len() < 2 {
-            break;
-        }
-    }
-    value
 }
 
 #[cfg(test)]
@@ -1120,21 +1353,13 @@ mod performance_tests;
 fn decode_into_queues(
     path: &Path,
     start_ms: u64,
+    trim: Option<SoundTrim>,
+    gain: f32,
     generation: u64,
     shared: &AudioShared,
 ) -> Result<()> {
-    let source = File::open(path).context("No se pudo abrir el archivo")?;
-    let stream = MediaSourceStream::new(Box::new(source), Default::default());
-    let mut hint = Hint::new();
-    hint.with_extension("mp3");
-    let mut format = symphonia::default::get_probe()
-        .probe(
-            &hint,
-            stream,
-            FormatOptions::default().prebuild_seek_index(true),
-            MetadataOptions::default(),
-        )
-        .context("MP3 no compatible")?;
+    let mut format = open_audio(path, FormatOptions::default().prebuild_seek_index(true))?;
+    let source_start = start_ms.saturating_add(trim.map_or(0, |trim| trim.start_ms));
     let track = format
         .default_track(TrackType::Audio)
         .context("No hay pista de audio")?
@@ -1146,9 +1371,9 @@ fn decode_into_queues(
         .context("Faltan parámetros de audio")?;
     let mut decoder = symphonia::default::get_codecs()
         .make_audio_decoder(params, &AudioDecoderOptions::default())
-        .context("No se pudo crear el decodificador MP3")?;
-    if start_ms > 0
-        && let Some(time) = Time::try_from_secs_f64(start_ms as f64 / 1000.0)
+        .context("No se pudo crear el decodificador")?;
+    if source_start > 0
+        && let Some(time) = Time::try_from_secs_f64(source_start as f64 / 1000.0)
     {
         let _ = format.seek(
             SeekMode::Accurate,
@@ -1159,8 +1384,12 @@ fn decode_into_queues(
         );
         decoder.reset();
     }
-    let mut local_resampler = Resampler::default();
-    let mut virtual_resampler = Resampler::default();
+    let routes = [
+        shared.local_config.lock().clone(),
+        shared.virtual_config.lock().clone(),
+    ];
+    let mut resamplers: [Option<TrackResampler>; 2] = [None, None];
+    let mut samples = Vec::<f32>::new();
     let mut decoded_audio = false;
     loop {
         if shared.generation.load(Ordering::SeqCst) != generation {
@@ -1187,43 +1416,95 @@ fn decode_into_queues(
         let spec = decoded.spec();
         let in_rate = spec.rate();
         let in_channels = spec.channels().count();
-        let mut samples = Vec::<f32>::new();
+        samples.clear();
         decoded.copy_to_vec_interleaved(&mut samples);
-        decoded_audio |= !samples.is_empty();
-        let local_route = shared.local_config.lock().clone();
-        let virtual_route = shared.virtual_config.lock().clone();
-        let convert = |resampler: &mut Resampler, route: &OutputRoute| {
-            resampler.process(&samples, in_channels, in_rate, route.channels, route.rate)
+        let mut reached_end = false;
+        let samples = if let Some(trim) = trim {
+            let packet_seconds = track
+                .time_base
+                .context("El formato no informa marcas de tiempo para recortar")?
+                .calc_time_saturating(packet.pts)
+                .as_secs_f64();
+            let frames = samples.len() / in_channels;
+            let boundary = |ms: u64| {
+                ((ms as f64 / 1_000.0 - packet_seconds) * f64::from(in_rate) - 1e-6)
+                    .ceil()
+                    .max(0.0) as usize
+            };
+            let first = boundary(source_start).min(frames);
+            let end = boundary(trim.end_ms);
+            reached_end = end <= frames;
+            &mut samples[first.min(end) * in_channels..end.min(frames) * in_channels]
+        } else {
+            samples.as_mut_slice()
         };
-        let outputs = [
-            local_route.as_ref().map(|route| OutputBlock {
-                queue: &shared.local,
-                route,
-                samples: convert(&mut local_resampler, route),
-            }),
-            virtual_route.as_ref().map(|route| OutputBlock {
-                queue: &shared.virtual_out,
-                route,
-                samples: convert(&mut virtual_resampler, route),
-            }),
-        ];
-        if !push_outputs(&outputs, generation, shared) {
+        if gain != 1.0 {
+            for sample in samples.iter_mut() {
+                *sample *= gain;
+            }
+        }
+        decoded_audio |= !samples.is_empty();
+        for (route, previous) in routes.iter().zip(&mut resamplers) {
+            let Some(route) = route else { continue };
+            if !previous
+                .as_ref()
+                .is_some_and(|sinc| sinc.matches(in_rate, route.rate, route.channels))
+            {
+                *previous = Some(TrackResampler::new(in_rate, route.rate, route.channels)?);
+            }
+            previous.as_mut().unwrap().push(samples, in_channels)?;
+        }
+        if !push_resampled(&routes, &resamplers, generation, shared) {
             if shared.generation.load(Ordering::SeqCst) == generation {
                 bail!("La salida de audio dejó de estar disponible");
             }
             return Ok(());
         }
+        if reached_end {
+            break;
+        }
     }
     if !decoded_audio && start_ms == 0 {
         bail!("El archivo no contiene audio reproducible");
     }
+    for resampler in resamplers.iter_mut().flatten() {
+        resampler.finish()?;
+    }
+    push_resampled(&routes, &resamplers, generation, shared);
     Ok(())
 }
 
+pub(crate) fn open_audio(path: &Path, options: FormatOptions) -> Result<Box<dyn FormatReader>> {
+    let source = File::open(path).context("No se pudo abrir el archivo")?;
+    let stream = MediaSourceStream::new(Box::new(source), Default::default());
+    let mut hint = Hint::new();
+    if let Some(ext) = path.extension().and_then(std::ffi::OsStr::to_str) {
+        hint.with_extension(ext);
+    }
+    symphonia::default::get_probe()
+        .probe(&hint, stream, options, MetadataOptions::default())
+        .context("Formato de audio no compatible")
+}
+
+fn push_resampled(
+    routes: &[Option<OutputRoute>; 2],
+    resamplers: &[Option<TrackResampler>; 2],
+    generation: u64,
+    shared: &AudioShared,
+) -> bool {
+    let blocks = std::array::from_fn(|index| {
+        let (route, resampler) = routes[index].as_ref().zip(resamplers[index].as_ref())?;
+        Some(OutputBlock {
+            route,
+            samples: &resampler.output,
+        })
+    });
+    push_outputs(&blocks, generation, shared)
+}
+
 struct OutputBlock<'a> {
-    queue: &'a Mutex<VecDeque<f32>>,
     route: &'a OutputRoute,
-    samples: Vec<f32>,
+    samples: &'a [f32],
 }
 
 impl OutputBlock<'_> {
@@ -1234,19 +1515,23 @@ impl OutputBlock<'_> {
     fn can_accept(&self) -> bool {
         let pending = self.samples.len().min(self.samples_for(QUEUE_MILLIS));
         let target = self.samples_for(TARGET_QUEUE_MILLIS).max(pending);
-        pending != 0 && self.queue.lock().len() <= target - pending
+        pending != 0 && self.route.samples.len() <= target - pending
     }
 
     fn append_latest(&self, generation: u64, counter: &AtomicU64) {
-        let mut queue = self.queue.lock();
         if counter.load(Ordering::SeqCst) != generation {
             return;
         }
         let limit = self.samples_for(QUEUE_MILLIS);
         let samples = &self.samples[self.samples.len().saturating_sub(limit)..];
-        let discard = (queue.len() + samples.len()).saturating_sub(limit);
-        drop(queue.drain(..discard));
-        queue.extend(samples.iter().copied());
+        for &value in samples {
+            if counter.load(Ordering::Relaxed) != generation {
+                break;
+            }
+            self.route
+                .samples
+                .force_push(QueuedSample { generation, value });
+        }
     }
 }
 
@@ -1259,7 +1544,7 @@ fn push_outputs(
     while shared.generation.load(Ordering::SeqCst) == generation {
         let local = local.as_ref().filter(|block| block.route.is_active());
         let chat = chat.as_ref().filter(|block| block.route.is_active());
-        let mode = shared.routing.lock().mode.clone();
+        let mode = shared.routing.mode();
         let preferred = match mode {
             OutputMode::SoloYo => local.or(chat),
             OutputMode::SoloOtros | OutputMode::Todos => chat.or(local),
@@ -1290,48 +1575,6 @@ fn push_outputs(
         thread::sleep(Duration::from_millis(4));
     }
     false
-}
-
-#[derive(Default)]
-struct Resampler {
-    phase: f64,
-}
-
-impl Resampler {
-    fn process(
-        &mut self,
-        input: &[f32],
-        in_channels: usize,
-        in_rate: u32,
-        out_channels: usize,
-        out_rate: u32,
-    ) -> Vec<f32> {
-        if in_channels == 0 || out_channels == 0 || input.is_empty() {
-            return Vec::new();
-        }
-        let frames = input.len() / in_channels;
-        let step = in_rate as f64 / out_rate.max(1) as f64;
-        let mut output =
-            Vec::with_capacity(((frames as f64 / step).ceil() as usize + 1) * out_channels);
-        while self.phase < frames as f64 {
-            let first = self.phase.floor() as usize;
-            let second = (first + 1).min(frames.saturating_sub(1));
-            let fraction = (self.phase - first as f64) as f32;
-            for channel in 0..out_channels {
-                let source_channel = if in_channels == 1 {
-                    0
-                } else {
-                    channel.min(in_channels - 1)
-                };
-                let a = input[first * in_channels + source_channel];
-                let b = input[second * in_channels + source_channel];
-                output.push(a + (b - a) * fraction);
-            }
-            self.phase += step;
-        }
-        self.phase -= frames as f64;
-        output
-    }
 }
 
 #[cfg(test)]
@@ -1393,17 +1636,21 @@ mod tests {
         let engine = AudioEngine::new(&AudioSettings::default());
         engine.clock.lock().status = PlaybackStatus::Reproduciendo;
         engine.shared.generation.store(1, Ordering::SeqCst);
-        *engine.shared.local_config.lock() = Some(OutputRoute {
+        let route = OutputRoute::new(StreamConfig {
             channels: 2,
-            rate: 48_000,
-            health: Arc::new(StreamHealth::default()),
+            sample_rate: 48_000,
+            buffer_size: cpal::BufferSize::Default,
         });
+        *engine.shared.local_config.lock() = Some(route.clone());
         assert!(engine.completion().is_none());
-        engine.shared.local.lock().push_back(0.5);
+        route.samples.force_push(QueuedSample {
+            generation: 1,
+            value: 0.5,
+        });
         engine.shared.decoded_generation.store(1, Ordering::SeqCst);
         assert!(engine.completion().is_none());
         engine.toggle_pause();
-        engine.shared.local.lock().clear();
+        route.samples.pop();
         assert!(engine.completion().is_none());
         engine.toggle_pause();
         assert!(matches!(
@@ -1543,43 +1790,50 @@ mod tests {
 
     #[test]
     fn a_full_local_queue_does_not_block_chat_audio() {
-        let route = OutputRoute {
-            rate: 1000,
+        let config = StreamConfig {
             channels: 2,
-            health: Arc::new(StreamHealth::default()),
+            sample_rate: 1_000,
+            buffer_size: cpal::BufferSize::Default,
         };
-        let local = Mutex::new(VecDeque::from(vec![0.1; QUEUE_MILLIS * route.channels]));
-        let chat = Mutex::new(VecDeque::new());
-        let sample_block = vec![0.4, 0.6, 0.5, 0.7];
+        let local = OutputRoute::new(config);
+        let chat = OutputRoute::new(config);
+        for _ in 0..local.samples.capacity() {
+            local.samples.force_push(QueuedSample {
+                generation: 0,
+                value: 0.1,
+            });
+        }
+        let sample_block = [0.4, 0.6, 0.5, 0.7];
         let outputs = [
             Some(OutputBlock {
-                queue: &local,
-                route: &route,
-                samples: sample_block.clone(),
+                route: &local,
+                samples: &sample_block,
             }),
             Some(OutputBlock {
-                queue: &chat,
-                route: &route,
-                samples: sample_block.clone(),
+                route: &chat,
+                samples: &sample_block,
             }),
         ];
         let shared = AudioShared::new(&AudioSettings::default());
-
         assert!(push_outputs(&outputs, 0, &shared));
+        let drain = |route: &OutputRoute| {
+            std::iter::from_fn(|| route.samples.pop().map(|sample| sample.value))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(drain(&chat), sample_block);
+        let samples = drain(&local);
+        assert_eq!(samples.len(), local.samples.capacity());
         assert_eq!(
-            chat.lock().iter().copied().collect::<Vec<_>>(),
-            sample_block
-        );
-        let mut local_samples = local.lock();
-        assert_eq!(local_samples.len(), QUEUE_MILLIS * route.channels);
-        assert_eq!(
-            &local_samples.make_contiguous()[QUEUE_MILLIS * route.channels - sample_block.len()..],
-            sample_block.as_slice()
+            &samples[samples.len() - sample_block.len()..],
+            &sample_block
         );
     }
     #[test]
     fn switching_tracks_or_destinations_drops_delayed_local_audio() {
-        let mut monitor = LocalMonitor::default();
+        let mut monitor = LocalMonitor {
+            delay: VecDeque::with_capacity(2),
+            generation: 0,
+        };
         monitor.configure(1, 2);
         assert_eq!(monitor.process(0.5), 0.0);
         assert_eq!(monitor.process(0.3), 0.0);
@@ -1588,12 +1842,5 @@ mod tests {
         assert_eq!(monitor.process(0.6), 0.0);
         monitor.configure(2, 0);
         assert_eq!(monitor.process(0.1), 0.1);
-    }
-    #[test]
-    fn resamples_and_changes_channel_count() {
-        let input = vec![0.0, 0.0, 1.0, 1.0, 0.0, 0.0];
-        let output = Resampler::default().process(&input, 2, 3, 1, 6);
-        assert!(output.len() >= 5);
-        assert!(output.iter().all(|value| value.is_finite()));
     }
 }

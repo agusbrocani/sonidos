@@ -2,9 +2,11 @@ use crate::models::{AppSettings, SoundIndexRecord, TrashEntry};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
+    cell::Cell,
     fs,
     io::Write,
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -14,11 +16,19 @@ pub struct PersistedData {
     pub sounds: Vec<SoundIndexRecord>,
     pub trash: Vec<TrashEntry>,
     pub default_input_restore: Option<DefaultInputRestore>,
+    #[cfg(windows)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tools_manifest: Option<crate::import_audio::manifest::StoredManifest>,
+    #[cfg(windows)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tools_manifest_checked_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct DefaultInputRestore {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session: Option<uuid::Uuid>,
     pub target_endpoint: String,
     pub console: Option<String>,
     pub multimedia: Option<String>,
@@ -29,10 +39,12 @@ pub struct SettingsStore {
     path: PathBuf,
     pub data: PersistedData,
     pub recovery_warning: Option<String>,
+    pending_plays: Cell<Option<Instant>>,
 }
 
 impl SettingsStore {
     pub fn load(data_dir: &Path) -> Result<Self> {
+        let _lock = SettingsLock::acquire()?;
         fs::create_dir_all(data_dir).context("No se pudo crear el directorio local de Sonidos")?;
         let data_dir = data_dir
             .canonicalize()
@@ -64,11 +76,33 @@ impl SettingsStore {
             path,
             data,
             recovery_warning,
+            pending_plays: Cell::default(),
         })
     }
 
     pub fn save(&self) -> Result<()> {
-        write_atomic(&self.path, &self.data)
+        write_atomic(&self.path, &self.data)?;
+        self.pending_plays.set(None);
+        Ok(())
+    }
+
+    pub fn schedule_play_save(&self) {
+        if self.pending_plays.get().is_none() {
+            self.pending_plays.set(Some(Instant::now()));
+        }
+    }
+
+    pub fn flush_plays(&self, force: bool) -> Result<()> {
+        if self
+            .pending_plays
+            .get()
+            .is_some_and(|since| force || since.elapsed() >= Duration::from_millis(900))
+            && let Err(error) = self.save()
+        {
+            self.pending_plays.set(Some(Instant::now()));
+            return Err(error);
+        }
+        Ok(())
     }
 
     pub fn data_dir(&self) -> &Path {
@@ -84,6 +118,7 @@ fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T> {
 }
 
 pub fn write_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    let _lock = SettingsLock::acquire()?;
     let parent = path
         .parent()
         .context("La ruta de configuración no tiene directorio padre")?;
@@ -101,6 +136,57 @@ pub fn write_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
         .map_err(|error| error.error)
         .context("No se pudo reemplazar el archivo de configuración")?;
     Ok(())
+}
+
+#[cfg(windows)]
+pub(crate) struct SettingsLock(windows_sys::Win32::Foundation::HANDLE);
+
+#[cfg(not(windows))]
+pub(crate) struct SettingsLock;
+
+impl SettingsLock {
+    pub(crate) fn acquire() -> Result<Self> {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::{
+                Foundation::{CloseHandle, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT},
+                System::Threading::{CreateMutexW, WaitForSingleObject},
+            };
+            let name: Vec<u16> = "Local\\com.sonidos.desktop.Settings\0"
+                .encode_utf16()
+                .collect();
+            let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+            if handle.is_null() {
+                return Err(std::io::Error::last_os_error())
+                    .context("No se pudo abrir el bloqueo de configuración");
+            }
+            let status = unsafe { WaitForSingleObject(handle, 5_000) };
+            match status {
+                WAIT_OBJECT_0 | WAIT_ABANDONED => Ok(Self(handle)),
+                _ => {
+                    let error = std::io::Error::last_os_error();
+                    unsafe { CloseHandle(handle) };
+                    if status == WAIT_TIMEOUT {
+                        anyhow::bail!("Sonidos está usando la configuración en otro proceso");
+                    }
+                    Err(error).context("No se pudo bloquear la configuración de Sonidos")
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        Ok(Self)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for SettingsLock {
+    fn drop(&mut self) {
+        use windows_sys::Win32::{Foundation::CloseHandle, System::Threading::ReleaseMutex};
+        unsafe {
+            ReleaseMutex(self.0);
+            CloseHandle(self.0);
+        }
+    }
 }
 
 #[cfg(test)]

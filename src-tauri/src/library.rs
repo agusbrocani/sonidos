@@ -1,10 +1,10 @@
 use crate::{
     explorer::FolderOrders,
     file_move::move_without_replace,
-    models::{Category, Fingerprint, LibrarySnapshot, Sound, SoundIndexRecord},
+    models::{Category, Fingerprint, LibrarySnapshot, Sound, SoundIndexRecord, SoundTrim},
     settings::SettingsStore,
 };
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use chrono::Utc;
 use parking_lot::Mutex;
 use std::{
@@ -15,9 +15,7 @@ use std::{
 };
 use symphonia::core::{
     codecs::audio::AudioDecoderOptions,
-    formats::{FormatOptions, TrackType, probe::Hint},
-    io::MediaSourceStream,
-    meta::MetadataOptions,
+    formats::{FormatOptions, TrackType},
 };
 use uuid::Uuid;
 use walkdir::WalkDir;
@@ -59,6 +57,7 @@ impl LibraryManager {
     }
 
     pub fn scan(&self, store: &mut SettingsStore) -> Result<LibrarySnapshot> {
+        let extra_audio = store.data.settings.extra_audio_formats;
         let Some(root_value) = store.data.settings.root.clone() else {
             return Ok(self.publish(LibrarySnapshot::default()));
         };
@@ -137,7 +136,7 @@ impl LibraryManager {
                 }
                 continue;
             }
-            if !entry.file_type().is_file() || !is_mp3(entry.path()) {
+            if !entry.file_type().is_file() || !is_sound_file(entry.path(), extra_audio) {
                 continue;
             }
             match candidate(entry.path(), &root, &cached) {
@@ -179,6 +178,12 @@ impl LibraryManager {
                 .or_else(|| cached_sound.map(|sound| sound.id.clone()))
                 .unwrap_or_else(|| Uuid::new_v4().to_string());
             let shortcut = chosen.and_then(|known| known.shortcut.clone());
+            let loudness = chosen
+                .filter(|record| record.fingerprint == item.fingerprint)
+                .and_then(|record| record.loudness);
+            let trim = chosen
+                .and_then(|record| record.trim)
+                .filter(|trim| trim.start_ms < trim.end_ms && trim.end_ms <= item.duration_ms);
             let mut stats = chosen
                 .map(|record| record.stats)
                 .or_else(|| cached_sound.map(|sound| sound.stats))
@@ -211,11 +216,13 @@ impl LibraryManager {
                     .into_owned(),
                 relative_path,
                 category_path: category,
-                duration_ms: item.duration_ms,
+                duration_ms: trim.map_or(item.duration_ms, |trim| trim.end_ms - trim.start_ms),
                 shortcut: shortcut.clone(),
                 size: item.fingerprint.size,
                 modified_ms: item.fingerprint.modified_ms,
                 stats,
+                trim,
+                source_duration_ms: trim.map(|_| item.duration_ms),
             });
             current_records.push(SoundIndexRecord {
                 id,
@@ -223,6 +230,8 @@ impl LibraryManager {
                 fingerprint: item.fingerprint,
                 shortcut,
                 stats,
+                trim,
+                loudness,
             });
         }
         if let Some((folder, orders)) = self.explorer_orders.lock().as_ref()
@@ -239,6 +248,7 @@ impl LibraryManager {
             !path.starts_with(&root)
                 || current_root_records.contains(&record.id)
                 || unavailable_paths.contains(&path_key(path))
+                || (!extra_audio && is_sound_file(path, true) && !is_sound_file(path, false))
         });
         let mut positions = HashMap::with_capacity(store.data.sounds.len());
         for (index, record) in store.data.sounds.iter().enumerate() {
@@ -321,11 +331,45 @@ impl LibraryManager {
 
         if let Some(record) = store.data.sounds.iter_mut().find(|record| record.id == id) {
             record.stats = stats;
-            store
-                .save()
-                .context("No se pudo guardar el conteo de reproducciones")?;
+            store.schedule_play_save();
         }
         Ok(())
+    }
+
+    pub fn set_trim(
+        &self,
+        store: &mut SettingsStore,
+        id: &str,
+        trim: Option<SoundTrim>,
+    ) -> Result<LibrarySnapshot> {
+        let sound = self
+            .sound(id)
+            .context("El sonido ya no está en la biblioteca")?;
+        let duration = sound.source_duration_ms.unwrap_or(sound.duration_ms);
+        if let Some(trim) = trim {
+            ensure!(
+                trim.start_ms < trim.end_ms && trim.end_ms <= duration,
+                "El recorte debe quedar dentro de la duración del sonido"
+            );
+        }
+        let record = store
+            .data
+            .sounds
+            .iter_mut()
+            .find(|record| record.id == id)
+            .context("No se encontraron los metadatos del sonido")?;
+        let previous = std::mem::replace(&mut record.trim, trim);
+        if let Err(error) = store.save() {
+            store
+                .data
+                .sounds
+                .iter_mut()
+                .find(|record| record.id == id)
+                .unwrap()
+                .trim = previous;
+            return Err(error);
+        }
+        self.scan(store)
     }
 
     pub fn create_category(
@@ -394,7 +438,15 @@ impl LibraryManager {
                     "La carpeta contiene un enlace («{relative}»). Movelo fuera de la carpeta y volvé a intentar."
                 );
             }
-            if !metadata.is_dir() && (!metadata.is_file() || !is_mp3(entry.path())) {
+            if !metadata.is_dir()
+                && (!metadata.is_file()
+                    || !is_sound_file(entry.path(), store.data.settings.extra_audio_formats))
+            {
+                if store.data.settings.extra_audio_formats {
+                    bail!(
+                        "La carpeta contiene un archivo de un formato no admitido («{relative}»). Movelo fuera de la carpeta y volvé a intentar."
+                    );
+                }
                 bail!(
                     "La carpeta contiene un archivo que no es MP3 («{relative}»). Mové los archivos que no son MP3 fuera de la carpeta y volvé a intentar."
                 );
@@ -507,44 +559,45 @@ fn temporarily_unavailable(error: &anyhow::Error) -> bool {
 }
 
 fn candidate(path: &Path, root: &Path, cached: &HashMap<&str, &Sound>) -> Result<Candidate> {
+    let fingerprint = fingerprint(path)?;
+    let relative = path.strip_prefix(root)?.to_path_buf();
+    let duration_ms = match cached.get(relative_string(&relative).as_str()) {
+        Some(sound)
+            if sound.size == fingerprint.size && sound.modified_ms == fingerprint.modified_ms =>
+        {
+            sound.source_duration_ms.unwrap_or(sound.duration_ms)
+        }
+        _ => sound_duration(path, is_sound_file(path, false))
+            .context("Audio inválido o todavía en proceso de copia")?,
+    };
+    Ok(Candidate {
+        absolute: path.to_path_buf(),
+        relative,
+        fingerprint,
+        duration_ms,
+    })
+}
+
+pub(crate) fn fingerprint(path: &Path) -> Result<Fingerprint> {
     let metadata = fs::metadata(path)?;
     let modified_ms = metadata
         .modified()
         .ok()
         .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-        .map(|duration| duration.as_millis() as u64)
-        .unwrap_or(0);
-    let relative = path.strip_prefix(root)?.to_path_buf();
-    let duration_ms = match cached.get(relative_string(&relative).as_str()) {
-        Some(sound) if sound.size == metadata.len() && sound.modified_ms == modified_ms => {
-            sound.duration_ms
-        }
-        _ => mp3_duration(path).context("MP3 inválido o todavía en proceso de copia")?,
-    };
-    Ok(Candidate {
-        absolute: path.to_path_buf(),
-        relative,
-        fingerprint: Fingerprint {
-            size: metadata.len(),
-            modified_ms,
-        },
-        duration_ms,
+        .map_or(0, |duration| duration.as_millis() as u64);
+    Ok(Fingerprint {
+        size: metadata.len(),
+        modified_ms,
     })
 }
 
+#[cfg(windows)]
 pub fn mp3_duration(path: &Path) -> Result<u64> {
-    let source = fs::File::open(path)?;
-    let stream = MediaSourceStream::new(Box::new(source), Default::default());
-    let mut hint = Hint::new();
-    hint.with_extension("mp3");
-    let format = symphonia::default::get_probe()
-        .probe(
-            &hint,
-            stream,
-            FormatOptions::default(),
-            MetadataOptions::default(),
-        )
-        .context("el contenido no es un MP3 compatible")?;
+    sound_duration(path, true)
+}
+
+fn sound_duration(path: &Path, require_mp3: bool) -> Result<u64> {
+    let format = crate::audio::open_audio(path, FormatOptions::default())?;
     let track = format
         .default_track(TrackType::Audio)
         .context("el archivo no contiene una pista de audio")?;
@@ -553,6 +606,10 @@ pub fn mp3_duration(path: &Path) -> Result<u64> {
         .as_ref()
         .and_then(|params| params.audio())
         .context("faltan parámetros de audio")?;
+    ensure!(
+        !require_mp3 || params.codec == symphonia::core::codecs::audio::well_known::CODEC_ID_MP3,
+        "el contenido no es un MP3 compatible"
+    );
     symphonia::default::get_codecs()
         .make_audio_decoder(params, &AudioDecoderOptions::default())
         .context("no hay decodificador para esta pista")?;
@@ -565,9 +622,15 @@ pub fn mp3_duration(path: &Path) -> Result<u64> {
     Ok((seconds.max(0.0) * 1000.0).round() as u64)
 }
 
-pub fn is_mp3(path: &Path) -> bool {
-    path.extension()
-        .is_some_and(|ext| ext.to_string_lossy().eq_ignore_ascii_case("mp3"))
+pub fn is_sound_file(path: &Path, extra: bool) -> bool {
+    let Some(ext) = path.extension() else {
+        return false;
+    };
+    ext.eq_ignore_ascii_case("mp3")
+        || (extra
+            && ["wav", "ogg", "flac"]
+                .iter()
+                .any(|format| ext.eq_ignore_ascii_case(format)))
 }
 fn is_link(path: &Path) -> bool {
     fs::symlink_metadata(path)
@@ -756,8 +819,99 @@ pub(crate) fn write_test_mp3(path: &Path) {
 }
 
 #[cfg(test)]
+pub(crate) fn write_test_wav(path: &Path, milliseconds: usize) {
+    let frames = milliseconds * 48;
+    let payload = (frames * 2) as u32;
+    let mut wav = Vec::with_capacity(payload as usize + 44);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(payload + 36).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&48_000u32.to_le_bytes());
+    wav.extend_from_slice(&96_000u32.to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&payload.to_le_bytes());
+    for index in 0..frames {
+        let value = (8_000.0 * (index as f32 * std::f32::consts::TAU / 48.0).sin()) as i16;
+        wav.extend_from_slice(&value.to_le_bytes());
+    }
+    fs::write(path, wav).unwrap();
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wav_and_nondestructive_trim_keep_metadata_when_formats_are_hidden() {
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path().join("Temas");
+        fs::create_dir(&root).unwrap();
+        let path = root.join("pulso.WAV");
+        write_test_wav(&path, 1_000);
+        let original = fs::read(&path).unwrap();
+        let mut store = SettingsStore::load(&scratch.path().join("settings")).unwrap();
+        store.data.settings.root = Some(root.to_string_lossy().into_owned());
+        let library = LibraryManager::default();
+        assert!(library.scan(&mut store).unwrap().sounds.is_empty());
+        store.data.settings.extra_audio_formats = true;
+        let sound = library.scan(&mut store).unwrap().sounds.remove(0);
+        assert_eq!(sound.duration_ms, 1_000);
+        let trim = SoundTrim {
+            start_ms: 100,
+            end_ms: 350,
+        };
+        let edited = library
+            .set_trim(&mut store, &sound.id, Some(trim))
+            .unwrap()
+            .sounds
+            .remove(0);
+        assert_eq!(edited.duration_ms, 250);
+        assert_eq!(edited.source_duration_ms, Some(1_000));
+        store.data.settings.extra_audio_formats = false;
+        assert!(library.scan(&mut store).unwrap().sounds.is_empty());
+        store.data.settings.extra_audio_formats = true;
+        let again = library.scan(&mut store).unwrap().sounds.remove(0);
+        assert_eq!(again.id, sound.id);
+        assert_eq!(again.trim, Some(trim));
+        assert_eq!(fs::read(&path).unwrap(), original);
+    }
+
+    #[test]
+    fn play_counts_are_batched_and_an_exit_flush_preserves_them() {
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path().join("audio");
+        fs::create_dir(&root).unwrap();
+        write_test_mp3(&root.join("example.mp3"));
+        let settings = scratch.path().join("settings");
+        let mut store = SettingsStore::load(&settings).unwrap();
+        store.data.settings.root = Some(root.to_string_lossy().into_owned());
+        let library = LibraryManager::default();
+        let sound = library.scan(&mut store).unwrap().sounds.remove(0);
+        for _ in 0..3 {
+            library.record_play(&mut store, &sound.id).unwrap();
+        }
+        assert_eq!(
+            SettingsStore::load(&settings).unwrap().data.sounds[0]
+                .stats
+                .play_count,
+            0
+        );
+        store.flush_plays(true).unwrap();
+        assert_eq!(
+            SettingsStore::load(&settings).unwrap().data.sounds[0]
+                .stats
+                .play_count,
+            3
+        );
+        let saved = fs::read(settings.join("sonidos.json.bak")).unwrap();
+        store.flush_plays(true).unwrap();
+        assert_eq!(fs::read(settings.join("sonidos.json.bak")).unwrap(), saved);
+    }
 
     fn edit_fixture() -> (tempfile::TempDir, PathBuf, SettingsStore, LibraryManager) {
         let scratch = tempfile::tempdir().unwrap();
@@ -900,8 +1054,11 @@ mod tests {
     }
     #[test]
     fn extension_is_case_insensitive() {
-        assert!(is_mp3(Path::new("ok.Mp3")));
-        assert!(!is_mp3(Path::new("no.wav")));
+        assert!(is_sound_file(Path::new("ok.Mp3"), false));
+        assert!(!is_sound_file(Path::new("no.wav"), false));
+        assert!(is_sound_file(Path::new("ok.WAV"), true));
+        assert!(is_sound_file(Path::new("ok.OGG"), true));
+        assert!(is_sound_file(Path::new("ok.FLAC"), true));
     }
 
     #[cfg(windows)]
@@ -958,6 +1115,8 @@ mod tests {
             },
             shortcut: Some("Control+Numpad1".into()),
             stats: Default::default(),
+            trim: None,
+            loudness: None,
         });
         move_file_preserving_id(&mut store, "stable-id", &source, &target).unwrap();
         let record = store

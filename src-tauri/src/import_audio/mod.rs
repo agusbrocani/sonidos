@@ -1,6 +1,8 @@
+pub(crate) mod manifest;
 mod network;
 mod process;
 mod provider;
+mod sandbox;
 mod storage;
 mod tools;
 
@@ -35,6 +37,7 @@ pub(crate) struct Imports {
     slot: Mutex<Slot>,
     idle: Condvar,
     recovery: Mutex<()>,
+    manifest_update: Mutex<()>,
 }
 
 #[derive(Default)]
@@ -140,6 +143,14 @@ pub(crate) async fn start_audio_import(
         .imports
         .begin()
         .map_err(|error| error.to_string())?;
+    if manifest::enabled() {
+        let app = app.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            if let Err(error) = refresh_manifest(&app, false) {
+                eprintln!("Actualización de herramientas: {error:#}");
+            }
+        });
+    }
     let (updates, mut pending) = tauri::async_runtime::channel(16);
     tauri::async_runtime::spawn(async move {
         while let Some(update) = pending.recv().await {
@@ -168,6 +179,54 @@ pub(crate) async fn start_audio_import(
 #[tauri::command]
 pub(crate) fn cancel_audio_import(state: tauri::State<'_, AppState>) {
     state.imports.cancel();
+}
+
+#[tauri::command]
+pub(crate) async fn refresh_import_tools(app: AppHandle) -> std::result::Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        refresh_manifest(&app, true).map_err(|error| format!("{error:#}"))
+    })
+    .await
+    .map_err(|_| "Se interrumpió la búsqueda de herramientas.".to_owned())?
+}
+
+fn refresh_manifest(app: &AppHandle, force: bool) -> Result<()> {
+    ensure!(
+        manifest::enabled(),
+        "La actualización de herramientas aún no está activada."
+    );
+    let state = app.state::<AppState>();
+    let _update = state.imports.manifest_update.lock();
+    let now = chrono::Utc::now().timestamp();
+    let (data, minimum) = {
+        let mut store = state.settings.lock();
+        if !force
+            && store
+                .data
+                .tools_manifest_checked_at
+                .is_some_and(|last| (0..86_400).contains(&now.saturating_sub(last)))
+        {
+            return Ok(());
+        }
+        store.data.tools_manifest_checked_at = Some(now);
+        store.save()?;
+        (
+            store.data_dir().to_path_buf(),
+            store
+                .data
+                .tools_manifest
+                .as_ref()
+                .map_or(0, |value| value.serial),
+        )
+    };
+    let update = manifest::download(&data, minimum)?;
+    let mut store = state.settings.lock();
+    let previous = store.data.tools_manifest.replace(update);
+    if let Err(error) = store.save() {
+        store.data.tools_manifest = previous;
+        return Err(error);
+    }
+    Ok(())
 }
 
 pub(crate) fn recover_on_startup(app: AppHandle) {
@@ -208,6 +267,17 @@ fn run(
     operation.check()?;
     let id = network::parse_youtube_id(url)?;
     let state = app.state::<AppState>();
+    let manifest = if manifest::enabled() {
+        state
+            .settings
+            .lock()
+            .data
+            .tools_manifest
+            .as_ref()
+            .and_then(|value| manifest::cached(value).ok())
+    } else {
+        None
+    };
     let (data_dir, root) = {
         let store = state.settings.lock();
         let current = store
@@ -257,14 +327,14 @@ fn run(
         .tempdir_in(&jobs)
         .context("No se pudo preparar el espacio temporal de importación")?;
     let working = work.path();
-    let (yt_dlp, _executable) = prepare_yt_dlp(operation, &cache, working)?;
+    let (yt_dlp, _executable) = prepare_yt_dlp(operation, &cache, working, manifest.as_ref())?;
     report(Stage::Information, None);
     let media = provider::youtube(&id, operation, working, &yt_dlp)?;
     // Start using the temporary media URL before preparing the conversion tools.
     download_audio(operation, working, &media, &report)?;
 
     report(Stage::Preparing, None);
-    let tools = Tools::prepare(operation, &cache, working)?;
+    let tools = Tools::prepare(operation, &cache, working, manifest.as_ref())?;
     report(Stage::Converting, Some(0.0));
     let encoded = convert(operation, working, &tools, &media, |fraction| {
         report(Stage::Converting, Some(fraction))
@@ -656,16 +726,33 @@ mod tests {
         assert!(imports.begin().is_err());
     }
 
+    struct TestIsolation(bool);
+
+    impl TestIsolation {
+        fn from_environment() -> Self {
+            let enabled = std::env::var_os("SONIDOS_IMPORT_TEST_ISOLATION").is_some();
+            let previous = sandbox::ENABLE_FOR_TEST.swap(enabled, Ordering::Relaxed);
+            Self(previous)
+        }
+    }
+
+    impl Drop for TestIsolation {
+        fn drop(&mut self) {
+            sandbox::ENABLE_FOR_TEST.store(self.0, Ordering::Relaxed);
+        }
+    }
+
     #[test]
     #[ignore = "requires explicitly downloaded, pinned tools in SONIDOS_IMPORT_TEST_TOOLS"]
     fn converts_and_registers_synthetic_audio_with_real_tools() {
+        let _isolation = TestIsolation::from_environment();
         let operation = operation();
         let cache = PathBuf::from(std::env::var_os("SONIDOS_IMPORT_TEST_TOOLS").unwrap())
             .canonicalize()
             .unwrap();
         let job = tempfile::tempdir().unwrap();
         let work = job.path().canonicalize().unwrap();
-        let tools = Tools::prepare(&operation, &cache, &work).unwrap();
+        let tools = Tools::prepare(&operation, &cache, &work, None).unwrap();
         let generate = arguments(&[
             "-nostdin",
             "-hide_banner",
@@ -781,6 +868,7 @@ mod tests {
     #[test]
     #[ignore = "downloads the pinned releases from GitHub, requires network access"]
     fn provisions_verified_tools_from_github() {
+        let _isolation = TestIsolation::from_environment();
         let operation = operation();
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path().canonicalize().unwrap();
@@ -788,8 +876,8 @@ mod tests {
         let work = base.join("job");
         fs::create_dir(&cache).unwrap();
         fs::create_dir(&work).unwrap();
-        let (yt_dlp, _executable) = prepare_yt_dlp(&operation, &cache, &work).unwrap();
-        let _tools = Tools::prepare(&operation, &cache, &work).unwrap();
+        let (yt_dlp, _executable) = prepare_yt_dlp(&operation, &cache, &work, None).unwrap();
+        let _tools = Tools::prepare(&operation, &cache, &work, None).unwrap();
         let args = arguments(&["--version"]);
         let version = capture(
             &operation,
@@ -807,6 +895,7 @@ mod tests {
     #[test]
     #[ignore = "uses the public YouTube link set in SONIDOS_IMPORT_TEST_URL"]
     fn resolves_public_link_metadata() {
+        let _isolation = TestIsolation::from_environment();
         let operation = operation();
         let url = std::env::var("SONIDOS_IMPORT_TEST_URL").unwrap();
         let cache = PathBuf::from(std::env::var_os("SONIDOS_IMPORT_TEST_TOOLS").unwrap())
@@ -814,13 +903,13 @@ mod tests {
             .unwrap();
         let job = tempfile::tempdir().unwrap();
         let work = job.path().canonicalize().unwrap();
-        let (yt_dlp, _executable) = prepare_yt_dlp(&operation, &cache, &work).unwrap();
+        let (yt_dlp, _executable) = prepare_yt_dlp(&operation, &cache, &work, None).unwrap();
         let id = network::parse_youtube_id(&url).unwrap();
         let media = provider::youtube(&id, &operation, &work, &yt_dlp).unwrap();
         assert!(media.duration > 0.0);
         if std::env::var_os("SONIDOS_IMPORT_TEST_YOUTUBE_DOWNLOAD").is_some() {
             download_audio(&operation, &work, &media, |_, _| {}).unwrap();
-            let tools = Tools::prepare(&operation, &cache, &work).unwrap();
+            let tools = Tools::prepare(&operation, &cache, &work, None).unwrap();
             let encoded = convert(&operation, &work, &tools, &media, |_| {}).unwrap();
             verify(&operation, &work, &tools, &encoded, &media).unwrap();
         }

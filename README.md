@@ -31,6 +31,8 @@ Si ya tenés el chat configurado, Sonidos intenta reabrirlo al iniciar. La entra
 
 En **Configurar audio**, desactivá **Cambiar automáticamente el micrófono predeterminado de Windows** si preferís elegir **CABLE Output** como micrófono directamente en Discord. Sonidos restaura la entrada anterior al aplicar esa opción. También podés elegir **Restaurar micrófono de Windows** desde el ícono de Sonidos en la bandeja para volver a la salida local.
 
+Un proceso sin ventana espera el cierre de Sonidos cuando la app administra el micrófono predeterminado de Windows. Si el proceso principal termina antes de restaurar la entrada, el guardián usa la información guardada para recuperar el micrófono de esa sesión. Los cambios manuales de entrada que hagas en Windows se respetan.
+
 ## Modos de reproducción
 
 | Modo | Lo que escuchás | Lo que se envía al chat si está activo |
@@ -59,7 +61,9 @@ En **Preferencias → Atajos del reproductor**, usá **Asignar** o **Editar**, p
 
 La app permite renombrar y mover sonidos dentro de la biblioteca. **Enviar a papelera** mueve los archivos al área privada de Sonidos. Podés restaurarlos si la ubicación original está libre. **Vaciar** los envía a la Papelera de reciclaje de Windows. La configuración guarda rutas, atajos y preferencias de audio en el directorio de datos local de la app. Sonidos trabaja con tus archivos en el equipo y no trae una biblioteca de sonidos.
 
-El contador de **sonidos detectados** cuenta los archivos MP3 que Sonidos encontró. Para enviar una carpeta a la papelera de Sonidos, mové fuera de ella los enlaces y los archivos de otros formatos. Si Windows tiene la carpeta bloqueada, salí de ella en el Explorador, cerrá los archivos en uso y volvé a intentar. Sonidos detiene el MP3 activo si pertenece a la carpeta que estás moviendo.
+El contador de **sonidos detectados** incluye los MP3 y, si activás **Incluir WAV, OGG y FLAC** en Preferencias, también esos archivos. La importación de YouTube sigue generando MP3. Para enviar una carpeta a la papelera de Sonidos, mové fuera de ella los enlaces y los archivos de formatos desactivados. Si Windows tiene la carpeta bloqueada, salí de ella en el Explorador, cerrá los archivos en uso y volvé a intentar.
+
+En Preferencias podés activar **Normalizar volumen** para que Sonidos analice los sonidos en segundo plano y ajuste la reproducción a −16 LUFS, con un refuerzo máximo de 12 dB. Con **Recortar reproducción**, en el menú de cada sonido, podés elegir el tramo que querés escuchar. El recorte se guarda en la biblioteca y conserva el archivo original.
 
 ### Importar audio
 

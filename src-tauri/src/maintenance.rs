@@ -56,6 +56,7 @@ fn known_folder(id: &GUID) -> Result<PathBuf> {
 }
 
 fn cleanup(local: &Path, roaming: &Path, operation: Operation) -> Result<()> {
+    let _lock = crate::settings::SettingsLock::acquire()?;
     for directory in [local, roaming] {
         if let Some(metadata) = metadata(directory)? {
             ensure!(

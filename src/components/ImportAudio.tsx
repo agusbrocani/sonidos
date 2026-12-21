@@ -24,6 +24,7 @@ interface ImportRequest {
   url: string;
   root: string;
   category: string;
+  refreshTools?: boolean;
 }
 
 interface ImportForm {
@@ -33,13 +34,13 @@ interface ImportForm {
 }
 
 type Notice = { kind: "success" | "cancelled"; message: string }
-  | { kind: "error"; message: string; request?: ImportRequest };
+  | { kind: "error"; message: string; request?: ImportRequest; suggestRefresh?: boolean };
 
 function ImportNotice({ notice, paused, dismiss, retry }: {
   notice: Notice;
   paused: boolean;
   dismiss: () => void;
-  retry: (request: ImportRequest) => void;
+  retry: (request: ImportRequest, refreshTools?: boolean) => void;
 }) {
   const [hovered, setHovered] = useState(false);
   const [focused, setFocused] = useState(false);
@@ -70,14 +71,19 @@ function ImportNotice({ notice, paused, dismiss, retry }: {
           dismiss();
         }}>Reintentar</button>
       )}
+      {retryRequest && notice.kind === "error" && notice.suggestRefresh && <button type="button"
+        className="text-button import-retry" onClick={() => { retry(retryRequest, true); dismiss(); }}>
+        Buscar herramientas actualizadas y reintentar
+      </button>}
     </div>
   );
 }
 
-export function ImportAudio({ library, selected, trashOpen }: {
+export function ImportAudio({ library, selected, trashOpen, toolUpdatesAvailable }: {
   library: LibrarySnapshot;
   selected: string;
   trashOpen: boolean;
+  toolUpdatesAvailable?: boolean;
 }) {
   const [form, setForm] = useState<ImportForm>();
   const [active, setActive] = useState<ImportRequest>();
@@ -113,8 +119,11 @@ export function ImportAudio({ library, selected, trashOpen }: {
       setActive(request);
       setWaiting(queue.current.length);
       setProgress(undefined);
+      let lastStage: ImportProgress["stage"] | undefined;
       try {
+        if (request.refreshTools) await api.refreshImportTools();
         const outcome = await api.importAudio(request.url, request.root, request.category, (value) => {
+          lastStage = value.stage;
           if (running.current === request) setProgress(value);
         });
         if (outcome.status === "completed") {
@@ -123,7 +132,8 @@ export function ImportAudio({ library, selected, trashOpen }: {
           notify({ kind: "cancelled", message: "Importación cancelada." });
         }
       } catch (failure) {
-        notify({ kind: "error", message: String(failure), request });
+        notify({ kind: "error", message: String(failure), request,
+          suggestRefresh: toolUpdatesAvailable && (lastStage === "information" || lastStage === "downloading") });
       } finally {
         const completed = request;
         setForm((current) => current?.request === completed ? undefined : current);
@@ -174,7 +184,16 @@ export function ImportAudio({ library, selected, trashOpen }: {
         {notices.length > 0 && <div className="import-notice-list">
           {notices.map(({ id, notice, dismiss }) => <ImportNotice key={id} notice={notice}
             paused={Boolean(form || confirmCancel)} dismiss={dismiss}
-            retry={(request) => setForm({ url: request.url, category: request.root === library.root ? request.category : selected })} />)}
+            retry={(request, refreshTools) => {
+              const category = request.root === library.root ? request.category : selected;
+              if (refreshTools && library.root) {
+                queue.current.push({ url: request.url, category, root: library.root, refreshTools: true });
+                setWaiting(queue.current.length);
+                if (!running.current) void downloadQueue();
+              } else {
+                setForm({ url: request.url, category });
+              }
+            }} />)}
         </div>}
         {active && <div className="import-active">
           <span role="status">{status}{waiting > 0 && ` · ${waiting} en espera`}</span>

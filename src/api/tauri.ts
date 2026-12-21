@@ -11,6 +11,7 @@ import type {
   OutputChange,
   OutputMode,
   PlaybackState,
+  SoundTrim,
   TrashEntry,
 } from "../types";
 
@@ -26,6 +27,7 @@ export const api = {
   importAudio: (url: string, root: string, category: string, onProgress: (value: ImportProgress) => void) =>
     invoke<ImportOutcome>("start_audio_import", { url, root, category, progress: new Channel(onProgress) }),
   cancelImport: () => invoke<void>("cancel_audio_import"),
+  refreshImportTools: () => invoke<void>("refresh_import_tools"),
   chooseRoot: async () => {
     const selected = await open({ directory: true, multiple: false, title: "Elegí la carpeta de sonidos" });
     return typeof selected === "string" ? invoke<LibrarySnapshot>("set_library_root", { path: selected }) : null;
@@ -67,6 +69,10 @@ export const api = {
   setShortcutsEnabled: (enabled: boolean) =>
     invoke<AppSettings>("set_shortcuts_enabled", { enabled }),
   setStartMinimized: (enabled: boolean) => invoke<AppSettings>("set_start_minimized", { enabled }),
+  setMediaPreferences: (prefs: Pick<AppSettings, "extraAudioFormats" | "normalizeAudio">) =>
+    invoke<AppSettings>("set_media_preferences", prefs),
+  setSoundTrim: (soundId: string, trim: SoundTrim | null) =>
+    invoke<LibrarySnapshot>("set_sound_trim", { soundId, trim }),
   trashSound: (soundId: string) => invoke<LibrarySnapshot>("trash_sound", { soundId }),
   restoreTrash: (entryId: string) => invoke<LibrarySnapshot>("restore_trash", { entryId }),
   emptyTrash: () => invoke<EmptyTrashResult>("empty_trash"),

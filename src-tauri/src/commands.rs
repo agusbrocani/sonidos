@@ -2,7 +2,7 @@ use crate::{
     AppState, default_audio,
     models::{
         AppSettings, AudioDevices, AudioSettings, BootstrapData, EmptyTrashResult, LibrarySnapshot,
-        OutputChange, OutputMode, PlaybackState, TrashEntry,
+        OutputChange, OutputMode, PlaybackState, SoundTrim, TrashEntry,
     },
     playback,
     settings::SettingsStore,
@@ -53,6 +53,8 @@ pub fn bootstrap(app: AppHandle, state: State<AppState>) -> CommandResult<Bootst
             repeat_current,
             devices,
             trash: trash_entries,
+            #[cfg(windows)]
+            tool_updates_available: crate::import_audio::manifest::enabled(),
         })
     })())
 }
@@ -596,6 +598,53 @@ pub fn set_start_minimized(state: State<AppState>, enabled: bool) -> CommandResu
 }
 
 #[tauri::command]
+pub fn set_media_preferences(
+    app: AppHandle,
+    state: State<AppState>,
+    extra_audio_formats: Option<bool>,
+    normalize_audio: Option<bool>,
+) -> CommandResult<AppSettings> {
+    command((|| {
+        let (settings, library) = {
+            let mut store = state.settings.lock();
+            let previous = store.data.settings.clone();
+            if let Some(extra) = extra_audio_formats {
+                store.data.settings.extra_audio_formats = extra;
+            }
+            if let Some(normalize) = normalize_audio {
+                store.data.settings.normalize_audio = normalize;
+            }
+            if let Err(error) = store.save() {
+                store.data.settings = previous;
+                return Err(error);
+            }
+            let library = extra_audio_formats
+                .map(|_| state.library.scan(&mut store))
+                .transpose()?;
+            (store.data.settings.clone(), library)
+        };
+        state.loudness.set_enabled(settings.normalize_audio);
+        if let Some(library) = library {
+            shortcuts::register_all(&app)?;
+            app.emit("library-changed", library)?;
+        }
+        Ok(settings)
+    })())
+}
+
+#[tauri::command]
+pub fn set_sound_trim(
+    app: AppHandle,
+    state: State<AppState>,
+    sound_id: String,
+    trim: Option<SoundTrim>,
+) -> CommandResult<LibrarySnapshot> {
+    mutate_library(&app, &state, |library, store| {
+        library.set_trim(store, &sound_id, trim)
+    })
+}
+
+#[tauri::command]
 pub fn trash_sound(
     app: AppHandle,
     state: State<AppState>,
@@ -710,7 +759,15 @@ fn sync_default_input(app: &AppHandle, state: &AppState, devices: Option<&AudioD
             state.audio.has_virtual_output(),
             devices,
             |store, endpoint| {
-                default_audio::activate(store, endpoint)?;
+                #[cfg(windows)]
+                let session = state
+                    .guardian
+                    .arm()
+                    .map_err(|error| eprintln!("{error:#}"))
+                    .ok();
+                #[cfg(not(windows))]
+                let session = None;
+                default_audio::activate(store, endpoint, session)?;
                 if let Err(error) = default_audio::verify_activation(endpoint) {
                     eprintln!("Windows no confirmó la entrada predeterminada: {error:#}");
                     emit_error(

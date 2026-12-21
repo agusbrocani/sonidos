@@ -49,7 +49,12 @@ pub struct IPolicyConfig_Vtbl {
 /// Temporarily makes the capture endpoint paired with VB-CABLE the Windows
 /// default. The previous defaults are persisted before Windows is changed so a
 /// later launch can recover from an unclean shutdown.
-pub fn activate(store: &mut SettingsStore, cpal_endpoint_id: &str) -> Result<()> {
+pub fn activate(
+    store: &mut SettingsStore,
+    cpal_endpoint_id: &str,
+    session: Option<uuid::Uuid>,
+) -> Result<()> {
+    let _lock = crate::settings::SettingsLock::acquire()?;
     let target = endpoint_id_from_cpal(cpal_endpoint_id).to_owned();
     if target.trim().is_empty() {
         bail!("Windows no informó el identificador de CABLE Output");
@@ -66,6 +71,7 @@ pub fn activate(store: &mut SettingsStore, cpal_endpoint_id: &str) -> Result<()>
 
     if store.data.default_input_restore.is_none() {
         let pending = DefaultInputRestore {
+            session,
             target_endpoint: target.clone(),
             console: current_default_endpoint(InputRole::Console).ok().flatten(),
             multimedia: current_default_endpoint(InputRole::Multimedia)
@@ -79,6 +85,11 @@ pub fn activate(store: &mut SettingsStore, cpal_endpoint_id: &str) -> Result<()>
         store
             .save()
             .context("No se pudo guardar el micrófono que debe restaurarse")?;
+    } else if let Some(pending) = store.data.default_input_restore.as_mut()
+        && pending.session != session
+    {
+        pending.session = session;
+        store.save()?;
     }
 
     let mut failures = Vec::new();
@@ -374,7 +385,7 @@ mod tests {
         let temporary = tempfile::tempdir().unwrap();
         let mut store = SettingsStore::load(temporary.path()).unwrap();
 
-        let activated = activate(&mut store, &cable);
+        let activated = activate(&mut store, &cable, None);
         let during = INPUT_ROLES.map(|role| current_default_endpoint(role).unwrap());
         let restored = restore(&mut store);
         let after = INPUT_ROLES.map(|role| current_default_endpoint(role).unwrap());

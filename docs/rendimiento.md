@@ -92,3 +92,21 @@ En Chrome sin ventana, la biblioteca sintética de 5.000 sonidos montó 25 filas
 El progreso usa eventos e interpolación local mientras hay reproducción. El resguardo pasa de una consulta cada 300 ms a una por segundo mientras la ventana está visible y el audio suena. Las pruebas con reloj simulado cubren pausa, salto, visibilidad y foco. En el flujo de reproducción, el decodificador ya se inicia antes de guardar la estadística. Se conservó la escritura inmediata del conteo para mantener su persistencia ante un cierre forzado.
 
 Al retirar la ofuscación de JavaScript, el bundle de producción pasó de 302.038 a 285.715 bytes, con un tamaño comprimido de 107,24 a 89,22 kB según Vite. La compilación conserva la minificación y desactiva los mapas del código fuente.
+
+## Validación de Sonidos 0.6.0 en Windows
+
+| Medición | Referencia | v0.6.0 |
+| --- | ---: | ---: |
+| Demora hasta el primer bloque del decodificador, p95 | 0,242 ms | 0,857 ms |
+| Mezcla de un bloque de 10 ms, p99 y máximo | 0,0032 y 0,0080 ms | 0,0251 y 0,0353 ms |
+| Resampleo de 10 s de estéreo de 44,1 a 48 kHz, mediana | 3,724 ms | 64,783 ms |
+| Escaneo inicial de 5.000 MP3, mediana | 445,98 ms | 419,80 ms |
+| Reconciliación sin cambios de 5.000 MP3, mediana | 202,49 ms | 176,26 ms |
+
+La mezcla usa el 0,25 % del tiempo del bloque en el p99. El aumento del costo del resampleo viene del filtro sinc. Equivale a aproximadamente 0,61 puntos porcentuales de un núcleo para esa operación a velocidad de reproducción. La CPU del proceso completo y el tiempo desde el atajo hasta el dispositivo requieren una medición separada. La prueba de tono del limitador midió −38,38 dB de THD+N frente a −16,84 dB de la curva anterior. El resampleo del decodificador pasó el límite de −60 dB a 44,1 y 48 kHz y el del micrófono pasó el de −50 dB de 16 a 48 kHz.
+
+Se simularon siete sesiones de tres horas con relojes iguales y con una diferencia de 1.000 ppm, bloques de 10, 20 y 50 ms, voz continua y clips periódicos. La demora se mantuvo dentro de los márgenes del plan después del asentamiento. Hubo hasta 20 ms de silencio inicial por llenado de la cola, cero vaciados posteriores al asentamiento, cero descartes y cero faltantes de clips. La capacidad reservada se mantuvo en 1.232.640 bytes durante cada sesión. Los 2.000 cambios rápidos de reproducción verificaron cero muestras de la pista anterior. La prueba ahora contempla el llenado inicial y el tiempo hasta que aparecen los saltos de bloque causados por la diferencia entre relojes.
+
+Se capturaron voz y efecto sintéticos a 48 kHz con los dispositivos reales CABLE Input y CABLE Output. El efecto apareció únicamente durante su reproducción. También se cambió la entrada de Windows a VB-CABLE y se restauraron los tres roles, con configuración temporal. La comparación de una llamada de 2 a 3 horas con un participante remoto en Discord queda pendiente.
+
+Los conteos de reproducción se guardan en lotes después de 900 ms y se vacían al salir normalmente. Una terminación forzada puede perder el lote que aún esté pendiente. La prueba con el formato de la v0.5.6 verifica que la actualización conserva atajos, biblioteca, papelera y preferencias.

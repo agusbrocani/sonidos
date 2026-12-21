@@ -1,3 +1,4 @@
+use super::sandbox::{self, Sandbox};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     ffi::{OsStr, OsString, c_void},
@@ -17,18 +18,21 @@ use windows_sys::Win32::{
     Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT},
     System::{
         JobObjects::{
-            CreateJobObjectW, JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_JOB_MEMORY,
-            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-            JobObjectExtendedLimitInformation, SetInformationJobObject, TerminateJobObject,
+            AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
+            JOB_OBJECT_LIMIT_JOB_MEMORY, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+            SetInformationJobObject, TerminateJobObject,
         },
         SystemInformation::GetSystemDirectoryW,
         Threading::{
-            BELOW_NORMAL_PRIORITY_CLASS, CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT,
-            CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
-            GetCurrentProcess, GetExitCodeProcess, InitializeProcThreadAttributeList,
-            LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-            PROC_THREAD_ATTRIBUTE_JOB_LIST, PROCESS_INFORMATION, STARTF_USESTDHANDLES,
-            STARTUPINFOEXW, UpdateProcThreadAttribute, WaitForSingleObject,
+            BELOW_NORMAL_PRIORITY_CLASS, CREATE_NO_WINDOW, CREATE_SUSPENDED,
+            CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW, CreateProcessW,
+            DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
+            GetExitCodeProcess, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
+            PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST,
+            PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, PROCESS_INFORMATION, ResumeThread,
+            STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute,
+            WaitForSingleObject,
         },
     },
 };
@@ -115,7 +119,7 @@ fn system_directory() -> Result<PathBuf> {
     Ok(PathBuf::from(OsString::from_wide(&buffer[..length])))
 }
 
-fn wide(value: &OsStr) -> Vec<u16> {
+pub(super) fn wide(value: &OsStr) -> Vec<u16> {
     value.encode_wide().chain([0]).collect()
 }
 
@@ -158,16 +162,16 @@ struct Attributes {
 }
 
 impl Attributes {
-    fn new() -> io::Result<Self> {
+    fn new(count: u32) -> io::Result<Self> {
         let mut bytes = 0;
         // The first call asks for the allocation size and is expected to fail.
-        unsafe { InitializeProcThreadAttributeList(null_mut(), 2, 0, &mut bytes) };
+        unsafe { InitializeProcThreadAttributeList(null_mut(), count, 0, &mut bytes) };
         if bytes == 0 {
             return Err(io::Error::last_os_error());
         }
         let mut storage = vec![0_usize; bytes.div_ceil(size_of::<usize>())];
         if unsafe {
-            InitializeProcThreadAttributeList(storage.as_mut_ptr().cast(), 2, 0, &mut bytes)
+            InitializeProcThreadAttributeList(storage.as_mut_ptr().cast(), count, 0, &mut bytes)
         } == 0
         {
             return Err(io::Error::last_os_error());
@@ -180,14 +184,18 @@ impl Attributes {
     }
 
     fn handles(&mut self, attribute: u32, handles: &[HANDLE]) -> io::Result<()> {
+        self.add(attribute, handles.as_ptr().cast(), size_of_val(handles))
+    }
+
+    fn add(&mut self, attribute: u32, data: *const c_void, length: usize) -> io::Result<()> {
         // Handles and their backing arrays remain live through CreateProcessW.
         if unsafe {
             UpdateProcThreadAttribute(
                 self.raw(),
                 0,
                 attribute as usize,
-                handles.as_ptr().cast(),
-                size_of_val(handles),
+                data,
+                length,
                 null_mut(),
                 null(),
             )
@@ -238,6 +246,26 @@ impl Child {
         work: &Path,
         stdout: Option<&File>,
     ) -> Result<Self> {
+        if let Some(kind) = sandbox::for_tool(executable) {
+            match Sandbox::prepare(kind, work).and_then(|sandbox| {
+                Self::spawn_once(executable, args, work, stdout, Some(&sandbox))
+            }) {
+                Ok(child) => return Ok(child),
+                Err(error) => eprintln!(
+                    "No se pudo iniciar el aislamiento {kind:?} del importador: {error:#}"
+                ),
+            }
+        }
+        Self::spawn_once(executable, args, work, stdout, None)
+    }
+
+    fn spawn_once(
+        executable: &Path,
+        args: &[OsString],
+        work: &Path,
+        stdout: Option<&File>,
+        sandbox: Option<&Sandbox>,
+    ) -> Result<Self> {
         let null_file = OpenOptions::new().read(true).write(true).open(r"\\.\NUL")?;
         let input = inheritable(&null_file)?;
         let output = inheritable(stdout.unwrap_or(&null_file))?;
@@ -274,9 +302,25 @@ impl Child {
             output.as_raw_handle(),
             error.as_raw_handle(),
         ];
-        let mut attributes = Attributes::new()?;
-        attributes.handles(PROC_THREAD_ATTRIBUTE_JOB_LIST, &jobs)?;
+        let capabilities = sandbox.and_then(Sandbox::capabilities);
+        let restricted_token = match sandbox {
+            Some(Sandbox::Network(token)) => Some(token),
+            _ => None,
+        };
+        let mut attributes = Attributes::new(
+            1 + u32::from(restricted_token.is_none()) + u32::from(capabilities.is_some()),
+        )?;
+        if restricted_token.is_none() {
+            attributes.handles(PROC_THREAD_ATTRIBUTE_JOB_LIST, &jobs)?;
+        }
         attributes.handles(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &streams)?;
+        if let Some(capabilities) = capabilities.as_ref() {
+            attributes.add(
+                PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+                std::ptr::from_ref(capabilities).cast(),
+                size_of_val(capabilities),
+            )?;
+        }
         let mut startup = STARTUPINFOEXW::default();
         startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
         startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
@@ -310,33 +354,62 @@ impl Child {
         environment.push(0);
         // Absolute executable and working directory. Buffers and inherited handles stay live
         // until CreateProcessW returns. No shell interprets the command line.
+        let image = wide(executable.as_os_str());
+        let directory = wide(work.as_os_str());
+        let flags = CREATE_NO_WINDOW
+            | CREATE_UNICODE_ENVIRONMENT
+            | BELOW_NORMAL_PRIORITY_CLASS
+            | EXTENDED_STARTUPINFO_PRESENT;
+        let environment = environment.as_ptr().cast::<c_void>();
         let started = unsafe {
-            CreateProcessW(
-                wide(executable.as_os_str()).as_ptr(),
-                arguments.as_mut_ptr(),
-                null(),
-                null(),
-                1,
-                CREATE_NO_WINDOW
-                    | CREATE_UNICODE_ENVIRONMENT
-                    | BELOW_NORMAL_PRIORITY_CLASS
-                    | EXTENDED_STARTUPINFO_PRESENT,
-                environment.as_ptr().cast::<c_void>(),
-                wide(work.as_os_str()).as_ptr(),
-                &startup.StartupInfo,
-                &mut info,
-            )
+            match restricted_token {
+                Some(token) => CreateProcessAsUserW(
+                    token.as_raw_handle(),
+                    image.as_ptr(),
+                    arguments.as_mut_ptr(),
+                    null(),
+                    null(),
+                    1,
+                    flags | CREATE_SUSPENDED,
+                    environment,
+                    directory.as_ptr(),
+                    &startup.StartupInfo,
+                    &mut info,
+                ),
+                _ => CreateProcessW(
+                    image.as_ptr(),
+                    arguments.as_mut_ptr(),
+                    null(),
+                    null(),
+                    1,
+                    flags,
+                    environment,
+                    directory.as_ptr(),
+                    &startup.StartupInfo,
+                    &mut info,
+                ),
+            }
         };
         if started == 0 {
-            return Err(io::Error::last_os_error().into());
+            return Err(io::Error::last_os_error()).context("Windows no pudo crear el proceso");
         }
-        // Both handles are owned by this call. The thread handle is unused after creation.
-        let (process, _thread) = unsafe {
+        let (process, thread) = unsafe {
             (
                 OwnedHandle::from_raw_handle(info.hProcess),
                 OwnedHandle::from_raw_handle(info.hThread),
             )
         };
+        if restricted_token.is_some() {
+            // Join the job from the parent before any code can run under the low token.
+            let assigned =
+                unsafe { AssignProcessToJobObject(job.as_raw_handle(), process.as_raw_handle()) };
+            if assigned == 0 || unsafe { ResumeThread(thread.as_raw_handle()) } == u32::MAX {
+                let error = io::Error::last_os_error();
+                unsafe { TerminateProcess(process.as_raw_handle(), 1) };
+                return Err(error)
+                    .context("No se pudo iniciar el proceso restringido dentro del job");
+            }
+        }
         Ok(Self { job, process })
     }
 
@@ -421,6 +494,75 @@ mod tests {
         assert_eq!(
             unsafe { WaitForSingleObject(descendant.as_raw_handle(), 2000) },
             WAIT_OBJECT_0
+        );
+    }
+
+    #[test]
+    fn sandbox_fixture() {
+        let Ok(request) = fs::read_to_string("sandbox-test-mode") else {
+            return;
+        };
+        let (kind, argument) = request.split_once('\n').unwrap();
+        fs::write("written-in-job.txt", b"ok").unwrap();
+        if kind == "offline" {
+            assert!(fs::read("../outside.txt").is_err());
+            let address: std::net::SocketAddr = argument.parse().unwrap();
+            assert!(
+                std::net::TcpStream::connect_timeout(&address, Duration::from_secs(1)).is_err()
+            );
+        } else {
+            assert!(fs::write("../outside.txt", b"unexpected").is_err());
+            assert!(fs::write(Path::new(argument).join("library-marker"), b"unexpected").is_err());
+        }
+    }
+
+    #[test]
+    #[ignore = "requires Windows AppContainer privileges and independent temporary profiles"]
+    fn appcontainer_blocks_files_outside_job_and_tcp() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        test_isolation(
+            sandbox::Kind::Offline,
+            &format!("offline\n{}", listener.local_addr().unwrap()),
+        );
+    }
+
+    #[test]
+    #[ignore = "requires Windows low integrity process creation"]
+    fn low_integrity_cannot_write_to_the_profile_or_library() {
+        let library = tempfile::tempdir().unwrap();
+        test_isolation(
+            sandbox::Kind::Network,
+            &format!("network\n{}", library.path().display()),
+        );
+        assert!(!library.path().join("library-marker").exists());
+    }
+
+    fn test_isolation(kind: sandbox::Kind, control: &str) {
+        let outer = tempfile::tempdir().unwrap();
+        fs::write(outer.path().join("outside.txt"), b"private test file").unwrap();
+        let work = outer.path().join("job");
+        fs::create_dir(&work).unwrap();
+        let executable = work.join("fixture.exe");
+        fs::copy(std::env::current_exe().unwrap(), &executable).unwrap();
+        fs::write(work.join("sandbox-test-mode"), control).unwrap();
+        let args = [
+            "--exact".into(),
+            "import_audio::process::tests::sandbox_fixture".into(),
+        ];
+        let sandbox = Sandbox::prepare(kind, &work).unwrap();
+        let log = File::create(work.join("fixture.log")).unwrap();
+        let mut child =
+            Child::spawn_once(&executable, &args, &work, Some(&log), Some(&sandbox)).unwrap();
+        assert_eq!(
+            child.wait(10_000).unwrap(),
+            Some(0),
+            "{}",
+            fs::read_to_string(work.join("fixture.log")).unwrap_or_default()
+        );
+        assert!(work.join("written-in-job.txt").exists());
+        assert_eq!(
+            fs::read(outer.path().join("outside.txt")).unwrap(),
+            b"private test file"
         );
     }
 

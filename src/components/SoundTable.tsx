@@ -24,6 +24,8 @@ interface Props {
   onMove: (sound: Sound) => void;
   onShortcut: (sound: Sound) => void;
   onTrash: (sound: Sound) => void;
+  onTrim?: (sound: Sound) => void;
+  extraAudioFormats?: boolean;
 }
 
 function columnAtPointer(section: HTMLTableSectionElement, event: PointerEvent) {
@@ -31,7 +33,7 @@ function columnAtPointer(section: HTMLTableSectionElement, event: PointerEvent) 
   return header && section.contains(header) ? header.dataset.column as Column : undefined;
 }
 
-export function SoundTable({ sounds, playback, selectedId, sort, layout, onLayout, onSort, onSelect, onToggle, onPlay, onRename, onMove, onShortcut, onTrash }: Props) {
+export function SoundTable({ sounds, playback, selectedId, sort, layout, onLayout, onSort, onSelect, onToggle, onPlay, onRename, onMove, onShortcut, onTrash, onTrim, extraAudioFormats }: Props) {
   const viewport = useRef<HTMLDivElement>(null);
   const header = useRef<HTMLTableSectionElement>(null);
   const firstRow = useRef<HTMLTableRowElement>(null);
@@ -288,7 +290,7 @@ export function SoundTable({ sounds, playback, selectedId, sort, layout, onLayou
                 title={sound.shortcut ? "Editar " + sound.shortcut : undefined}>
                 {sound.shortcut ? <kbd>{sound.shortcut}</kbd> : "Asignar"}
               </button>,
-              actions: <RowMenu sound={sound} onRename={onRename} onMove={onMove} onShortcut={onShortcut} onTrash={onTrash} />,
+              actions: <RowMenu sound={sound} onRename={onRename} onMove={onMove} onShortcut={onShortcut} onTrash={onTrash} onTrim={onTrim} />,
             };
             return (
               <tr key={sound.id} className={className} aria-selected={selected}
@@ -305,8 +307,8 @@ export function SoundTable({ sounds, playback, selectedId, sort, layout, onLayou
           {end < sounds.length && <tr className="table-spacer" aria-hidden="true"><td colSpan={order.length} style={{ height: (sounds.length - end) * rowHeight }} /></tr>}
         </tbody>
       </table> : <div className="empty-state">
-        <span>♫</span><h2>No hay MP3 en esta vista</h2>
-        <p>Copiá archivos MP3 a la carpeta elegida o seleccioná otra categoría.</p>
+        <span>♫</span><h2>{extraAudioFormats ? "No hay sonidos en esta vista" : "No hay MP3 en esta vista"}</h2>
+        <p>Copiá archivos {extraAudioFormats ? "de audio" : "MP3"} a la carpeta elegida o seleccioná otra categoría.</p>
       </div>}
     </div>
   );
@@ -320,7 +322,7 @@ function SortHeader({ label, field, direction, onSort }: { label: string; field:
   </button>;
 }
 
-function RowMenu({ sound, onRename, onMove, onShortcut, onTrash }: Pick<Props, "onRename" | "onMove" | "onShortcut" | "onTrash"> & { sound: Sound }) {
+function RowMenu({ sound, onRename, onMove, onShortcut, onTrash, onTrim }: Pick<Props, "onRename" | "onMove" | "onShortcut" | "onTrash" | "onTrim"> & { sound: Sound }) {
   const id = "sound-actions-" + sound.id;
   const menu = useRef<HTMLDivElement>(null);
   function run(action: (sound: Sound) => void) {
@@ -335,7 +337,8 @@ function RowMenu({ sound, onRename, onMove, onShortcut, onTrash }: Pick<Props, "
           const { top, bottom, right } = event.currentTarget.getBoundingClientRect();
           const style = menu.current!.style;
           style.right = Math.max(8, window.innerWidth - right) + "px";
-          const above = window.innerHeight - bottom < 154 && top > 154;
+          const menuHeight = onTrim ? 184 : 154;
+          const above = window.innerHeight - bottom < menuHeight && top > menuHeight;
           style.top = above ? "auto" : (bottom + 4) + "px";
           style.bottom = above ? (window.innerHeight - top + 4) + "px" : "auto";
         }}><Icon name="more" /></button>
@@ -343,6 +346,7 @@ function RowMenu({ sound, onRename, onMove, onShortcut, onTrash }: Pick<Props, "
         <button onClick={() => run(onRename)}>Renombrar</button>
         <button onClick={() => run(onMove)}>Mover</button>
         <button onClick={() => run(onShortcut)}>Atajo</button>
+        {onTrim && sound.durationMs > 0 && <button onClick={() => run(onTrim)}>Recortar reproducción</button>}
         <button className="danger" onClick={() => run(onTrash)}>Enviar a papelera</button>
       </div>
     </>

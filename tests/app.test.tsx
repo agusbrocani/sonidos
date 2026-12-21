@@ -7,6 +7,26 @@ import { bootstrap, category, emitBackend, library, mockBackend, playback, root,
 const button = (name: string | RegExp) => screen.getByRole("button", { name });
 const ready = () => screen.findByRole("heading", { name: "Todos los sonidos" });
 
+test("las opciones de formatos y normalización arrancan desactivadas y se guardan por separado", async () => {
+  const initial = bootstrap();
+  let current = initial.settings;
+  const calls = mockBackend({ set_media_preferences: (args) => (current = { ...current, ...args }) });
+  render(<App />);
+  await ready();
+  const user = userEvent.setup();
+  await user.click(button("Preferencias"));
+  const formats = screen.getByRole("checkbox", { name: "Incluir WAV, OGG y FLAC" });
+  const normal = screen.getByRole("checkbox", { name: "Normalizar volumen" });
+  expect(formats).not.toBeChecked();
+  expect(normal).not.toBeChecked();
+  await user.click(formats);
+  await user.click(normal);
+  expect(formats).toBeChecked();
+  expect(normal).toBeChecked();
+  expect(calls).toContainEqual({ command: "set_media_preferences", args: { extraAudioFormats: true } });
+  expect(calls).toContainEqual({ command: "set_media_preferences", args: { normalizeAudio: true } });
+});
+
 test("arranca con el snapshot del backend e informa si falla", async () => {
   const calls = mockBackend();
   const app = render(<App />);
