@@ -14,6 +14,8 @@ export function useSonidos() {
   const [error, setError] = useState<string>();
   const latestLibrary = useRef<LibrarySnapshot | undefined>(undefined);
   const playbackStatus = data?.playback.status;
+  const directoryOrder = sort === null;
+  const ready = data !== undefined;
 
   const replaceLibrary = useCallback((library: LibrarySnapshot) => {
     if (latestLibrary.current && latestLibrary.current.revision >= library.revision) return;
@@ -69,6 +71,10 @@ export function useSonidos() {
       window.removeEventListener("focus", refreshLibrary);
     };
   }, [replaceLibrary, replacePlayback]);
+
+  useEffect(() => {
+    if (ready) void api.setLibraryExplorerOrder(directoryOrder).catch(() => {});
+  }, [directoryOrder, ready]);
 
   useEffect(() => {
     if (!playbackStatus) return;

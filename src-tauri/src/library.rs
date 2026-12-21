@@ -49,6 +49,10 @@ impl LibraryManager {
         self.snapshot.lock().clone()
     }
 
+    pub fn revision(&self) -> u64 {
+        self.snapshot.lock().revision
+    }
+
     pub fn snapshot_after(&self, revision: u64) -> Option<LibrarySnapshot> {
         let snapshot = self.snapshot.lock();
         (snapshot.revision > revision).then(|| snapshot.clone())
@@ -236,16 +240,19 @@ impl LibraryManager {
                 || current_root_records.contains(&record.id)
                 || unavailable_paths.contains(&path_key(path))
         });
+        let mut positions = HashMap::with_capacity(store.data.sounds.len());
+        for (index, record) in store.data.sounds.iter().enumerate() {
+            positions.entry(record.id.clone()).or_insert(index);
+        }
         for record in current_records {
-            if let Some(existing) = store
-                .data
-                .sounds
-                .iter_mut()
-                .find(|known| known.id == record.id)
-            {
-                *existing = record;
-            } else {
-                store.data.sounds.push(record);
+            match positions.entry(record.id.clone()) {
+                std::collections::hash_map::Entry::Occupied(index) => {
+                    store.data.sounds[*index.get()] = record;
+                }
+                std::collections::hash_map::Entry::Vacant(index) => {
+                    index.insert(store.data.sounds.len());
+                    store.data.sounds.push(record);
+                }
             }
         }
         if store.data.sounds != known

@@ -33,6 +33,7 @@ export const api = {
   rescan: () => invoke<LibrarySnapshot>("rescan_library"),
   librarySnapshot: (afterRevision: number) =>
     invoke<LibrarySnapshot | null>("library_snapshot", { afterRevision }),
+  setLibraryExplorerOrder: (enabled: boolean) => invoke<void>("set_library_explorer_order", { enabled }),
   createCategory: (parent: string, name: string) =>
     invoke<LibrarySnapshot>("create_category", { parent, name }),
   renameCategory: (path: string, name: string) =>

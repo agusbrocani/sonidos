@@ -97,6 +97,11 @@ pub fn library_snapshot(state: State<AppState>, after_revision: u64) -> Option<L
 }
 
 #[tauri::command]
+pub fn set_library_explorer_order(state: State<AppState>, enabled: bool) {
+    state.directory_order.lock().set_enabled(enabled);
+}
+
+#[tauri::command]
 pub fn create_category(
     app: AppHandle,
     state: State<AppState>,

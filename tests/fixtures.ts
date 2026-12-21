@@ -64,6 +64,7 @@ export function mockBackend(overrides: Record<string, Handler> = {}) {
     bootstrap: () => initial,
     get_playback_state: () => initial.playback,
     library_snapshot: () => null,
+    set_library_explorer_order: () => undefined,
     set_playback_queue: () => undefined,
     "plugin:app|version": () => "0.5.6",
     ...overrides,

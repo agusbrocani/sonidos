@@ -44,6 +44,7 @@ pub struct AppState {
     shortcut_bindings: ShortcutBindings,
     pressed_shortcuts: PressedShortcuts,
     watcher_generation: AtomicU64,
+    directory_order: Mutex<watcher::DirectoryOrder>,
     #[cfg(windows)]
     imports: import_audio::Imports,
 }
@@ -85,6 +86,7 @@ pub fn run() {
                 shortcut_bindings: Mutex::new(HashMap::new()),
                 pressed_shortcuts: Mutex::new(HashSet::new()),
                 watcher_generation: AtomicU64::new(0),
+                directory_order: Mutex::default(),
                 #[cfg(windows)]
                 imports: import_audio::Imports::default(),
             });
@@ -117,6 +119,7 @@ pub fn run() {
             commands::set_library_root,
             commands::rescan_library,
             commands::library_snapshot,
+            commands::set_library_explorer_order,
             commands::create_category,
             commands::rename_category,
             commands::delete_category,
