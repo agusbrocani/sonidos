@@ -1,5 +1,5 @@
 use crate::{
-    file_move::move_without_replace,
+    file_move::move_between_volumes,
     library::{LibraryManager, is_reparse_point},
     models::{
         EmptyTrashFailure, EmptyTrashResult, LibrarySnapshot, SoundIndexRecord, TrashContents,
@@ -124,7 +124,7 @@ fn put_in_trash(
     });
     if let Err(error) = store.save() {
         store.data = previous_data;
-        move_without_replace(&target, &source).with_context(|| {
+        move_between_volumes(&target, &source).with_context(|| {
             format!(
                 "No se guardó el registro ({error:#}). El contenido sigue recuperable en {}",
                 target.display()
@@ -187,7 +187,7 @@ pub fn restore(
     }
     let parent = target.parent().context("La ruta original no es válida")?;
     fs::create_dir_all(parent).context("No se pudo recrear la categoría original")?;
-    move_without_replace(&source, &target).context("No se pudo restaurar el contenido")?;
+    move_between_volumes(&source, &target).context("No se pudo restaurar el contenido")?;
     store.data.trash.remove(index);
     match entry.contents {
         TrashContents::Category { category_sounds } => {
@@ -221,7 +221,7 @@ pub fn restore(
     }
     if let Err(error) = store.save() {
         store.data = previous_data;
-        move_without_replace(&target, &source).with_context(|| {
+        move_between_volumes(&target, &source).with_context(|| {
             format!(
                 "No se guardó el registro ({error:#}). El contenido quedó en {}",
                 target.display()
@@ -247,7 +247,7 @@ fn check_ancestors(path: &Path) -> Result<()> {
 }
 
 fn move_into_trash(source: &Path, target: &Path, is_category: bool) -> Result<()> {
-    let mut result = move_without_replace(source, target);
+    let mut result = move_between_volumes(source, target);
     if is_category && cfg!(windows) {
         // A decoder or Explorer may still be releasing a handle to this folder.
         for _ in 0..3 {
@@ -258,15 +258,10 @@ fn move_into_trash(source: &Path, target: &Path, is_category: bool) -> Result<()
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(45));
-            result = move_without_replace(source, target);
+            result = move_between_volumes(source, target);
         }
     }
     if let Err(error) = result {
-        if cfg!(windows) && error.raw_os_error() == Some(17) {
-            bail!(
-                "El contenido y la papelera de Sonidos están en unidades distintas. Podés usar la Papelera de reciclaje de Windows desde el Explorador."
-            );
-        }
         if is_category
             && (error.kind() == std::io::ErrorKind::PermissionDenied
                 || (cfg!(windows) && matches!(error.raw_os_error(), Some(32 | 33))))
@@ -506,6 +501,62 @@ mod tests {
             .map(|record| record.id.as_str())
             .collect();
         assert_eq!(at_path, [id.as_str()]);
+    }
+
+    #[test]
+    fn sends_and_restores_between_volumes_and_undoes_a_failed_save() {
+        crate::file_move::OTHER_VOLUME.set(true);
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path().join("library");
+        fs::create_dir_all(root.join("category").join("nested")).unwrap();
+        let sound = root.join("sound.mp3");
+        let nested = root.join("category").join("nested").join("inner.mp3");
+        write_test_mp3(&sound);
+        write_test_mp3(&nested);
+        let dated = |path: &Path| {
+            let modified = fs::metadata(path).unwrap().modified().unwrap();
+            (fs::read(path).unwrap(), modified)
+        };
+        let (sound_before, nested_before) = (dated(&sound), dated(&nested));
+        let mut store = SettingsStore::load(&scratch.path().join("settings")).unwrap();
+        store.data.settings.root = Some(root.to_string_lossy().into_owned());
+        let library = LibraryManager::default();
+        let id = |snapshot: &LibrarySnapshot, name: &str| {
+            let sound = snapshot.sounds.iter().find(|sound| sound.name == name);
+            sound.unwrap().id.clone()
+        };
+        let initial = library.scan(&mut store).unwrap();
+        let (sound_id, nested_id) = (id(&initial, "sound"), id(&initial, "inner"));
+
+        move_sound_to_trash(&library, &mut store, &sound_id).unwrap();
+        assert!(!sound.exists());
+        let entry = store.data.trash[0].clone();
+        assert_eq!(dated(Path::new(&entry.trashed_path)), sound_before);
+        restore(&library, &mut store, &entry.id).unwrap();
+        assert_eq!(dated(&sound), sound_before);
+
+        move_category_to_trash(&library, &mut store, "category", |_| {}).unwrap();
+        assert!(!root.join("category").exists());
+        let entry = store.data.trash[0].id.clone();
+        let restored = restore(&library, &mut store, &entry).unwrap();
+        assert_eq!(dated(&nested), nested_before);
+        assert_eq!(id(&restored, "inner"), nested_id);
+
+        // When the index cannot be saved, the content goes back.
+        move_sound_to_trash(&library, &mut store, &sound_id).unwrap();
+        let trashed = PathBuf::from(&store.data.trash[0].trashed_path);
+        let settings = store.data_dir().join("sonidos.json");
+        fs::remove_file(&settings).unwrap();
+        fs::create_dir(&settings).unwrap();
+        let entry = store.data.trash[0].id.clone();
+        assert!(restore(&library, &mut store, &entry).is_err());
+        assert!(!sound.exists());
+        assert_eq!(dated(&trashed), sound_before);
+        assert!(move_sound_to_trash(&library, &mut store, &nested_id).is_err());
+        assert_eq!(dated(&nested), nested_before);
+        assert_eq!(store.data.trash.len(), 1);
+        let trash = fs::read_dir(store.data_dir().join("trash")).unwrap();
+        assert_eq!(trash.count(), 1);
     }
 
     #[test]
