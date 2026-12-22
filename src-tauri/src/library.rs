@@ -108,7 +108,10 @@ impl LibraryManager {
 
         let mut dirs = BTreeMap::<String, usize>::new();
         let mut candidates = Vec::new();
+        // Files and folders that exist but could not be read. Their sounds
+        // leave the list and keep their saved metadata until they can be read.
         let mut unavailable_paths = HashSet::new();
+        let mut unavailable_folders = Vec::new();
         let mut warnings = Vec::new();
         let failures = std::mem::take(&mut *self.failures.lock());
         let mut seen_failures = HashMap::new();
@@ -126,6 +129,7 @@ impl LibraryManager {
             let entry = match entry {
                 Ok(value) => value,
                 Err(error) => {
+                    unavailable_folders.push(error.path().unwrap_or(&root).to_path_buf());
                     warnings.push(format!("No se pudo leer una ruta: {error}"));
                     continue;
                 }
@@ -146,12 +150,15 @@ impl LibraryManager {
                 Ok(Probe::Ready(value)) => candidates.push(value),
                 Ok(Probe::Invalid(fingerprint, warning)) => {
                     warnings.push(warning.clone());
+                    unavailable_paths.insert(path_key(entry.path()));
                     seen_failures.insert(path_key(entry.path()), (fingerprint, warning));
                 }
-                Err(error) if temporarily_unavailable(&error) => {
+                Err(error) => {
                     unavailable_paths.insert(path_key(entry.path()));
+                    if !temporarily_unavailable(&error) {
+                        warnings.push(format!("{}: {error:#}", entry.path().display()));
+                    }
                 }
-                Err(error) => warnings.push(format!("{}: {error:#}", entry.path().display())),
             }
         }
         *self.failures.lock() = seen_failures;
@@ -256,6 +263,9 @@ impl LibraryManager {
             !path.starts_with(&root)
                 || current_root_records.contains(&record.id)
                 || unavailable_paths.contains(&path_key(path))
+                || unavailable_folders
+                    .iter()
+                    .any(|folder| path.starts_with(folder))
                 || (!extra_audio && is_sound_file(path, true) && !is_sound_file(path, false))
         });
         let mut positions = HashMap::with_capacity(store.data.sounds.len());
@@ -989,6 +999,63 @@ mod tests {
         let mut store = SettingsStore::load(&scratch.path().join("settings")).unwrap();
         store.data.settings.root = Some(root.to_string_lossy().into_owned());
         (scratch, root, store, LibraryManager::default())
+    }
+
+    #[test]
+    fn a_file_read_while_it_is_rewritten_keeps_its_metadata() {
+        let (_scratch, root, mut store, library) = edit_fixture();
+        let path = root.join("hola.mp3");
+        write_test_mp3(&path);
+        let complete = fs::read(&path).unwrap();
+        let first = library.scan(&mut store).unwrap().sounds.remove(0);
+        store.data.sounds[0].shortcut = Some("Control+1".into());
+        library.record_play(&mut store, &first.id).unwrap();
+
+        fs::write(&path, b"").unwrap();
+        let rewriting = library.scan(&mut store).unwrap();
+        assert!(rewriting.sounds.is_empty());
+        assert_eq!(rewriting.warnings.len(), 1);
+
+        fs::write(&path, complete).unwrap();
+        let finished = library.scan(&mut store).unwrap();
+        assert!(finished.warnings.is_empty());
+        assert_eq!(finished.sounds[0].id, first.id);
+        assert_eq!(finished.sounds[0].shortcut.as_deref(), Some("Control+1"));
+        assert_eq!(finished.sounds[0].stats.play_count, 1);
+        assert_eq!(
+            finished.sounds[0].stats.added_at_ms,
+            first.stats.added_at_ms
+        );
+
+        // A file that is really gone still leaves the index.
+        fs::remove_file(&path).unwrap();
+        library.scan(&mut store).unwrap();
+        assert!(store.data.sounds.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_folder_keeps_the_metadata_of_its_sounds() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (_scratch, root, mut store, library) = edit_fixture();
+        let folder = root.join("Voces");
+        fs::create_dir(&folder).unwrap();
+        write_test_mp3(&folder.join("hola.mp3"));
+        let first = library.scan(&mut store).unwrap().sounds.remove(0);
+        store.data.sounds[0].shortcut = Some("Control+1".into());
+
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o000)).unwrap();
+        // The administrator can read the folder anyway.
+        let unreadable = fs::read_dir(&folder).is_err();
+        let hidden = library.scan(&mut store).unwrap();
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
+        if unreadable {
+            assert!(hidden.sounds.is_empty() && !hidden.warnings.is_empty());
+        }
+        let recovered = library.scan(&mut store).unwrap();
+        assert_eq!(recovered.sounds[0].id, first.id);
+        assert_eq!(recovered.sounds[0].shortcut.as_deref(), Some("Control+1"));
     }
 
     #[test]
