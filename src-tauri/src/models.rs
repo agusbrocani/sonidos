@@ -100,6 +100,10 @@ pub struct SoundIndexRecord {
     pub trim: Option<SoundTrim>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub loudness: Option<MeasuredLoudness>,
+    /// When the file was first missing, in milliseconds since the epoch. The
+    /// record keeps the sound's data in case the file returns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missing_since_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

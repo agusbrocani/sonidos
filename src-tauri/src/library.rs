@@ -20,11 +20,17 @@ use symphonia::core::{
 use uuid::Uuid;
 use walkdir::WalkDir;
 
+/// How long the data of a sound whose file is missing waits for it.
+const MISSING_RECORD_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+
 #[derive(Default)]
 pub struct LibraryManager {
     snapshot: Mutex<LibrarySnapshot>,
     explorer_orders: Mutex<Option<(PathBuf, FolderOrders)>>,
     failures: Mutex<HashMap<String, (Fingerprint, String)>>,
+    /// Shortcuts that returning sounds left with their new owner. They stay
+    /// listed for the session, so a later scan publishes nothing new.
+    notices: Mutex<Vec<String>>,
 }
 
 impl LibraryManager {
@@ -81,6 +87,7 @@ impl LibraryManager {
                 .map(|sound| (sound.relative_path.as_str(), sound))
                 .collect()
         } else {
+            self.notices.lock().clear();
             HashMap::new()
         };
         let trash_root = store.data_dir().join("trash");
@@ -94,10 +101,16 @@ impl LibraryManager {
             bail!("El espacio privado de importación no se puede usar como biblioteca");
         }
         let known = store.data.sounds.clone();
-        let exact: HashMap<String, &SoundIndexRecord> = known
-            .iter()
-            .map(|item| (path_key(Path::new(&item.absolute_path)), item))
-            .collect();
+        let mut exact: HashMap<String, &SoundIndexRecord> = HashMap::new();
+        for item in &known {
+            let slot = exact
+                .entry(path_key(Path::new(&item.absolute_path)))
+                .or_insert(item);
+            // A sound in the library wins over a missing one with its path.
+            if slot.missing_since_ms.is_some() && item.missing_since_ms.is_none() {
+                *slot = item;
+            }
+        }
         let mut fingerprint_matches: HashMap<Fingerprint, Vec<&SoundIndexRecord>> = HashMap::new();
         for item in &known {
             fingerprint_matches
@@ -192,7 +205,29 @@ impl LibraryManager {
                 .map(|known| known.id.clone())
                 .or_else(|| cached_sound.map(|sound| sound.id.clone()))
                 .unwrap_or_else(|| Uuid::new_v4().to_string());
-            let shortcut = chosen.and_then(|known| known.shortcut.clone());
+            let mut shortcut = chosen.and_then(|known| known.shortcut.clone());
+            // A missing sound freed its shortcut. If someone else took it,
+            // the new owner keeps it.
+            if chosen.is_some_and(|known| known.missing_since_ms.is_some())
+                && let Some(value) = shortcut.as_deref()
+                && (crate::shortcuts::in_use(&store.data, value)
+                    || current_records.iter().any(|record: &SoundIndexRecord| {
+                        record
+                            .shortcut
+                            .as_deref()
+                            .is_some_and(|other| crate::shortcuts::same_shortcut(other, value))
+                    }))
+            {
+                let name = item
+                    .absolute
+                    .file_stem()
+                    .unwrap_or_default()
+                    .to_string_lossy();
+                self.notices.lock().push(format!(
+                    "«{name}» volvió a la biblioteca sin el atajo {value}, porque ya lo usa otro sonido o acción."
+                ));
+                shortcut = None;
+            }
             let loudness = chosen
                 .filter(|record| record.fingerprint == item.fingerprint)
                 .and_then(|record| record.loudness);
@@ -247,6 +282,7 @@ impl LibraryManager {
                 stats,
                 trim,
                 loudness,
+                missing_since_ms: None,
             });
         }
         if let Some((folder, orders)) = self.explorer_orders.lock().as_ref()
@@ -258,15 +294,29 @@ impl LibraryManager {
             .iter()
             .map(|record| record.id.clone())
             .collect();
-        store.data.sounds.retain(|record| {
+        let current_paths: HashSet<String> = current_records
+            .iter()
+            .map(|record| path_key(Path::new(&record.absolute_path)))
+            .collect();
+        store.data.sounds.retain_mut(|record| {
             let path = Path::new(&record.absolute_path);
-            !path.starts_with(&root)
+            if !path.starts_with(&root)
                 || current_root_records.contains(&record.id)
                 || unavailable_paths.contains(&path_key(path))
                 || unavailable_folders
                     .iter()
                     .any(|folder| path.starts_with(folder))
                 || (!extra_audio && is_sound_file(path, true) && !is_sound_file(path, false))
+            {
+                return true;
+            }
+            // The file is gone. Its data waits for it, unless another sound
+            // took its path.
+            if current_paths.contains(&path_key(path)) {
+                return false;
+            }
+            let since = *record.missing_since_ms.get_or_insert(indexed_at_ms);
+            indexed_at_ms - since < MISSING_RECORD_MS
         });
         let mut positions = HashMap::with_capacity(store.data.sounds.len());
         for (index, record) in store.data.sounds.iter().enumerate() {
@@ -293,6 +343,7 @@ impl LibraryManager {
                 "No se pudo guardar el índice de Sonidos: {error:#}"
             ));
         }
+        warnings.extend(self.notices.lock().iter().cloned());
         let categories = dirs
             .into_iter()
             .map(|(relative_path, child_count)| Category {
@@ -1027,10 +1078,154 @@ mod tests {
             first.stats.added_at_ms
         );
 
-        // A file that is really gone still leaves the index.
+        // A file that is really gone leaves the list, and its data waits.
         fs::remove_file(&path).unwrap();
+        assert!(library.scan(&mut store).unwrap().sounds.is_empty());
+        assert!(store.data.sounds[0].missing_since_ms.is_some());
+    }
+
+    fn assign_shortcut(store: &mut SettingsStore, file: &str, value: &str) {
+        let record = store
+            .data
+            .sounds
+            .iter_mut()
+            .find(|record| record.absolute_path.ends_with(file))
+            .unwrap();
+        record.shortcut = Some(value.into());
+    }
+
+    #[test]
+    fn a_sound_that_leaves_and_returns_keeps_its_data() {
+        let (scratch, root, mut store, library) = edit_fixture();
+        let path = root.join("hola.mp3");
+        write_test_mp3(&path);
+        let first = library.scan(&mut store).unwrap().sounds.remove(0);
+        let trim = SoundTrim {
+            start_ms: 0,
+            end_ms: 50,
+        };
+        store.data.sounds[0].shortcut = Some("Control+1".into());
+        store.data.sounds[0].trim = Some(trim);
+        library.record_play(&mut store, &first.id).unwrap();
+
+        let outside = scratch.path().join("hola.mp3");
+        fs::rename(&path, &outside).unwrap();
+        let gone = library.scan(&mut store).unwrap();
+        assert!(gone.sounds.is_empty());
+        assert_eq!(store.data.sounds.len(), 1);
+        assert!(store.data.sounds[0].missing_since_ms.is_some());
+
+        // A scan without changes neither saves nor publishes.
+        let settings = store.data_dir().join("sonidos.json");
+        let saved_at = fs::metadata(&settings).unwrap().modified().unwrap();
+        let backup = fs::read(store.data_dir().join("sonidos.json.bak")).unwrap();
+        assert_eq!(library.scan(&mut store).unwrap().revision, gone.revision);
+        assert_eq!(
+            fs::metadata(&settings).unwrap().modified().unwrap(),
+            saved_at
+        );
+        assert_eq!(
+            fs::read(store.data_dir().join("sonidos.json.bak")).unwrap(),
+            backup
+        );
+
+        fs::rename(&outside, &path).unwrap();
+        let back = library.scan(&mut store).unwrap().sounds.remove(0);
+        assert_eq!(back.id, first.id);
+        assert_eq!(back.shortcut.as_deref(), Some("Control+1"));
+        assert_eq!(back.trim, Some(trim));
+        assert_eq!(back.stats.play_count, 1);
+        assert_eq!(back.stats.added_at_ms, first.stats.added_at_ms);
+        assert_eq!(store.data.sounds.len(), 1);
+        assert_eq!(store.data.sounds[0].missing_since_ms, None);
+    }
+
+    #[test]
+    fn a_returning_sound_is_found_by_fingerprint_in_another_folder() {
+        let (scratch, root, mut store, library) = edit_fixture();
+        fs::create_dir(root.join("Otra")).unwrap();
+        let path = root.join("hola.mp3");
+        write_test_mp3(&path);
+        let first = library.scan(&mut store).unwrap().sounds.remove(0);
+        assign_shortcut(&mut store, "hola.mp3", "Control+1");
+        let outside = scratch.path().join("hola.mp3");
+        fs::rename(&path, &outside).unwrap();
         library.scan(&mut store).unwrap();
-        assert!(store.data.sounds.is_empty());
+
+        fs::rename(&outside, root.join("Otra").join("renombrado.mp3")).unwrap();
+        let back = library.scan(&mut store).unwrap().sounds.remove(0);
+        assert_eq!(back.id, first.id);
+        assert_eq!(back.shortcut.as_deref(), Some("Control+1"));
+        assert_eq!(store.data.sounds.len(), 1);
+    }
+
+    #[test]
+    fn a_missing_sound_is_forgotten_after_30_days() {
+        let (_scratch, root, mut store, library) = edit_fixture();
+        for name in ["reciente.mp3", "viejo.mp3"] {
+            write_test_mp3(&root.join(name));
+        }
+        library.scan(&mut store).unwrap();
+        for name in ["reciente.mp3", "viejo.mp3"] {
+            fs::remove_file(root.join(name)).unwrap();
+        }
+        library.scan(&mut store).unwrap();
+        assert_eq!(store.data.sounds.len(), 2);
+
+        let day = 24 * 60 * 60 * 1000;
+        let now = Utc::now().timestamp_millis();
+        for record in &mut store.data.sounds {
+            let days = if record.absolute_path.ends_with("viejo.mp3") {
+                31
+            } else {
+                29
+            };
+            record.missing_since_ms = Some(now - days * day);
+        }
+        library.scan(&mut store).unwrap();
+        assert_eq!(store.data.sounds.len(), 1);
+        assert!(store.data.sounds[0].absolute_path.ends_with("reciente.mp3"));
+    }
+
+    #[test]
+    fn a_missing_sound_frees_its_shortcut_and_returns_without_a_taken_one() {
+        let (scratch, root, mut store, library) = edit_fixture();
+        write_test_mp3(&root.join("primero.mp3"));
+        write_test_mp3(&root.join("segundo.mp3"));
+        // A different size gives the second sound its own fingerprint.
+        let mut longer = fs::read(root.join("segundo.mp3")).unwrap();
+        longer.extend_from_within(..417);
+        fs::write(root.join("segundo.mp3"), longer).unwrap();
+        library.scan(&mut store).unwrap();
+        assign_shortcut(&mut store, "primero.mp3", "Control+1");
+
+        let outside = scratch.path().join("primero.mp3");
+        fs::rename(root.join("primero.mp3"), &outside).unwrap();
+        library.scan(&mut store).unwrap();
+        assert!(!crate::shortcuts::in_use(&store.data, "Control+1"));
+        let sounds = crate::shortcuts::assignments(&store.data);
+        assert!(
+            !sounds
+                .iter()
+                .any(|(target, _)| target.starts_with("sound:"))
+        );
+
+        assign_shortcut(&mut store, "segundo.mp3", "Control+1");
+        fs::rename(&outside, root.join("primero.mp3")).unwrap();
+        let back = library.scan(&mut store).unwrap();
+        let shortcut = |name: &str| {
+            let sound = back.sounds.iter().find(|sound| sound.name == name);
+            sound.unwrap().shortcut.as_deref()
+        };
+        assert_eq!(shortcut("primero"), None);
+        assert_eq!(shortcut("segundo"), Some("Control+1"));
+        assert!(
+            back.warnings
+                .iter()
+                .any(|warning| warning.contains("primero") && warning.contains("Control+1"))
+        );
+        // The notice stays without publishing the same library again.
+        assert_eq!(library.scan(&mut store).unwrap().revision, back.revision);
     }
 
     #[cfg(unix)]
@@ -1370,6 +1565,7 @@ mod tests {
             stats: Default::default(),
             trim: None,
             loudness: None,
+            missing_since_ms: None,
         });
         move_file_preserving_id(&mut store, "stable-id", &source, &target).unwrap();
         let record = store

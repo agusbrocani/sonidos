@@ -215,6 +215,7 @@ pub fn restore(
                 stats,
                 trim,
                 loudness,
+                missing_since_ms: None,
             });
         }
     }
@@ -470,6 +471,41 @@ mod tests {
             owners.map(|record| &record.id).collect::<Vec<_>>(),
             [&first]
         );
+    }
+
+    #[test]
+    fn restoring_over_a_missing_sound_leaves_one_record_for_the_path() {
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path().join("library");
+        fs::create_dir(&root).unwrap();
+        let path = root.join("sound.mp3");
+        write_test_mp3(&path);
+        let mut store = SettingsStore::load(&scratch.path().join("settings")).unwrap();
+        store.data.settings.root = Some(root.to_string_lossy().into_owned());
+        let library = LibraryManager::default();
+        let id = library.scan(&mut store).unwrap().sounds[0].id.clone();
+        move_sound_to_trash(&library, &mut store, &id).unwrap();
+
+        // Another file takes the path and then leaves the library.
+        let mut other = fs::read(store.data.trash[0].trashed_path.clone()).unwrap();
+        other.extend_from_within(..417);
+        fs::write(&path, other).unwrap();
+        library.scan(&mut store).unwrap();
+        fs::remove_file(&path).unwrap();
+        library.scan(&mut store).unwrap();
+
+        let entry = store.data.trash[0].id.clone();
+        let restored = restore(&library, &mut store, &entry).unwrap();
+        assert_eq!(restored.sounds[0].id, id);
+        let saved = SettingsStore::load(store.data_dir()).unwrap();
+        let at_path: Vec<_> = saved
+            .data
+            .sounds
+            .iter()
+            .filter(|record| record.absolute_path.ends_with("sound.mp3"))
+            .map(|record| record.id.as_str())
+            .collect();
+        assert_eq!(at_path, [id.as_str()]);
     }
 
     #[test]

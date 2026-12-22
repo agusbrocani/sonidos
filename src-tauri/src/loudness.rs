@@ -307,6 +307,7 @@ mod tests {
             stats: Default::default(),
             trim: None,
             loudness,
+            missing_since_ms: None,
         };
         let records = [
             record("nuevo", None),

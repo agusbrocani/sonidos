@@ -1,4 +1,4 @@
-use crate::{AppState, commands, settings::PersistedData};
+use crate::{AppState, commands, models::SoundIndexRecord, settings::PersistedData};
 use anyhow::{Context, Result, bail};
 use std::{
     collections::{HashMap, HashSet},
@@ -49,23 +49,7 @@ pub fn register_all(app: &AppHandle) -> Result<()> {
     {
         return Ok(());
     }
-    let store = state.settings.lock();
-    let mut assignments = Vec::new();
-    assignments.extend(
-        store
-            .data
-            .settings
-            .action_shortcuts
-            .iter()
-            .map(|(action, value)| (format!("action:{action}"), value.clone())),
-    );
-    assignments.extend(store.data.sounds.iter().filter_map(|sound| {
-        sound
-            .shortcut
-            .clone()
-            .map(|value| (format!("sound:{}", sound.id), value))
-    }));
-    drop(store);
+    let assignments = assignments(&state.settings.lock().data);
     let failures = register_each(assignments, |shortcut, target| {
         app.global_shortcut()
             .register(shortcut)
@@ -80,6 +64,22 @@ pub fn register_all(app: &AppHandle) -> Result<()> {
         bail!("{}", failures.join("; "));
     }
     Ok(())
+}
+
+/// The shortcuts to register, with their action or sound.
+pub(crate) fn assignments(data: &PersistedData) -> Vec<(String, String)> {
+    let actions = data
+        .settings
+        .action_shortcuts
+        .iter()
+        .map(|(action, value)| (format!("action:{action}"), value.clone()));
+    let sounds = present(data).filter_map(|sound| {
+        sound
+            .shortcut
+            .clone()
+            .map(|value| (format!("sound:{}", sound.id), value))
+    });
+    actions.chain(sounds).collect()
 }
 
 /// Registers every assignment that works and describes the ones that do not,
@@ -105,20 +105,24 @@ fn register_each(
     failures
 }
 
+/// The sounds whose file is in the library. A missing sound does not hold its
+/// shortcut, so it neither registers it nor blocks it for others.
+fn present(data: &PersistedData) -> impl Iterator<Item = &SoundIndexRecord> {
+    data.sounds
+        .iter()
+        .filter(|sound| sound.missing_since_ms.is_none())
+}
+
 /// Whether another action or sound of the index already uses `accelerator`.
 pub(crate) fn in_use(data: &PersistedData, accelerator: &str) -> bool {
     data.settings
         .action_shortcuts
         .values()
-        .chain(
-            data.sounds
-                .iter()
-                .filter_map(|sound| sound.shortcut.as_ref()),
-        )
+        .chain(present(data).filter_map(|sound| sound.shortcut.as_ref()))
         .any(|other| same_shortcut(other, accelerator))
 }
 
-fn same_shortcut(left: &str, right: &str) -> bool {
+pub(crate) fn same_shortcut(left: &str, right: &str) -> bool {
     match (left.parse::<Shortcut>(), right.parse::<Shortcut>()) {
         (Ok(left), Ok(right)) => left.to_string() == right.to_string(),
         _ => false,
@@ -178,7 +182,7 @@ pub fn validate_unique(app: &AppHandle, target: &str, accelerator: Option<&str>)
             bail!("Ese atajo ya está asignado a {action}");
         }
     }
-    for sound in &store.data.sounds {
+    for sound in present(&store.data) {
         if target != format!("sound:{}", sound.id)
             && sound
                 .shortcut
