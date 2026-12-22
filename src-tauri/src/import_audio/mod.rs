@@ -25,11 +25,12 @@ use std::{
 use storage::{Directory, ensure_space, file_size, read_limited};
 use tauri::{AppHandle, Manager, ipc::Channel};
 use tools::{
-    MAX_DURATION, MAX_INPUT, MAX_OUTPUT, MEDIA_DOWNLOAD_TIMEOUT, MIB, RateMeter, Tools, arguments,
-    capture, fetch_chunked, prepare_yt_dlp,
+    MAX_DURATION, MAX_INPUT, MAX_OUTPUT, MEDIA_DOWNLOAD_TIMEOUT, MIB, RateMeter,
+    TOOL_DOWNLOAD_TIMEOUT, Tools, arguments, capture, fetch_chunked, prepare_yt_dlp,
 };
 
-const JOB_TIMEOUT: Duration = Duration::from_secs(8 * 60);
+/// Eight minutes for the audio, plus the two tool packages of the first use.
+const JOB_TIMEOUT: Duration = Duration::from_secs(8 * 60 + 2 * TOOL_DOWNLOAD_TIMEOUT.as_secs());
 pub(crate) const DATA_FOLDER: &str = "import-audio";
 
 #[derive(Default)]
