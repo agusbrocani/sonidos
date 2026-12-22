@@ -318,6 +318,17 @@ impl LibraryManager {
         Ok(Path::new(root).join(&sound.relative_path))
     }
 
+    /// Keeps the items whose sound is listed, without copying the library.
+    pub fn retain_listed<T>(&self, items: &mut Vec<T>, id: impl Fn(&T) -> &str) {
+        let snapshot = self.snapshot.lock();
+        let listed: HashSet<&str> = snapshot
+            .sounds
+            .iter()
+            .map(|sound| sound.id.as_str())
+            .collect();
+        items.retain(|item| listed.contains(id(item)));
+    }
+
     pub fn sound(&self, id: &str) -> Option<Sound> {
         self.snapshot
             .lock()

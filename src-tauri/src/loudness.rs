@@ -1,13 +1,12 @@
 use crate::{
     AppState,
     audio::StereoDownmix,
-    models::{Fingerprint, MeasuredLoudness},
+    models::{Fingerprint, MeasuredLoudness, SoundIndexRecord},
 };
 use anyhow::{Context, Result};
 use ebur128::{EbuR128, Mode};
 use parking_lot::{Condvar, Mutex};
 use std::{
-    collections::HashSet,
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
     thread,
@@ -76,15 +75,13 @@ pub(crate) fn monitor(app: AppHandle) -> Result<()> {
                 let mut sleeping = state.loudness.sleeping.lock();
                 while !state.loudness.enabled() { state.loudness.signal.wait(&mut sleeping); }
             }
-            let tasks = {
-                let store = state.settings.lock();
-                let ids: HashSet<_> = state.library.snapshot().sounds.into_iter().map(|sound| sound.id).collect();
-                store.data.sounds.iter().filter(|record| {
-                    record.loudness.and_then(|value| value.centi_dbtp).is_none() && ids.contains(&record.id)
-                })
-                    .map(|record| (PathBuf::from(&record.absolute_path), record.fingerprint.clone())).collect::<Vec<_>>()
-            };
-            for (path, fingerprint) in tasks {
+            let mut tasks = pending(&state.settings.lock().data.sounds);
+            // Most checks find nothing to measure, so the library is consulted
+            // only when there is work, and without copying it.
+            if !tasks.is_empty() {
+                state.library.retain_listed(&mut tasks, |(id, ..)| id);
+            }
+            for (_, path, fingerprint) in tasks {
                 if !state.loudness.enabled() { break; }
                 let measured = match analyze(&path, &state.loudness.enabled) {
                     Ok(Some(value)) => value,
@@ -99,6 +96,21 @@ pub(crate) fn monitor(app: AppHandle) -> Result<()> {
         }
     }).context("No se pudo iniciar el análisis de sonoridad")?;
     Ok(())
+}
+
+/// Sounds of the index that still need a measurement.
+fn pending(records: &[SoundIndexRecord]) -> Vec<(String, PathBuf, Fingerprint)> {
+    records
+        .iter()
+        .filter(|record| record.loudness.and_then(|value| value.centi_dbtp).is_none())
+        .map(|record| {
+            (
+                record.id.clone(),
+                PathBuf::from(&record.absolute_path),
+                record.fingerprint.clone(),
+            )
+        })
+        .collect()
 }
 
 fn store_result(
@@ -244,6 +256,47 @@ mod tests {
         }));
         assert!(safe < 1.0);
         assert!((safe * level - 10.0f32.powf(-1.0 / 20.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn measures_only_listed_sounds_that_lack_a_peak() {
+        let record = |id: &str, loudness| SoundIndexRecord {
+            id: id.into(),
+            absolute_path: format!("C:\\Audio\\{id}.mp3"),
+            fingerprint: Fingerprint {
+                size: 1,
+                modified_ms: 1,
+            },
+            shortcut: None,
+            stats: Default::default(),
+            trim: None,
+            loudness,
+        };
+        let records = [
+            record("nuevo", None),
+            record(
+                "anterior",
+                Some(MeasuredLoudness {
+                    centi_lufs: Some(-1600),
+                    centi_dbtp: None,
+                }),
+            ),
+            record(
+                "medido",
+                Some(MeasuredLoudness {
+                    centi_lufs: Some(-1600),
+                    centi_dbtp: Some(-100),
+                }),
+            ),
+        ];
+        let mut tasks = pending(&records);
+        let ids: Vec<_> = tasks.iter().map(|(id, ..)| id.as_str()).collect();
+        assert_eq!(ids, ["nuevo", "anterior"]);
+        crate::library::LibraryManager::default().retain_listed(&mut tasks, |(id, ..)| id);
+        assert!(
+            tasks.is_empty(),
+            "sounds outside the library are not measured"
+        );
     }
 
     #[test]
