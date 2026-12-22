@@ -41,6 +41,8 @@ Un proceso sin ventana espera el cierre de Sonidos cuando la app administra el m
 | **Solo los demás** | Sin escucha local del MP3 | Voz + MP3 |
 | **Todos** | MP3 | Voz + MP3 |
 
+Podés cambiar de modo mientras hablás. El cambio no vuelve a seleccionar la entrada de Windows, así que Discord no reabre el micrófono, y si cambiaste la entrada a mano se respeta. Si hay un sonido sonando, el volumen pasa al nuevo modo de forma gradual, sin chasquidos. Al pasar a **Todos**, la escucha local se demora 160 ms para que el chat reciba el sonido primero, y ese retraso entra con un fundido breve. Al salir de **Todos**, el retraso se mantiene hasta el sonido siguiente para no saltear audio.
+
 Los volúmenes **Yo** y **Otros** ajustan el MP3 por separado. Activá **Vincular volúmenes** para igualarlos y mover ambos con cualquiera de las barras. La voz del micrófono queda fuera de la escucha local y sigue pasando al chat al pausar o detener el MP3. Para desconectar el chat por completo, elegí **Usar solo salida local** en **Configurar audio**.
 
 ## Biblioteca y reproducción

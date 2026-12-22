@@ -39,6 +39,11 @@ use symphonia::core::{
 const QUEUE_MILLIS: usize = 350;
 const TARGET_QUEUE_MILLIS: usize = 175;
 const LOCAL_MONITOR_DELAY_MS: u64 = 160;
+/// Time a full-scale change of the effect gain takes, so a mode or volume
+/// change during playback does not step the waveform.
+const GAIN_RAMP_MS: f32 = 10.0;
+/// Fade around the local delay inserted when a sound starts reaching the chat.
+const MONITOR_FADE_MS: f32 = 5.0;
 
 #[derive(Clone)]
 struct Routing {
@@ -59,6 +64,10 @@ struct OutputRoute {
 struct QueuedSample {
     generation: u64,
     value: f32,
+    /// Marks the first channel of a frame. A full queue drops samples one at
+    /// a time while the device takes them, so the callback uses this mark to
+    /// find the next frame instead of swapping channels.
+    frame_start: bool,
 }
 
 struct AtomicRouting {
@@ -122,6 +131,16 @@ const MIC_TARGET_MS: usize = 30;
 const MIC_HEADROOM_MS: usize = 90;
 const MIC_CAPACITY_MS: usize = 500;
 const MIC_MAX_ADJUST: f64 = 0.01;
+/// Time over which the drift control spreads a queue error.
+const MIC_CORRECTION_SECONDS: f64 = 0.5;
+/// Share of the remaining change applied to the rate adjustment each block.
+const MIC_ADJUST_SMOOTHING: f64 = 0.25;
+/// Share of the remaining change applied to the clock skew estimate.
+const MIC_SKEW_SMOOTHING: f64 = 0.5;
+/// Hardware packets longer than this get the skew bias below.
+const MIC_LARGE_PACKET_MS: usize = 10;
+/// Part of a large packet by which the target moves against the clock skew.
+const MIC_SKEW_BIAS: f64 = 0.45;
 
 impl Microphone {
     fn new(rate: u32) -> Self {
@@ -138,14 +157,16 @@ impl Microphone {
 
 #[derive(Default)]
 struct MicCursor {
-    first: Option<f32>,
-    second: Option<f32>,
-    phase: f64,
     ratio: f64,
     adjustment: f64,
     clock_skew: f64,
     previous_capture: Option<usize>,
+    largest_output: usize,
     started: bool,
+    /// Follows the clock drift at equal rates. The drift control keeps the
+    /// read position between two input samples, where a linear
+    /// interpolation dulls the voice.
+    nearby: resample::MicNearby,
     sinc: Option<resample::MicSinc>,
 }
 
@@ -159,7 +180,12 @@ impl MicCursor {
 
     fn prepare(&mut self, mic: &Microphone, output_frames: usize, nominal: f64) {
         let output_block = (output_frames as f64 * nominal).ceil() as usize;
-        let largest = mic.largest_block.load(Ordering::Relaxed).max(output_block);
+        // A device that varies its block size keeps a stable target.
+        self.largest_output = self.largest_output.max(output_block);
+        let largest = mic
+            .largest_block
+            .load(Ordering::Relaxed)
+            .max(self.largest_output);
         let capacity = mic.samples.capacity();
         let target = (mic.rate * MIC_TARGET_MS / 1_000)
             .max(2 * largest)
@@ -184,61 +210,39 @@ impl MicCursor {
         if let Some(previous) = self.previous_capture.replace(captured) {
             let difference = captured.wrapping_sub(previous) as f64 - output_block as f64;
             if difference.abs() >= largest as f64 * 0.5 {
-                self.clock_skew += 0.5 * (difference.signum() - self.clock_skew);
+                self.clock_skew += MIC_SKEW_SMOOTHING * (difference.signum() - self.clock_skew);
             }
         }
-        let bias = if largest * 100 > mic.rate {
-            -0.45 * largest as f64 * self.clock_skew
+        let bias = if largest * 1_000 > mic.rate * MIC_LARGE_PACKET_MS {
+            -MIC_SKEW_BIAS * largest as f64 * self.clock_skew
         } else {
             0.0
         };
         let error = available as f64 - (target as f64 + output_block as f64 + bias);
         if self.started {
-            let desired = (error / (mic.rate as f64 * 0.5)).clamp(-MIC_MAX_ADJUST, MIC_MAX_ADJUST);
-            self.adjustment += 0.25 * (desired - self.adjustment);
+            let desired = (error / (mic.rate as f64 * MIC_CORRECTION_SECONDS))
+                .clamp(-MIC_MAX_ADJUST, MIC_MAX_ADJUST);
+            self.adjustment += MIC_ADJUST_SMOOTHING * (desired - self.adjustment);
         }
         self.ratio = nominal * (1.0 + self.adjustment);
     }
 
     fn reset(&mut self) {
-        self.phase = 0.0;
-        self.first = None;
-        self.second = None;
         self.started = false;
+        self.nearby.reset();
         if let Some(filter) = self.sinc.as_mut() {
             filter.reset();
         }
-    }
-
-    fn next(&mut self, queue: &ArrayQueue<f32>, ratio: f64) -> Option<f32> {
-        if self.first.is_none() {
-            self.first = queue.pop();
-        }
-        if self.second.is_none() {
-            self.second = queue.pop();
-        }
-        let (first, second) = self.first.zip(self.second)?;
-        let value = first + (second - first) * self.phase as f32;
-        self.phase += ratio.max(0.01);
-        while self.phase >= 1.0 {
-            self.phase -= 1.0;
-            self.first = self.second;
-            self.second = queue.pop();
-            if self.second.is_none() {
-                break;
-            }
-        }
-        Some(value)
     }
 
     fn render(&mut self, queue: &ArrayQueue<f32>) -> f32 {
         if !self.started {
             return 0.0;
         }
-        let frame = if let Some(filter) = self.sinc.as_mut() {
-            filter.next(queue, self.ratio)
-        } else {
-            self.next(queue, self.ratio)
+        let ratio = self.ratio.max(0.01);
+        let frame = match self.sinc.as_mut() {
+            Some(filter) => filter.next(queue, ratio),
+            None => self.nearby.next(queue, ratio),
         };
         if let Some(frame) = frame {
             return frame;
@@ -248,9 +252,9 @@ impl MicCursor {
     }
 
     fn buffered(&self) -> usize {
-        usize::from(self.first.is_some())
-            + usize::from(self.second.is_some())
-            + self.sinc.as_ref().map_or(0, resample::MicSinc::buffered)
+        self.sinc
+            .as_ref()
+            .map_or_else(|| self.nearby.buffered(), resample::MicSinc::buffered)
     }
 }
 
@@ -1130,6 +1134,7 @@ struct OutputCallback {
     chat_health: Option<Arc<StreamHealth>>,
     monitor: LocalMonitor,
     delay_samples: usize,
+    gain: GainRamp,
     chat_mix: Option<(Limiter, Box<[f32]>)>,
 }
 
@@ -1167,11 +1172,12 @@ impl OutputCallback {
             track: route.samples.clone(),
             pending: None,
             chat_health,
-            monitor: LocalMonitor {
-                delay: VecDeque::with_capacity(delay_samples),
-                generation: 0,
-            },
+            monitor: LocalMonitor::new(
+                delay_samples,
+                (config.sample_rate as f32 * MONITOR_FADE_MS / 1000.0) as usize * channels,
+            ),
             delay_samples,
+            gain: GainRamp::new(config.sample_rate),
             chat_mix: virtual_output.then(|| {
                 (
                     Limiter::new(config.sample_rate),
@@ -1212,7 +1218,7 @@ impl OutputCallback {
             .as_ref()
             .is_some_and(|health| health.is_active());
         let mode = effective_mode(routing.mode.clone(), chat_active);
-        let gain = routing.effect_gain(virtual_output, &mode);
+        let target_gain = routing.effect_gain(virtual_output, &mode);
         // Let the cable deliver each sample before the speakers can play
         // it and make it part of a voice client's echo reference.
         let monitor_samples = if !virtual_output && mode == OutputMode::Todos {
@@ -1237,12 +1243,12 @@ impl OutputCallback {
                 .microphone
                 .as_ref()
                 .map_or(0, |mic| mic.samples.len() + self.mic.buffered());
-            let audible_route = !paused && gain > 0.0 && monitor_samples == 0;
+            let audible_route = !paused && target_gain > 0.0 && monitor_samples == 0;
             *observation = OutputObservation {
                 generation,
                 sound_frames,
                 sound_short: !paused
-                    && gain > 0.0
+                    && target_gain > 0.0
                     && sound_frames < frames
                     && shared.decoded_generation.load(Ordering::Relaxed) < generation
                     && shared.failed_generation.load(Ordering::Relaxed) < generation,
@@ -1254,30 +1260,35 @@ impl OutputCallback {
             };
         }
         for frame in data.chunks_mut(channels) {
+            let gain = self.gain.next(target_gain);
             let voice = self
                 .microphone
                 .as_ref()
                 .map_or(0.0, |mic| self.mic.render(&mic.samples));
-            let mut effect = || {
+            let mut effect = |channel: usize| {
                 if paused || shared.generation.load(Ordering::Relaxed) != generation {
                     0.0
                 } else {
-                    self.monitor
-                        .process(take_sample(&self.track, &mut self.pending, generation))
+                    self.monitor.process(take_sample(
+                        &self.track,
+                        &mut self.pending,
+                        generation,
+                        channel == 0,
+                    ))
                 }
             };
             if let Some((limiter, mix)) = self.chat_mix.as_mut() {
                 let mix = &mut mix[..frame.len()];
-                for sample in mix.iter_mut() {
-                    *sample = voice + effect() * gain;
+                for (channel, sample) in mix.iter_mut().enumerate() {
+                    *sample = voice + effect(channel) * gain;
                 }
                 limiter.process(mix);
                 for (sample, mixed) in frame.iter_mut().zip(mix) {
                     *sample = T::from_sample(mixed.clamp(-1.0, 1.0));
                 }
             } else {
-                for sample in frame {
-                    *sample = T::from_sample((effect() * gain).clamp(-1.0, 1.0));
+                for (channel, sample) in frame.iter_mut().enumerate() {
+                    *sample = T::from_sample((effect(channel) * gain).clamp(-1.0, 1.0));
                 }
             }
         }
@@ -1288,43 +1299,124 @@ fn take_sample(
     queue: &ArrayQueue<QueuedSample>,
     pending: &mut Option<QueuedSample>,
     generation: u64,
+    frame_start: bool,
 ) -> f32 {
     while let Some(sample) = pending.take().or_else(|| queue.pop()) {
-        if sample.generation == generation {
-            return sample.value;
-        }
         if sample.generation > generation {
             *pending = Some(sample);
             break;
         }
+        if sample.generation < generation {
+            continue;
+        }
+        if sample.frame_start == frame_start {
+            return sample.value;
+        }
+        if sample.frame_start {
+            // The rest of this frame was dropped; keep the next frame whole.
+            *pending = Some(sample);
+            break;
+        }
+        // The start of this frame was dropped; skip what is left of it.
     }
     0.0
 }
 
-#[derive(Default)]
+/// Moves the effect gain toward its target at a limited rate. The first
+/// block starts at the target, so a steady gain renders exactly as before.
+struct GainRamp {
+    value: Option<f32>,
+    step: f32,
+}
+
+impl GainRamp {
+    fn new(sample_rate: u32) -> Self {
+        Self {
+            value: None,
+            step: 1.0 / (sample_rate as f32 * GAIN_RAMP_MS / 1000.0).max(1.0),
+        }
+    }
+
+    #[inline]
+    fn next(&mut self, target: f32) -> f32 {
+        let value = self.value.map_or(target, |value| {
+            value + (target - value).clamp(-self.step, self.step)
+        });
+        self.value = Some(value);
+        value
+    }
+}
+
+/// Delays the local copy of a sound while it also reaches the chat.
 struct LocalMonitor {
     delay: VecDeque<f32>,
     generation: u64,
+    /// Level change per sample of the fades around an inserted delay.
+    fade_step: f32,
+    /// Delay requested during a sound, inserted once the output faded out.
+    pending: Option<usize>,
+    /// Level of the output, lowered before a pending delay is inserted.
+    level: f32,
+    /// Level of the samples that enter a delay inserted during a sound.
+    entry: f32,
 }
 
 impl LocalMonitor {
+    fn new(capacity: usize, fade_samples: usize) -> Self {
+        Self {
+            delay: VecDeque::with_capacity(capacity),
+            generation: 0,
+            fade_step: 1.0 / fade_samples.max(1) as f32,
+            pending: None,
+            level: 1.0,
+            entry: 1.0,
+        }
+    }
+
     fn configure(&mut self, generation: u64, samples: usize) {
-        if self.generation != generation || self.delay.len() != samples {
+        if self.generation != generation {
             self.delay.clear();
             self.delay
                 .extend(std::iter::repeat_n(0.0, samples.min(self.delay.capacity())));
             self.generation = generation;
+            self.pending = None;
+            self.level = 1.0;
+            self.entry = 1.0;
+        } else if samples > self.delay.len() {
+            self.pending = Some(samples);
+        } else {
+            // Dropping the delay during a sound would skip the audio it holds,
+            // so it stays until the next sound. This also cancels an insertion
+            // that has not happened yet.
+            self.pending = None;
         }
     }
 
+    #[inline]
     fn process(&mut self, sample: f32) -> f32 {
-        match self.delay.pop_front() {
+        let output = match self.delay.pop_front() {
             Some(delayed) => {
-                self.delay.push_back(sample);
+                self.entry = (self.entry + self.fade_step).min(1.0);
+                self.delay.push_back(sample * self.entry);
                 delayed
             }
             None => sample,
+        } * self.level;
+        if let Some(samples) = self.pending {
+            self.level = (self.level - self.fade_step).max(0.0);
+            if self.level == 0.0 {
+                // The delay starts silent and its first samples fade in.
+                self.delay.clear();
+                self.delay
+                    .extend(std::iter::repeat_n(0.0, samples.min(self.delay.capacity())));
+                self.pending = None;
+                self.level = 1.0;
+                self.entry = 0.0;
+            }
+        } else {
+            self.level = (self.level + self.fade_step).min(1.0);
         }
+        output
     }
 }
 
@@ -1544,14 +1636,16 @@ impl OutputBlock<'_> {
             return;
         }
         let limit = self.samples_for(QUEUE_MILLIS);
-        let samples = &self.samples[self.samples.len().saturating_sub(limit)..];
-        for &value in samples {
+        let first = self.samples.len().saturating_sub(limit);
+        for (index, &value) in self.samples.iter().enumerate().skip(first) {
             if counter.load(Ordering::Relaxed) != generation {
                 break;
             }
-            self.route
-                .samples
-                .force_push(QueuedSample { generation, value });
+            self.route.samples.force_push(QueuedSample {
+                generation,
+                value,
+                frame_start: index % self.route.channels == 0,
+            });
         }
     }
 }
@@ -1667,6 +1761,7 @@ mod tests {
         route.samples.force_push(QueuedSample {
             generation: 1,
             value: 0.5,
+            frame_start: true,
         });
         engine.shared.decoded_generation.store(1, Ordering::SeqCst);
         assert!(engine.completion().is_none());
@@ -1818,10 +1913,11 @@ mod tests {
         };
         let local = OutputRoute::new(config);
         let chat = OutputRoute::new(config);
-        for _ in 0..local.samples.capacity() {
+        for index in 0..local.samples.capacity() {
             local.samples.force_push(QueuedSample {
                 generation: 0,
                 value: 0.1,
+                frame_start: index % local.channels == 0,
             });
         }
         let sample_block = [0.4, 0.6, 0.5, 0.7];
@@ -1849,19 +1945,150 @@ mod tests {
             &sample_block
         );
     }
+    fn queued(generation: u64, value: f32, frame_start: bool) -> QueuedSample {
+        QueuedSample {
+            generation,
+            value,
+            frame_start,
+        }
+    }
+
     #[test]
-    fn switching_tracks_or_destinations_drops_delayed_local_audio() {
-        let mut monitor = LocalMonitor {
-            delay: VecDeque::with_capacity(2),
-            generation: 0,
+    fn take_sample_skips_old_sounds_and_waits_for_the_next_one() {
+        let queue = ArrayQueue::new(8);
+        let mut pending = None;
+        for sample in [
+            queued(1, 0.1, true),
+            queued(1, 0.2, false),
+            queued(2, 0.3, true),
+            queued(2, 0.4, false),
+            queued(3, 0.5, true),
+        ] {
+            queue.push(sample).ok().unwrap();
+        }
+        assert_eq!(take_sample(&queue, &mut pending, 2, true), 0.3);
+        assert_eq!(take_sample(&queue, &mut pending, 2, false), 0.4);
+        assert_eq!(take_sample(&queue, &mut pending, 2, true), 0.0);
+        assert_eq!(pending.map(|sample| sample.value), Some(0.5));
+        assert_eq!(take_sample(&queue, &mut pending, 3, true), 0.5);
+        assert_eq!(take_sample(&queue, &mut pending, 3, false), 0.0);
+    }
+
+    #[test]
+    fn take_sample_realigns_frames_after_a_dropped_sample() {
+        let queue = ArrayQueue::new(8);
+        let mut pending = None;
+        // The left sample of the first frame was dropped.
+        for sample in [
+            queued(1, -0.1, false),
+            queued(1, 0.2, true),
+            queued(1, -0.2, false),
+        ] {
+            queue.push(sample).ok().unwrap();
+        }
+        assert_eq!(take_sample(&queue, &mut pending, 1, true), 0.2);
+        assert_eq!(take_sample(&queue, &mut pending, 1, false), -0.2);
+        // The right sample of a frame was dropped.
+        for sample in [
+            queued(1, 0.3, true),
+            queued(1, 0.4, true),
+            queued(1, -0.4, false),
+        ] {
+            queue.push(sample).ok().unwrap();
+        }
+        assert_eq!(take_sample(&queue, &mut pending, 1, true), 0.3);
+        assert_eq!(take_sample(&queue, &mut pending, 1, false), 0.0);
+        assert_eq!(take_sample(&queue, &mut pending, 1, true), 0.4);
+        assert_eq!(take_sample(&queue, &mut pending, 1, false), -0.4);
+    }
+
+    #[test]
+    fn a_full_queue_never_swaps_channels() {
+        // Left samples are positive and right samples negative, so a swap
+        // shows up as a sign error in either channel.
+        let queue = Arc::new(ArrayQueue::new(64));
+        let producer = {
+            let queue = queue.clone();
+            thread::spawn(move || {
+                for frame in 1..200_000_u32 {
+                    let value = frame as f32;
+                    queue.force_push(queued(1, value, true));
+                    queue.force_push(queued(1, -value, false));
+                }
+            })
         };
+        let mut pending = None;
+        let mut frames = 0;
+        while !producer.is_finished() || !queue.is_empty() || pending.is_some() {
+            let left = take_sample(&queue, &mut pending, 1, true);
+            let right = take_sample(&queue, &mut pending, 1, false);
+            assert!(left >= 0.0 && right <= 0.0, "left {left}, right {right}");
+            frames += usize::from(left != 0.0 && right != 0.0);
+        }
+        producer.join().unwrap();
+        assert!(frames > 0);
+    }
+
+    #[test]
+    fn a_new_sound_drops_delayed_audio_and_a_mode_switch_keeps_it() {
+        let mut monitor = LocalMonitor::new(2, 1);
         monitor.configure(1, 2);
         assert_eq!(monitor.process(0.5), 0.0);
         assert_eq!(monitor.process(0.3), 0.0);
         assert_eq!(monitor.process(0.7), 0.5);
         monitor.configure(2, 2);
         assert_eq!(monitor.process(0.6), 0.0);
+        // Leaving "Todos" during the sound must not skip what is delayed.
         monitor.configure(2, 0);
-        assert_eq!(monitor.process(0.1), 0.1);
+        assert_eq!(monitor.process(0.1), 0.0);
+        assert_eq!(monitor.process(0.2), 0.6);
+        assert_eq!(monitor.process(0.3), 0.1);
+        monitor.configure(3, 0);
+        assert_eq!(monitor.process(0.4), 0.4);
+    }
+
+    #[test]
+    fn a_delay_inserted_during_a_sound_fades_instead_of_clicking() {
+        let delay = 8;
+        let fade = 4;
+        let mut monitor = LocalMonitor::new(delay, fade);
+        monitor.configure(1, 0);
+        assert_eq!(monitor.process(0.5), 0.5);
+        monitor.configure(1, delay);
+        let output: Vec<f32> = (0..40)
+            .map(|_| {
+                monitor.configure(1, delay);
+                monitor.process(0.5)
+            })
+            .collect();
+        let largest_step = output
+            .windows(2)
+            .map(|pair| (pair[1] - pair[0]).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(largest_step <= 0.5 / fade as f32 + 1e-6, "{output:?}");
+        let silent = output.iter().filter(|sample| **sample == 0.0).count();
+        assert_eq!(silent, delay, "{output:?}");
+        assert_eq!(output.last(), Some(&0.5));
+
+        // Going back before the fade-out ends restores the level smoothly.
+        let mut monitor = LocalMonitor::new(delay, fade);
+        monitor.configure(1, 0);
+        monitor.configure(1, delay);
+        let mut output = vec![monitor.process(0.5), monitor.process(0.5)];
+        monitor.configure(1, 0);
+        output.extend((0..6).map(|_| monitor.process(0.5)));
+        assert!(output.iter().all(|sample| *sample > 0.0), "{output:?}");
+        assert_eq!(output.last(), Some(&0.5));
+    }
+
+    #[test]
+    fn effect_gain_changes_are_ramped_from_the_first_value() {
+        let mut gain = GainRamp::new(1000);
+        assert_eq!(gain.next(0.8), 0.8);
+        let steps: Vec<f32> = (0..12).map(|_| gain.next(0.0)).collect();
+        assert!((steps[0] - 0.7).abs() < 1e-6, "{steps:?}");
+        assert!(steps.windows(2).all(|pair| pair[1] <= pair[0]));
+        assert_eq!(steps[8..], [0.0; 4]);
+        assert_eq!(gain.next(0.0), 0.0);
     }
 }

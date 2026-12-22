@@ -97,12 +97,7 @@ pub fn activate(
         store.save()?;
     }
 
-    let mut failures = Vec::new();
-    for role in INPUT_ROLES {
-        if let Err(error) = set_default_endpoint(&target, role) {
-            failures.push(format!("{}: {error:#}", role.label()));
-        }
-    }
+    let failures = select_input_roles(&target, current_default_endpoint, set_default_endpoint);
     if failures.is_empty() {
         return Ok(());
     }
@@ -160,6 +155,27 @@ pub fn restore(store: &mut SettingsStore) -> Result<()> {
             failures.join("; ")
         )
     }
+}
+
+/// Selects `target` for every input role that does not use it yet. A role
+/// that already points at the cable is left alone: selecting it again still
+/// announces a default-device change, and chat apps that follow the Windows
+/// default reopen the microphone when they receive it.
+fn select_input_roles(
+    target: &str,
+    current: impl Fn(InputRole) -> Result<Option<String>>,
+    mut select: impl FnMut(&str, InputRole) -> Result<()>,
+) -> Vec<String> {
+    let mut failures = Vec::new();
+    for role in INPUT_ROLES {
+        if matches!(current(role), Ok(Some(id)) if same_endpoint(&id, target)) {
+            continue;
+        }
+        if let Err(error) = select(target, role) {
+            failures.push(format!("{}: {error:#}", role.label()));
+        }
+    }
+    failures
 }
 
 fn endpoint_id_from_cpal(id: &str) -> &str {
@@ -375,6 +391,57 @@ mod tests {
         assert!(error.contains("comunicaciones: {0.0.1}.headset"));
         assert!(error.contains("multimedia: sin entrada predeterminada"));
         assert!(!error.contains("uso general"));
+    }
+
+    #[test]
+    fn selects_only_the_roles_that_do_not_use_the_cable_yet() {
+        let cable = "{0.0.1}.cable";
+        let mut selected = Vec::new();
+        let failures = select_input_roles(
+            cable,
+            |role| match role {
+                InputRole::Console => Ok(Some("wasapi:{0.0.1}.CABLE".into())),
+                InputRole::Multimedia => Ok(Some("{0.0.1}.headset".into())),
+                InputRole::Communications => Ok(None),
+            },
+            |_, role| {
+                selected.push(role.label());
+                Ok(())
+            },
+        );
+        assert!(failures.is_empty());
+        assert_eq!(
+            selected,
+            [
+                InputRole::Multimedia.label(),
+                InputRole::Communications.label()
+            ]
+        );
+
+        let mut selected = 0;
+        let failures = select_input_roles(
+            cable,
+            |_| Ok(Some(cable.into())),
+            |_, _| {
+                selected += 1;
+                Ok(())
+            },
+        );
+        assert!(failures.is_empty());
+        assert_eq!(selected, 0, "an active route must not be selected again");
+
+        let failures = select_input_roles(
+            cable,
+            |_| anyhow::bail!("sin acceso"),
+            |_, role| match role {
+                InputRole::Console => anyhow::bail!("denegado"),
+                _ => Ok(()),
+            },
+        );
+        assert_eq!(
+            failures,
+            [format!("{}: denegado", InputRole::Console.label())]
+        );
     }
 
     #[cfg(windows)]

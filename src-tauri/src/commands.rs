@@ -300,6 +300,7 @@ pub fn set_output(
         let _queue = state.playback_queue.lock();
         let mut audio = state.settings.lock().data.settings.audio.clone();
         audio.output_mode = output_mode;
+        let had_virtual_output = state.audio.has_virtual_output();
 
         let playback =
             if audio.output_mode != OutputMode::SoloYo && !state.audio.has_virtual_output() {
@@ -324,7 +325,13 @@ pub fn set_output(
             store.data.settings.audio = audio.clone();
             store.save()?;
         }
-        if let Ok(devices) = AudioEngineFacade::devices() {
+        if state.audio.has_virtual_output() && had_virtual_output {
+            // Switching between modes keeps the same chat route. Selecting the
+            // Windows input again would make chat apps reopen the microphone
+            // mid-sentence and would undo a manual choice, so only an
+            // activation that is still missing is retried.
+            recover_chat_default(&app, &state);
+        } else if let Ok(devices) = AudioEngineFacade::devices() {
             sync_default_input(&app, &state, Some(&devices));
         }
         app.emit("playback-changed", &playback)?;
