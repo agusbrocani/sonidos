@@ -4,6 +4,7 @@ import type { Channel } from "@tauri-apps/api/core";
 import { expect, test } from "vitest";
 import type { ImportProgress } from "../src/api/tauri";
 import { ImportAudio } from "../src/components/ImportAudio";
+import { transferDetail } from "../src/importProgress";
 import { category, library, mockBackend, root } from "./fixtures";
 
 const link = "https://www.youtube.com/watch?v=U5HUuekZQlE&list=RDU5HUuekZQlE";
@@ -38,9 +39,9 @@ function pendingImport() {
   });
   return {
     calls, resolve, reject,
-    async progress(stage: ImportProgress["stage"], fraction: number | null = null) {
+    async progress(stage: ImportProgress["stage"], fraction: number | null = null, transfer: Partial<ImportProgress> = {}) {
       if (!channel) throw new Error("The import has not started");
-      await act(async () => channel?.onmessage({ stage, fraction }));
+      await act(async () => channel?.onmessage({ stage, fraction, ...transfer }));
     },
   };
 }
@@ -94,4 +95,48 @@ test("conserva el mensaje de etapa y ofrece reintentar si la transferencia falla
   expect(screen.getByRole("alert")).toHaveTextContent(/iniciar la descarga.*HTTP 403/);
   await user.click(screen.getByRole("button", { name: "Reintentar" }));
   expect(urlInput()).toHaveValue(link);
+});
+
+test("muestra el porcentaje, los megabytes y la velocidad de la descarga", async () => {
+  const { pending, user } = await start();
+  await pending.progress("downloading", 0.4234, { received: 1_887_437, total: 4_457_472, speed: 2_202_009 });
+  const detail = "42 % · 1.8 MB de 4.3 MB · 2.1 MB/s";
+  expect(within(dialog()).getByText(detail)).toBeVisible();
+  expect(within(dialog()).getByRole("progressbar")).toHaveAttribute("aria-valuetext", detail);
+  await user.click(screen.getByRole("button", { name: "Seguir en segundo plano" }));
+  expect(screen.getByText(detail)).toBeVisible();
+  await pending.progress("converting", 0.1);
+  expect(screen.queryByText(/MB\/s/)).not.toBeInTheDocument();
+});
+
+test("muestra el avance de las herramientas cuando se desconoce el tamaño", () => {
+  expect(transferDetail(undefined)).toBeUndefined();
+  expect(transferDetail({ stage: "downloading", fraction: 0.5 })).toBeUndefined();
+  expect(transferDetail({ stage: "preparing", fraction: null, received: 300_000, total: null, speed: 0 }))
+    .toBe("293 KB · 0 KB/s");
+  expect(transferDetail({ stage: "preparing", fraction: 1.2, received: 5 * 1024 * 1024, total: 5 * 1024 * 1024, speed: null }))
+    .toBe("100 % · 5.0 MB de 5.0 MB");
+});
+
+test("reintenta con las herramientas actuales si no se pueden buscar actualizaciones", async () => {
+  type Outcome = { status: "completed"; filename: string };
+  let attempts = 0;
+  const calls = mockBackend({
+    start_audio_import: (args) => {
+      attempts += 1;
+      if (attempts > 1) return { status: "completed", filename: "Tema.mp3" } satisfies Outcome;
+      (args as { progress: Channel<ImportProgress> }).progress.onmessage({ stage: "information", fraction: null });
+      return Promise.reject("No se pudo obtener la información del video.");
+    },
+    refresh_import_tools: () => Promise.reject("Sin conexión"),
+  });
+  const user = userEvent.setup();
+  render(<ImportAudio library={library({ categories: [category("Voces")] })} selected="Voces" trashOpen={false} toolUpdatesAvailable />);
+  await user.click(importButton());
+  fireEvent.change(urlInput(), { target: { value: link } });
+  await user.click(within(dialog()).getByRole("button", { name: "Importar" }));
+  await user.click(await screen.findByRole("button", { name: "Buscar herramientas actualizadas y reintentar" }));
+  expect(await screen.findByText(/Descarga completada/)).toBeVisible();
+  expect(calls.filter(({ command }) => command === "start_audio_import")).toHaveLength(2);
+  expect(calls.some(({ command }) => command === "refresh_import_tools")).toBe(true);
 });

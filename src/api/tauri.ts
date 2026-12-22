@@ -18,6 +18,12 @@ import type {
 export interface ImportProgress {
   stage: "validating" | "preparing" | "information" | "connecting" | "downloading" | "converting" | "checking" | "saving";
   fraction: number | null;
+  /** Bytes received while downloading the audio or the import tools. */
+  received?: number | null;
+  /** Expected download size in bytes, when it is known. */
+  total?: number | null;
+  /** Recent average download speed in bytes per second. */
+  speed?: number | null;
 }
 
 type ImportOutcome = { status: "completed"; filename: string } | { status: "cancelled" };

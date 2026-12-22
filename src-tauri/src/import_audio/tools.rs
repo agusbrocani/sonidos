@@ -21,6 +21,10 @@ pub(super) const MAX_INPUT: u64 = 80 * MIB;
 pub(super) const MAX_OUTPUT: u64 = 50 * MIB;
 pub(super) const MAX_DURATION: f64 = 30.0 * 60.0;
 pub(super) const MEDIA_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(4 * 60);
+/// The range size used by yt-dlp for YouTube. Larger requests are throttled.
+pub(super) const DOWNLOAD_CHUNK: u64 = 10 * MIB;
+const MAX_CHUNK_RETRIES: u32 = 2;
+const CHUNK_RETRY_PAUSE: Duration = Duration::from_millis(500);
 const TRANSFER_IDLE_TIMEOUT: Duration = Duration::from_secs(35);
 const MAX_BINARY: u64 = 180 * MIB;
 
@@ -29,7 +33,12 @@ struct Release<'a> {
     sha256: &'a str,
     file: &'a str,
     maximum: u64,
+    /// Exact size of the pinned asset, used to show download progress.
+    size: Option<u64>,
 }
+
+/// Receives the bytes downloaded so far and the expected size, if known.
+pub(super) type DownloadProgress<'a> = &'a mut dyn FnMut(u64, Option<u64>);
 
 struct VerifiedArchive<'a> {
     path: PathBuf,
@@ -55,12 +64,14 @@ const YTDLP: Release<'static> = Release {
     sha256: "838224680e56894d2873fad6441c29a6f52641d96f7ecfd03dd3c799be53a9d7",
     file: "yt-dlp-2026.12.12-win.zip",
     maximum: 27 * MIB,
+    size: Some(23_971_608),
 };
 const FFMPEG: Release<'static> = Release {
     url: "https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-essentials_build.zip",
     sha256: "b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd",
     file: "ffmpeg-9.1-essentials.zip",
     maximum: 125 * MIB,
+    size: Some(119_467_219),
 };
 
 pub(super) fn obsolete_archive(name: &str) -> bool {
@@ -94,13 +105,14 @@ fn prepare_archive(
     work: &Path,
     path: &Path,
     spec: &Release<'_>,
+    progress: DownloadProgress<'_>,
 ) -> Result<File> {
     if let Ok(file) = verified(operation, path, spec) {
         return Ok(file);
     }
     operation.check()?;
     let proxy = Proxy::start(Network::Tools, operation.deadline)?;
-    provision(operation, &proxy, work, path, spec)
+    provision(operation, &proxy, work, path, spec, progress)
 }
 
 fn select_archive<'a>(
@@ -109,6 +121,7 @@ fn select_archive<'a>(
     work: &Path,
     default: &Release<'_>,
     update: Option<&'a Asset>,
+    progress: DownloadProgress<'_>,
 ) -> Result<VerifiedArchive<'a>> {
     if let Some(update) = update {
         let spec = Release {
@@ -116,9 +129,10 @@ fn select_archive<'a>(
             sha256: &update.sha256,
             file: &update.file,
             maximum: update.maximum,
+            size: None,
         };
         let path = cache.join(spec.file);
-        match prepare_archive(operation, work, &path, &spec) {
+        match prepare_archive(operation, work, &path, &spec, &mut *progress) {
             Ok(file) => {
                 return Ok(VerifiedArchive {
                     path,
@@ -130,7 +144,7 @@ fn select_archive<'a>(
         }
     }
     let path = cache.join(default.file);
-    let file = prepare_archive(operation, work, &path, default)?;
+    let file = prepare_archive(operation, work, &path, default, progress)?;
     Ok(VerifiedArchive {
         path,
         file,
@@ -143,6 +157,7 @@ pub(super) fn prepare_yt_dlp(
     cache: &Path,
     work: &Path,
     manifest: Option<&Manifest>,
+    progress: DownloadProgress<'_>,
 ) -> Result<(PathBuf, File)> {
     let mut archive = select_archive(
         operation,
@@ -150,6 +165,7 @@ pub(super) fn prepare_yt_dlp(
         work,
         &YTDLP,
         manifest.map(|item| &item.yt_dlp),
+        progress,
     )?;
     let path = archive.unpack_path(work, "yt-dlp-package.zip")?;
     let tar = system_tool("tar.exe")?;
@@ -184,6 +200,7 @@ impl Tools {
         cache: &Path,
         work: &Path,
         manifest: Option<&Manifest>,
+        progress: DownloadProgress<'_>,
     ) -> Result<Self> {
         let mut archive = select_archive(
             operation,
@@ -191,6 +208,7 @@ impl Tools {
             work,
             &FFMPEG,
             manifest.map(|item| &item.ffmpeg),
+            progress,
         )?;
         let path = archive
             .unpack_path(work, "ffmpeg-package.zip")?
@@ -273,6 +291,7 @@ fn provision(
     work: &Path,
     destination: &Path,
     spec: &Release<'_>,
+    progress: DownloadProgress<'_>,
 ) -> Result<File> {
     let download = work.join(spec.file);
     let transferred = fetch(
@@ -282,7 +301,11 @@ fn provision(
         &download,
         spec.maximum,
         Duration::from_secs(100),
-        |_| {},
+        |received| {
+            if received > 0 {
+                progress(received, spec.size);
+            }
+        },
     )?;
     ensure!(
         transferred,
@@ -305,8 +328,123 @@ pub(super) fn fetch(
     output: &Path,
     maximum: u64,
     timeout: Duration,
+    observed: impl FnMut(u64),
+) -> Result<bool> {
+    let (status, _) = transfer(
+        operation, proxy, url, output, maximum, timeout, None, observed,
+    )?;
+    Ok(status == 0)
+}
+
+/// Downloads `url` with consecutive HTTP range requests of at most
+/// `DOWNLOAD_CHUNK` bytes. YouTube's media servers throttle a single request
+/// for the whole file to roughly real-time speed, while bounded ranges are
+/// served at the connection's full speed.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn fetch_chunked(
+    operation: &Operation,
+    proxy: &Proxy,
+    url: &str,
+    output: &Path,
+    total: Option<u64>,
+    maximum: u64,
+    deadline: Instant,
     mut observed: impl FnMut(u64),
 ) -> Result<bool> {
+    ensure!(!output.exists(), "El archivo temporal ya existe.");
+    ensure!(
+        total.is_none_or(|total| total <= maximum),
+        "El archivo supera el tamaño máximo permitido."
+    );
+    let part = output.with_extension("part");
+    let mut file = File::create_new(output)?;
+    let mut received = 0_u64;
+    let mut retries = 0;
+    loop {
+        operation.check()?;
+        let end = total.unwrap_or(maximum).min(maximum);
+        if received >= end {
+            break;
+        }
+        let last = (received + DOWNLOAD_CHUNK).min(end) - 1;
+        let expected = last - received + 1;
+        let result = transfer(
+            operation,
+            proxy,
+            url,
+            &part,
+            maximum - received,
+            deadline.saturating_duration_since(Instant::now()),
+            Some((received, last)),
+            |size| observed(received + size),
+        );
+        let (status, http) = match result {
+            // Media servers occasionally refuse a single range of a valid
+            // link; a fresh request for the same range usually succeeds.
+            Err(error)
+                if (error.is::<InterruptedTransfer>() || error.is::<AccessDenied>())
+                    && retries < MAX_CHUNK_RETRIES =>
+            {
+                retries += 1;
+                if part.exists() {
+                    fs::remove_file(&part).context("No se pudo limpiar la descarga incompleta")?;
+                }
+                std::thread::sleep(CHUNK_RETRY_PAUSE * retries);
+                continue;
+            }
+            // A range that starts at the end of a resource of unknown size.
+            Err(error) if error.is::<RangeNotSatisfiable>() && received > 0 && total.is_none() => {
+                let _ = fs::remove_file(&part);
+                break;
+            }
+            other => other?,
+        };
+        if status != 0 {
+            let _ = fs::remove_file(&part);
+            return Ok(false);
+        }
+        let size = file_size(&part, maximum - received)?;
+        let whole = match http {
+            Some(206) => false,
+            // The server ignored the range and sent the complete resource.
+            Some(200) if received == 0 => true,
+            _ => {
+                anyhow::bail!("El servidor respondió de forma inesperada a la descarga por partes.")
+            }
+        };
+        ensure!(
+            whole || size <= expected,
+            "El servidor envió más datos que los solicitados."
+        );
+        std::io::copy(&mut File::open(&part)?, &mut file)
+            .context("No se pudo escribir la descarga en disco.")?;
+        fs::remove_file(&part).context("No se pudo limpiar la descarga parcial")?;
+        received += size;
+        retries = 0;
+        observed(received);
+        if whole || size < expected || size == 0 {
+            break;
+        }
+    }
+    file.sync_all()?;
+    ensure!(
+        total.is_none_or(|total| received == total),
+        "La descarga terminó incompleta. Revisá la conexión y volvé a intentar."
+    );
+    Ok(received > 0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn transfer(
+    operation: &Operation,
+    proxy: &Proxy,
+    url: &str,
+    output: &Path,
+    maximum: u64,
+    timeout: Duration,
+    range: Option<(u64, u64)>,
+    mut observed: impl FnMut(u64),
+) -> Result<(u32, Option<u16>)> {
     let curl = system_tool("curl.exe")?;
     let work = output
         .parent()
@@ -338,6 +476,9 @@ pub(super) fn fetch(
         "--write-out",
         "%{http_code}",
     ]);
+    if let Some((first, last)) = range {
+        args.extend(["--range".into(), format!("{first}-{last}").into()]);
+    }
     args.extend([
         "--max-filesize".into(),
         maximum.to_string().into(),
@@ -383,15 +524,14 @@ pub(super) fn fetch(
             return Err(InterruptedTransfer.into());
         }
         22 => match http_status()? {
-            Some(code @ (401 | 403)) => {
-                anyhow::bail!("El servidor rechazó el acceso al archivo (HTTP {code}).")
-            }
+            Some(code @ (401 | 403)) => return Err(AccessDenied(code).into()),
             Some(code @ (404 | 410)) => {
                 anyhow::bail!("El archivo ya no está disponible en el servidor (HTTP {code}).")
             }
             Some(429) => anyhow::bail!(
                 "El servidor limitó temporalmente las descargas (HTTP 429). Probá más tarde."
             ),
+            Some(416) if range.is_some() => return Err(RangeNotSatisfiable.into()),
             Some(code @ 400..=599) => {
                 anyhow::bail!("El servidor no pudo entregar el archivo (HTTP {code}).")
             }
@@ -403,7 +543,49 @@ pub(super) fn fetch(
         63 => anyhow::bail!("El archivo supera el tamaño máximo permitido."),
         _ => {}
     }
-    Ok(status == 0)
+    Ok((status, http_status()?))
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("El servidor no tiene más datos para la descarga.")]
+struct RangeNotSatisfiable;
+
+#[derive(Debug, thiserror::Error)]
+#[error("El servidor rechazó el acceso al archivo (HTTP {0}).")]
+struct AccessDenied(u16);
+
+/// Average transfer speed over the last seconds, for progress reports.
+pub(super) struct RateMeter {
+    samples: std::collections::VecDeque<(Instant, u64)>,
+}
+
+impl RateMeter {
+    const WINDOW: Duration = Duration::from_secs(2);
+    const MINIMUM_SPAN: Duration = Duration::from_millis(250);
+
+    pub(super) fn new() -> Self {
+        Self {
+            samples: std::collections::VecDeque::new(),
+        }
+    }
+
+    /// Records the bytes received so far and returns bytes per second.
+    pub(super) fn observe(&mut self, now: Instant, received: u64) -> Option<f64> {
+        if self
+            .samples
+            .back()
+            .is_none_or(|&(_, previous)| received >= previous)
+        {
+            self.samples.push_back((now, received));
+        }
+        while self.samples.len() > 2 && now.duration_since(self.samples[1].0) >= Self::WINDOW {
+            self.samples.pop_front();
+        }
+        let &(start, first) = self.samples.front()?;
+        let span = now.duration_since(start);
+        (span >= Self::MINIMUM_SPAN)
+            .then(|| received.saturating_sub(first) as f64 / span.as_secs_f64())
+    }
 }
 
 struct TransferProgress {
@@ -509,6 +691,29 @@ mod tests {
                 .observe(0, started + TRANSFER_IDLE_TIMEOUT)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn download_speed_averages_the_recent_window() {
+        let started = Instant::now();
+        let mut meter = RateMeter::new();
+        assert_eq!(meter.observe(started, 0), None);
+        assert_eq!(
+            meter.observe(started + Duration::from_millis(100), 50_000),
+            None
+        );
+        let speed = meter
+            .observe(started + Duration::from_millis(500), 1_000_000)
+            .unwrap();
+        assert!((speed - 2_000_000.0).abs() < 1.0, "{speed}");
+        // Older samples leave the two-second window, so a stall lowers the speed.
+        for second in 1..=4 {
+            meter.observe(started + Duration::from_secs(second), 1_000_000);
+        }
+        let stalled = meter
+            .observe(started + Duration::from_secs(5), 1_000_000)
+            .unwrap();
+        assert_eq!(stalled, 0.0);
     }
 
     #[test]

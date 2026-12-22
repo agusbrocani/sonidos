@@ -233,6 +233,8 @@ select { color: var(--text-secondary); background: var(--field); border: 1px sol
 .import-active { display: grid; grid-template-columns: minmax(0, 1fr); flex: none; gap: 2px; min-width: 0; padding: 5px 9px; color: var(--text-secondary); font-size: 11px; }
 .import-active-controls { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 8px; }
 .import-active progress { width: 100%; min-width: 0; height: 5px; accent-color: var(--accent); }
+.import-transfer { color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.import-progress .import-transfer { margin: 6px 0 0; font-size: 12px; }
 .import-active button { font-size: inherit; }
 .panel .field-error { color: var(--danger); white-space: pre-line; overflow-wrap: anywhere; }
 .editor-panel .accent:disabled { opacity: 1; background: var(--hover); color: var(--muted); }
