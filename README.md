@@ -49,6 +49,7 @@ Los volúmenes **Yo** y **Otros** ajustan el MP3 por separado. Activá **Vincula
 
 - Un clic selecciona un sonido y un doble clic lo reproduce. El botón de la fila también permite pausarlo y reanudarlo.
 - Arrastrá la barra de progreso con el botón principal para saltar a otra parte del sonido: el salto ocurre al soltarla. Si mientras arrastrás empieza otro sonido, ese arrastre se descarta y no salta. Con la barra enfocada, cada flecha del teclado salta enseguida. Si el sonido está en pausa, sigue en pausa en la nueva posición.
+- El buscador no distingue mayúsculas ni tildes: «cancion» encuentra «Canción». La ñ sigue siendo distinta de la n.
 - Hacé clic en **Nombre**, **Categoría** o **Duración** para alternar entre orden ascendente, descendente y el orden original del directorio. Para limpiar el filtro, hacé clic en **×** o presioná **Esc** con el foco en el buscador.
 - En **Preferencias → Columnas de la biblioteca** podés activar **Añadido a la lista** y **Reproducciones**. Las dos columnas empiezan ocultas y admiten el mismo ordenamiento que las demás. Para los MP3 existentes, la fecha corresponde al primer escaneo después de actualizar y el conteo empieza en cero. Sonidos suma una reproducción cada vez que inicia el sonido.
 - En el orden del directorio, Sonidos sigue el orden de la carpeta abierta en el Explorador de Windows y lo actualiza cuando cambiás **Ordenar por**. Antes de detectar esa vista, muestra los archivos en su orden de lectura. Si cerrás el Explorador, conserva el último orden que detectó durante la sesión.

@@ -138,10 +138,10 @@ export function useSonidos() {
   const sounds = data?.library.sounds;
   const visibleSounds = useMemo(() => {
     if (!sounds) return [];
-    const normalized = query.trim().toLocaleLowerCase("es");
+    const normalized = searchable(query.trim());
     const filtered = sounds
       .filter((sound) => !selectedCategory || sound.categoryPath === selectedCategory || sound.categoryPath.startsWith(`${selectedCategory}\\`))
-      .filter((sound) => !normalized || sound.name.toLocaleLowerCase("es").includes(normalized));
+      .filter((sound) => !normalized || searchable(sound.name).includes(normalized));
     return sortSounds(filtered, sort);
   }, [sounds, query, selectedCategory, sort]);
 
@@ -183,4 +183,11 @@ export function useSonidos() {
     replacePlayback,
     replaceTrash: (trash: TrashEntry[]) => setData((current) => current ? { ...current, trash } : current),
   };
+}
+
+/** Ignores case and accents in the search, but keeps ñ apart from n. */
+function searchable(text: string) {
+  return text.toLocaleLowerCase("es").normalize("NFD")
+    .replace(/(?<!n)\u0303|(?!\u0303)\p{Mn}/gu, "")
+    .normalize("NFC");
 }

@@ -102,6 +102,27 @@ test("busca incluyendo subcategorías, alterna el orden y restablece filtros", a
   expect(result.current.selectedCategory).toBe("Voces");
 });
 
+test("busca sin distinguir tildes, también en Unicode descompuesto, y distingue la ñ", async () => {
+  const sounds = [
+    sound("1", { name: "Canción" }), sound("2", { name: "Cancio\u0301n del día" }), sound("3", { name: "Cancion vieja" }),
+    sound("4", { name: "Niño" }), sound("5", { name: "Nin\u0303o" }), sound("6", { name: "Nino" }),
+  ];
+  mockBackend({ bootstrap: () => bootstrap({ library: library({ sounds }) }) });
+  const { result } = renderHook(useSonidos);
+  await waitFor(() => expect(result.current.visibleSounds).toHaveLength(6));
+  const search = (query: string) => {
+    act(() => result.current.setQuery(query));
+    return result.current.visibleSounds.map(({ id }) => id);
+  };
+  expect(search("cancion")).toEqual(["1", "2", "3"]);
+  expect(search("CANCIÓN")).toEqual(["1", "2", "3"]);
+  expect(search("Cancio\u0301n")).toEqual(["1", "2", "3"]);
+  expect(search("niño")).toEqual(["4", "5"]);
+  expect(search("Nin\u0303o")).toEqual(["4", "5"]);
+  expect(search("nino")).toEqual(["6"]);
+  expect(search("nin")).toEqual(["6"]);
+});
+
 const isBoolean = (value: unknown): value is boolean => typeof value === "boolean";
 
 test("lee preferencias y tolera JSON inválido o almacenamiento inaccesible", () => {
