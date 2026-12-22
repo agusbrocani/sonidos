@@ -106,9 +106,9 @@ mod windows_view {
                     .and_then(|item| item.GetDisplayName(SIGDN_FILESYSPATH))
                 {
                     let path = owned_path(name);
-                    if path
-                        .extension()
-                        .is_some_and(|ext| ext.eq_ignore_ascii_case("mp3"))
+                    // Keep every supported format, so "Ordenar por tipo" and
+                    // mixed MP3, WAV, OGG and FLAC folders follow the view.
+                    if crate::library::is_sound_file(&path, true)
                         && let Some(name) = path.file_name()
                     {
                         sounds.push(name.to_string_lossy().to_lowercase());
