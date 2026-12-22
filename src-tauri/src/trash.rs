@@ -6,6 +6,7 @@ use crate::{
         TrashEntry,
     },
     settings::SettingsStore,
+    shortcuts,
 };
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
@@ -134,11 +135,32 @@ fn put_in_trash(
     library.scan(store)
 }
 
+/// Shortcuts of a trash entry that were assigned to something else after it
+/// was deleted. Restoring the entry leaves them with their current owner.
+pub fn taken_shortcuts(store: &SettingsStore, entry_id: &str) -> Vec<String> {
+    let Some(entry) = store.data.trash.iter().find(|item| item.id == entry_id) else {
+        return Vec::new();
+    };
+    let shortcuts: Vec<_> = match &entry.contents {
+        TrashContents::Category { category_sounds } => category_sounds
+            .iter()
+            .filter_map(|record| record.shortcut.clone())
+            .collect(),
+        TrashContents::Sound { shortcut, .. } => shortcut.iter().cloned().collect(),
+    };
+    shortcuts
+        .into_iter()
+        .filter(|shortcut| shortcuts::in_use(&store.data, shortcut))
+        .collect()
+}
+
 pub fn restore(
     library: &LibraryManager,
     store: &mut SettingsStore,
     entry_id: &str,
 ) -> Result<LibrarySnapshot> {
+    let taken = taken_shortcuts(store, entry_id);
+    let keep = |shortcut: Option<String>| shortcut.filter(|value| !taken.contains(value));
     let previous_data = store.data.clone();
     let index = store
         .data
@@ -168,7 +190,15 @@ pub fn restore(
     move_without_replace(&source, &target).context("No se pudo restaurar el contenido")?;
     store.data.trash.remove(index);
     match entry.contents {
-        TrashContents::Category { category_sounds } => store.data.sounds.extend(category_sounds),
+        TrashContents::Category { category_sounds } => {
+            store
+                .data
+                .sounds
+                .extend(category_sounds.into_iter().map(|mut record| {
+                    record.shortcut = keep(record.shortcut.take());
+                    record
+                }));
+        }
         TrashContents::Sound {
             sound_id,
             fingerprint,
@@ -181,7 +211,7 @@ pub fn restore(
                 id: sound_id,
                 absolute_path: target.to_string_lossy().into_owned(),
                 fingerprint,
-                shortcut,
+                shortcut: keep(shortcut),
                 stats,
                 trim,
                 loudness,
@@ -386,6 +416,60 @@ mod tests {
         let entry_id = reloaded.data.trash[0].id.clone();
         let restored = restore(&library, &mut reloaded, &entry_id).unwrap();
         assert_eq!(restored.sounds, played.sounds);
+    }
+
+    #[test]
+    fn restoring_leaves_a_reassigned_shortcut_with_its_new_owner() {
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path().join("library");
+        fs::create_dir_all(root.join("category")).unwrap();
+        for name in ["category/first.mp3", "category/second.mp3", "other.mp3"] {
+            write_test_mp3(&root.join(name));
+        }
+        let mut store = SettingsStore::load(&scratch.path().join("settings")).unwrap();
+        store.data.settings.root = Some(root.to_string_lossy().into_owned());
+        let library = LibraryManager::default();
+        library.scan(&mut store).unwrap();
+        let assign = |store: &mut SettingsStore, file: &str, value: &str| {
+            let record = store
+                .data
+                .sounds
+                .iter_mut()
+                .find(|record| record.absolute_path.ends_with(file))
+                .unwrap();
+            record.shortcut = Some(value.into());
+            record.id.clone()
+        };
+        let first = assign(&mut store, "first.mp3", "Control+1");
+        let second = assign(&mut store, "second.mp3", "Control+2");
+        move_category_to_trash(&library, &mut store, "category", |_| {}).unwrap();
+        let other = assign(&mut store, "other.mp3", "Control+1");
+
+        let entry = store.data.trash[0].id.clone();
+        assert_eq!(taken_shortcuts(&store, &entry), ["Control+1"]);
+        let restored = restore(&library, &mut store, &entry).unwrap();
+        let shortcut = |id: &str| {
+            let sound = restored.sounds.iter().find(|sound| sound.id == id);
+            sound.unwrap().shortcut.as_deref()
+        };
+        assert_eq!(shortcut(&first), None);
+        assert_eq!(shortcut(&second), Some("Control+2"));
+        assert_eq!(shortcut(&other), Some("Control+1"));
+
+        // The same applies to a sound deleted on its own.
+        move_sound_to_trash(&library, &mut store, &other).unwrap();
+        assign(&mut store, "first.mp3", "Control+1");
+        let entry = store.data.trash[0].id.clone();
+        restore(&library, &mut store, &entry).unwrap();
+        let owners = store
+            .data
+            .sounds
+            .iter()
+            .filter(|record| record.shortcut.as_deref() == Some("Control+1"));
+        assert_eq!(
+            owners.map(|record| &record.id).collect::<Vec<_>>(),
+            [&first]
+        );
     }
 
     #[test]

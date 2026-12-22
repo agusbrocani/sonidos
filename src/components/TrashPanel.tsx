@@ -9,7 +9,7 @@ export function TrashPanel({ open, entries, onClose, onRestore, onEmpty, error }
         <header>
           <div>
             <h2 id="trash-title">Papelera de Sonidos</h2>
-            <p>Restaurar devuelve los archivos y conserva sus atajos. Vaciar usa la Papelera de reciclaje de Windows.</p>
+            <p>Restaurar devuelve los archivos y conserva los atajos que sigan libres. Vaciar usa la Papelera de reciclaje de Windows.</p>
           </div>
           <button type="button" onClick={onClose} aria-label="Cerrar papelera">×</button>
         </header>

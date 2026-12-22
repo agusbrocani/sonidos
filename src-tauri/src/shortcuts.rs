@@ -1,4 +1,4 @@
-use crate::{AppState, commands};
+use crate::{AppState, commands, settings::PersistedData};
 use anyhow::{Context, Result, bail};
 use std::{
     collections::{HashMap, HashSet},
@@ -66,28 +66,63 @@ pub fn register_all(app: &AppHandle) -> Result<()> {
             .map(|value| (format!("sound:{}", sound.id), value))
     }));
     drop(store);
-    let mut parsed = Vec::<(Shortcut, String)>::new();
-    let mut seen = HashSet::new();
-    for (target, accelerator) in assignments {
-        let shortcut: Shortcut = accelerator
-            .parse()
-            .with_context(|| format!("Atajo inválido: {accelerator}"))?;
-        let key = shortcut.to_string();
-        if !seen.insert(key.clone()) {
-            bail!("El atajo {accelerator} está asignado más de una vez");
-        }
-        parsed.push((shortcut, target));
-    }
-    for (shortcut, target) in parsed {
+    let failures = register_each(assignments, |shortcut, target| {
         app.global_shortcut()
             .register(shortcut)
-            .with_context(|| format!("Windows o otra aplicación ya usa el atajo {shortcut}"))?;
+            .context("Windows u otra aplicación ya lo usa")?;
         state
             .shortcut_bindings
             .lock()
             .insert(shortcut.to_string(), target);
+        Ok(())
+    });
+    if !failures.is_empty() {
+        bail!("{}", failures.join("; "));
     }
     Ok(())
+}
+
+/// Registers every assignment that works and describes the ones that do not,
+/// so a single conflict leaves the other shortcuts available.
+fn register_each(
+    assignments: Vec<(String, String)>,
+    mut register: impl FnMut(Shortcut, String) -> Result<()>,
+) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut failures = Vec::new();
+    for (target, accelerator) in assignments {
+        let result = match accelerator.parse::<Shortcut>() {
+            Err(_) => Err(anyhow::anyhow!("no es válido")),
+            Ok(shortcut) if !seen.insert(shortcut.to_string()) => {
+                Err(anyhow::anyhow!("está asignado más de una vez"))
+            }
+            Ok(shortcut) => register(shortcut, target),
+        };
+        if let Err(error) = result {
+            failures.push(format!("{accelerator}: {error:#}"));
+        }
+    }
+    failures
+}
+
+/// Whether another action or sound of the index already uses `accelerator`.
+pub(crate) fn in_use(data: &PersistedData, accelerator: &str) -> bool {
+    data.settings
+        .action_shortcuts
+        .values()
+        .chain(
+            data.sounds
+                .iter()
+                .filter_map(|sound| sound.shortcut.as_ref()),
+        )
+        .any(|other| same_shortcut(other, accelerator))
+}
+
+fn same_shortcut(left: &str, right: &str) -> bool {
+    match (left.parse::<Shortcut>(), right.parse::<Shortcut>()) {
+        (Ok(left), Ok(right)) => left.to_string() == right.to_string(),
+        _ => false,
+    }
 }
 
 pub fn set_capture(app: &AppHandle, active: bool) -> Result<()> {
@@ -133,19 +168,13 @@ pub fn validate_unique(app: &AppHandle, target: &str, accelerator: Option<&str>)
     let Some(accelerator) = accelerator.filter(|value| !value.trim().is_empty()) else {
         return Ok(());
     };
-    let parsed: Shortcut = accelerator
-        .parse()
+    accelerator
+        .parse::<Shortcut>()
         .with_context(|| format!("Windows no admite el atajo {accelerator}"))?;
-    let canonical = parsed.to_string();
     let state = app.state::<AppState>();
     let store = state.settings.lock();
     for (action, value) in &store.data.settings.action_shortcuts {
-        if target != format!("action:{action}")
-            && value
-                .parse::<Shortcut>()
-                .ok()
-                .is_some_and(|other| other.to_string() == canonical)
-        {
+        if target != format!("action:{action}") && same_shortcut(value, accelerator) {
             bail!("Ese atajo ya está asignado a {action}");
         }
     }
@@ -154,8 +183,7 @@ pub fn validate_unique(app: &AppHandle, target: &str, accelerator: Option<&str>)
             && sound
                 .shortcut
                 .as_deref()
-                .and_then(|value| value.parse::<Shortcut>().ok())
-                .is_some_and(|other| other.to_string() == canonical)
+                .is_some_and(|value| same_shortcut(value, accelerator))
         {
             bail!("Ese atajo ya está asignado a otro sonido");
         }
@@ -173,5 +201,31 @@ mod tests {
     fn parses_modifiers_and_numpad() {
         assert!("Control+Shift+Numpad1".parse::<Shortcut>().is_ok());
         assert!("not a shortcut".parse::<Shortcut>().is_err());
+    }
+
+    #[test]
+    fn a_conflict_leaves_the_other_shortcuts_registered() {
+        let assignments = [
+            ("action:playPause", "Control+Shift+Space"),
+            ("sound:a", "Control+1"),
+            ("sound:b", "Control+1"),
+            ("sound:c", "not a shortcut"),
+            ("sound:d", "Control+2"),
+        ]
+        .map(|(target, value)| (target.to_owned(), value.to_owned()));
+        let mut registered = Vec::new();
+        let failures = register_each(assignments.into(), |_, target| {
+            // Another application owns the first shortcut.
+            if target == "action:playPause" {
+                bail!("ocupado");
+            }
+            registered.push(target);
+            Ok(())
+        });
+        assert_eq!(registered, ["sound:a", "sound:d"]);
+        assert_eq!(failures.len(), 3);
+        assert_eq!(failures[0], "Control+Shift+Space: ocupado");
+        assert!(failures[1].starts_with("Control+1: "));
+        assert!(failures[2].starts_with("not a shortcut: "));
     }
 }

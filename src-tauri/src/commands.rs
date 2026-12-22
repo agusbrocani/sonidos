@@ -35,12 +35,7 @@ pub fn bootstrap(app: AppHandle, state: State<AppState>) -> CommandResult<Bootst
         if let Err(error) = state.audio.configure_for_playback(&settings.audio) {
             emit_error(&app, format!("Audio todavía no activado: {error:#}"));
         }
-        if let Err(error) = shortcuts::register_all(&app) {
-            emit_error(
-                &app,
-                format!("No se restauraron todos los atajos: {error:#}"),
-            );
-        }
+        refresh_shortcuts(&app);
         let devices = AudioEngineFacade::devices().unwrap_or_default();
         sync_default_input(&app, &state, Some(&devices));
         let settings = state.settings.lock().data.settings.clone();
@@ -586,7 +581,7 @@ pub fn set_shortcuts_enabled(
             store.data.settings.shortcuts_enabled = enabled;
             store.save()?;
         }
-        shortcuts::register_all(&app)?;
+        refresh_shortcuts(&app);
         Ok(state.settings.lock().data.settings.clone())
     })())
 }
@@ -632,7 +627,7 @@ pub fn set_media_preferences(
         };
         state.loudness.set_enabled(settings.normalize_audio);
         if let Some(library) = library {
-            shortcuts::register_all(&app)?;
+            refresh_shortcuts(&app);
             app.emit("library-changed", library)?;
         }
         Ok(settings)
@@ -667,9 +662,21 @@ pub fn restore_trash(
     state: State<AppState>,
     entry_id: String,
 ) -> CommandResult<LibrarySnapshot> {
-    mutate_library(&app, &state, |manager, store| {
+    let mut taken = Vec::new();
+    let snapshot = mutate_library(&app, &state, |manager, store| {
+        taken = trash::taken_shortcuts(store, &entry_id);
         trash::restore(manager, store, &entry_id)
-    })
+    })?;
+    if !taken.is_empty() {
+        emit_error(
+            &app,
+            format!(
+                "Se restauró sin estos atajos, porque ya los usa otro sonido o acción: {}",
+                taken.join(", ")
+            ),
+        );
+    }
+    Ok(snapshot)
 }
 #[tauri::command]
 pub fn empty_trash(state: State<AppState>) -> CommandResult<EmptyTrashResult> {
@@ -681,6 +688,14 @@ pub fn empty_trash(state: State<AppState>) -> CommandResult<EmptyTrashResult> {
 #[tauri::command]
 pub fn get_trash(state: State<AppState>) -> Vec<TrashEntry> {
     state.settings.lock().data.trash.clone()
+}
+
+/// Registers the shortcuts again and reports the ones that did not work. The
+/// others stay available, so the calling operation is not a failure.
+fn refresh_shortcuts(app: &AppHandle) {
+    if let Err(error) = shortcuts::register_all(app) {
+        emit_error(app, format!("No se activaron todos los atajos. {error:#}"));
+    }
 }
 
 fn mutate_library<F>(
