@@ -45,6 +45,12 @@ pub struct SettingsStore {
 impl SettingsStore {
     pub fn load(data_dir: &Path) -> Result<Self> {
         let _lock = SettingsLock::acquire()?;
+        Self::load_unlocked(data_dir)
+    }
+
+    /// Reads the settings without waiting for other Sonidos processes. Every
+    /// write replaces the file atomically, so the content read is complete.
+    pub fn load_unlocked(data_dir: &Path) -> Result<Self> {
         fs::create_dir_all(data_dir).context("No se pudo crear el directorio local de Sonidos")?;
         let data_dir = data_dir
             .canonicalize()
@@ -193,11 +199,9 @@ impl Drop for SettingsLock {
 mod tests {
     use super::*;
 
-    #[test]
-    fn preserves_the_v056_settings_format_and_values_on_save() {
+    fn assert_round_trip(fixture: &[u8]) -> SettingsStore {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("sonidos.json");
-        let fixture = include_bytes!("../tests/fixtures/sonidos.json");
         let expected: serde_json::Value = serde_json::from_slice(fixture).unwrap();
         fs::write(&path, fixture).unwrap();
 
@@ -208,8 +212,62 @@ mod tests {
 
         let reloaded = SettingsStore::load(directory.path()).unwrap();
         assert!(reloaded.recovery_warning.is_none());
-        assert_eq!(serde_json::to_value(reloaded.data).unwrap(), expected);
+        assert_eq!(serde_json::to_value(&reloaded.data).unwrap(), expected);
         assert_eq!(read_json::<serde_json::Value>(&path).unwrap(), expected);
+        reloaded
+    }
+
+    #[test]
+    fn preserves_the_v056_settings_format_and_values_on_save() {
+        let store = assert_round_trip(include_bytes!("../tests/fixtures/sonidos.json"));
+        // Options added later keep the behavior of v0.5.6.
+        assert!(store.data.settings.manage_default_input);
+        assert!(!store.data.settings.extra_audio_formats);
+        assert!(!store.data.settings.normalize_audio);
+    }
+
+    #[test]
+    fn preserves_every_v060_field_on_save() {
+        let store = assert_round_trip(include_bytes!("../tests/fixtures/sonidos-v060.json"));
+        let settings = &store.data.settings;
+        assert!(!settings.manage_default_input);
+        assert!(settings.extra_audio_formats && settings.normalize_audio);
+        assert!(store.data.sounds[0].trim.is_some() && store.data.sounds[0].loudness.is_some());
+        assert!(
+            store
+                .data
+                .default_input_restore
+                .as_ref()
+                .is_some_and(|restore| restore.session.is_some())
+        );
+    }
+
+    #[test]
+    fn reads_the_settings_while_another_process_holds_them() {
+        let directory = tempfile::tempdir().unwrap();
+        fs::write(
+            directory.path().join("sonidos.json"),
+            include_bytes!("../tests/fixtures/sonidos-v060.json"),
+        )
+        .unwrap();
+        let (held, release) = (
+            std::sync::mpsc::channel::<()>(),
+            std::sync::mpsc::channel::<()>(),
+        );
+        let (held_sender, held_receiver) = held;
+        let (release_sender, release_receiver) = release;
+        let holder = std::thread::spawn(move || {
+            let _lock = SettingsLock::acquire().unwrap();
+            held_sender.send(()).unwrap();
+            let _ = release_receiver.recv_timeout(Duration::from_secs(10));
+        });
+        held_receiver.recv().unwrap();
+        let started = Instant::now();
+        let store = SettingsStore::load_unlocked(directory.path());
+        release_sender.send(()).unwrap();
+        holder.join().unwrap();
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(store.unwrap().data.settings.extra_audio_formats);
     }
 
     #[test]
