@@ -180,8 +180,9 @@ fn analyze(path: &Path, enabled: &AtomicBool) -> Result<Option<MeasuredLoudness>
     let mut analysis: Option<(AudioSpec, Option<StereoDownmix>, EbuR128)> = None;
     let mut samples = Vec::<f32>::new();
     let mut stereo = Vec::<f32>::new();
+    let mut packets = crate::audio::Packets::new(media.as_mut());
     while enabled.load(Ordering::Relaxed) {
-        let Some(packet) = media.next_packet()? else {
+        let Some(packet) = packets.next_packet()? else {
             break;
         };
         if packet.track_id != track.id {
@@ -368,6 +369,24 @@ mod tests {
                 centi_dbtp: Some(SILENCE_CENTI_DBTP),
             })
         );
+    }
+
+    #[test]
+    fn measures_an_ogg_without_its_end_flag_like_the_complete_one() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("nota de voz.ogg");
+        crate::audio::write_ogg_without_end_flag(&path);
+        let original = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/opus-tone.ogg");
+        let enabled = AtomicBool::new(true);
+        let measured = analyze(&path, &enabled).unwrap();
+        assert!(measured.is_some_and(|loudness| loudness.centi_lufs.is_some()));
+        assert_eq!(measured, analyze(&original, &enabled).unwrap());
+
+        let truncated = directory.path().join("cortado.wav");
+        crate::library::write_test_wav(&truncated, 1_000);
+        let wav = std::fs::read(&truncated).unwrap();
+        std::fs::write(&truncated, &wav[..44 + 500 * 48 * 2]).unwrap();
+        assert!(analyze(&truncated, &enabled).unwrap().is_some());
     }
 
     #[test]

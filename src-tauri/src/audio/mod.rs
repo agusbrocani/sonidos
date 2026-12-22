@@ -33,6 +33,7 @@ use symphonia::core::{
     formats::{FormatOptions, FormatReader, SeekMode, SeekTo, TrackType, probe::Hint},
     io::MediaSourceStream,
     meta::MetadataOptions,
+    packet::Packet,
     units::Time,
 };
 
@@ -1517,6 +1518,7 @@ fn decode_into_queues(
     let mut resamplers: [Option<TrackResampler>; 2] = [None, None];
     let mut samples = Vec::<f32>::new();
     let mut decoded_audio = false;
+    let mut packets = Packets::new(format.as_mut());
     loop {
         if shared.generation.load(Ordering::SeqCst) != generation {
             return Ok(());
@@ -1525,7 +1527,7 @@ fn decode_into_queues(
             thread::sleep(Duration::from_millis(8));
             continue;
         }
-        let packet = match format.next_packet() {
+        let packet = match packets.next_packet() {
             Ok(Some(packet)) => packet,
             Ok(None) => break,
             Err(SymphoniaError::ResetRequired) => bail!("La pista cambió mientras se decodificaba"),
@@ -1619,6 +1621,38 @@ pub(crate) fn codecs() -> &'static CodecRegistry {
     })
 }
 
+/// Reads the packets of one file. Some files end without their closing
+/// marker: WhatsApp saves voice notes whose last Ogg page lacks the
+/// end-of-stream flag, and a WAV file may be cut short. Once a packet was
+/// read, running out of data is their normal end.
+pub(crate) struct Packets<'a> {
+    format: &'a mut dyn FormatReader,
+    read_any: bool,
+}
+
+impl<'a> Packets<'a> {
+    pub(crate) fn new(format: &'a mut dyn FormatReader) -> Self {
+        Self {
+            format,
+            read_any: false,
+        }
+    }
+
+    pub(crate) fn next_packet(&mut self) -> symphonia::core::errors::Result<Option<Packet>> {
+        match self.format.next_packet() {
+            Err(SymphoniaError::IoError(error))
+                if self.read_any && error.kind() == std::io::ErrorKind::UnexpectedEof =>
+            {
+                Ok(None)
+            }
+            result => {
+                self.read_any |= matches!(result, Ok(Some(_)));
+                result
+            }
+        }
+    }
+}
+
 pub(crate) fn open_audio(path: &Path, options: FormatOptions) -> Result<Box<dyn FormatReader>> {
     let source = File::open(path).context("No se pudo abrir el archivo")?;
     let stream = MediaSourceStream::new(Box::new(source), Default::default());
@@ -1629,6 +1663,69 @@ pub(crate) fn open_audio(path: &Path, options: FormatOptions) -> Result<Box<dyn 
     symphonia::default::get_probe()
         .probe(&hint, stream, options, MetadataOptions::default())
         .context("Formato de audio no compatible")
+}
+
+/// Copies the Opus fixture without the end-of-stream flag on its last page,
+/// as WhatsApp saves some voice notes.
+#[cfg(test)]
+pub(crate) fn write_ogg_without_end_flag(path: &Path) {
+    let mut ogg =
+        std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/opus-tone.ogg"))
+            .unwrap();
+    let last = ogg_pages(&ogg).pop().unwrap();
+    assert_eq!(
+        ogg[last.start + 5] & 0x04,
+        0x04,
+        "the fixture ends its stream"
+    );
+    ogg[last.start + 5] &= !0x04;
+    set_ogg_crc(&mut ogg[last]);
+    std::fs::write(path, ogg).unwrap();
+}
+
+/// Copies only the header pages of the Opus fixture: a file without audio.
+#[cfg(test)]
+pub(crate) fn write_ogg_without_packets(path: &Path) {
+    let ogg =
+        std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/opus-tone.ogg"))
+            .unwrap();
+    let headers = ogg_pages(&ogg)[1].end;
+    std::fs::write(path, &ogg[..headers]).unwrap();
+}
+
+#[cfg(test)]
+fn ogg_pages(ogg: &[u8]) -> Vec<std::ops::Range<usize>> {
+    let mut pages = Vec::new();
+    let mut start = 0;
+    while start < ogg.len() {
+        assert_eq!(&ogg[start..start + 4], b"OggS");
+        let segments = usize::from(ogg[start + 26]);
+        let table = &ogg[start + 27..start + 27 + segments];
+        let end =
+            start + 27 + segments + table.iter().map(|&size| usize::from(size)).sum::<usize>();
+        pages.push(start..end);
+        start = end;
+    }
+    pages
+}
+
+/// Writes the checksum of one Ogg page: CRC-32 with polynomial 0x04c11db7,
+/// computed with the checksum field set to zero.
+#[cfg(test)]
+fn set_ogg_crc(page: &mut [u8]) {
+    page[22..26].fill(0);
+    let mut crc = 0u32;
+    for &byte in page.iter() {
+        crc ^= u32::from(byte) << 24;
+        for _ in 0..8 {
+            crc = if crc & 0x8000_0000 == 0 {
+                crc << 1
+            } else {
+                (crc << 1) ^ 0x04c1_1db7
+            };
+        }
+    }
+    page[22..26].copy_from_slice(&crc.to_le_bytes());
 }
 
 fn push_resampled(
@@ -1737,6 +1834,86 @@ mod tests {
             trim: None,
             gain: 1.0,
         }
+    }
+
+    /// Plays the file into an output that a device empties, and counts the
+    /// frames it received.
+    fn played_frames(path: &Path, start_ms: u64) -> Result<usize> {
+        let shared = AudioShared::new(&AudioSettings::default());
+        let route = OutputRoute::new(StreamConfig {
+            channels: 2,
+            sample_rate: 48_000,
+            buffer_size: cpal::BufferSize::Default,
+        });
+        *shared.local_config.lock() = Some(route.clone());
+        let done = AtomicBool::new(false);
+        let (result, samples) = thread::scope(|scope| {
+            let device = scope.spawn(|| {
+                let mut samples = 0;
+                loop {
+                    let finished = done.load(Ordering::SeqCst);
+                    while route.samples.pop().is_some() {
+                        samples += 1;
+                    }
+                    if finished {
+                        return samples;
+                    }
+                    thread::sleep(Duration::from_millis(1));
+                }
+            });
+            let result = decode_into_queues(path, start_ms, None, 1.0, 0, &shared);
+            done.store(true, Ordering::SeqCst);
+            (result, device.join().unwrap())
+        });
+        result.map(|()| samples / 2)
+    }
+
+    #[test]
+    fn the_ogg_page_checksum_matches_the_fixture() {
+        let ogg = std::fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/opus-tone.ogg"),
+        )
+        .unwrap();
+        for page in ogg_pages(&ogg) {
+            let mut copy = ogg[page.clone()].to_vec();
+            set_ogg_crc(&mut copy);
+            assert_eq!(copy, ogg[page]);
+        }
+    }
+
+    #[test]
+    fn an_ogg_without_its_end_flag_plays_completely_and_after_a_seek() {
+        let scratch = tempfile::tempdir().unwrap();
+        let original = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/opus-tone.ogg");
+        let path = scratch.path().join("nota de voz.ogg");
+        write_ogg_without_end_flag(&path);
+        let complete = played_frames(&original, 0).unwrap();
+        assert!(complete >= 20_000, "{complete} frames");
+        assert_eq!(played_frames(&path, 0).unwrap(), complete);
+        // A seek lands on the same Opus packet, give or take one (20 ms).
+        for start_ms in [250, 490] {
+            let after_seek = played_frames(&path, start_ms).unwrap();
+            let expected = played_frames(&original, start_ms).unwrap();
+            assert!(
+                after_seek > 0 && after_seek.abs_diff(expected) <= 960,
+                "{start_ms} ms: {after_seek} frames, {expected} expected"
+            );
+        }
+    }
+
+    #[test]
+    fn a_truncated_wav_plays_what_it_has_and_a_file_without_audio_fails() {
+        let scratch = tempfile::tempdir().unwrap();
+        let path = scratch.path().join("cortado.wav");
+        crate::library::write_test_wav(&path, 1_000);
+        let wav = std::fs::read(&path).unwrap();
+        std::fs::write(&path, &wav[..44 + 500 * 48 * 2]).unwrap();
+        let frames = played_frames(&path, 0).unwrap();
+        assert!((23_000..=24_000).contains(&frames), "{frames} frames");
+
+        let empty = scratch.path().join("sin audio.ogg");
+        write_ogg_without_packets(&empty);
+        assert!(played_frames(&empty, 0).is_err());
     }
 
     #[test]

@@ -735,7 +735,8 @@ fn sound_duration(path: &Path, require_mp3: bool) -> Result<u64> {
         // timestamps is enough and avoids decoding the audio.
         (None, Some(base)) => {
             let mut end = None;
-            while let Some(packet) = format.next_packet()? {
+            let mut packets = crate::audio::Packets::new(format.as_mut());
+            while let Some(packet) = packets.next_packet()? {
                 if packet.track_id == track.id {
                     let last = packet.pts.saturating_add(packet.dur);
                     end = Some(
@@ -1440,6 +1441,21 @@ mod tests {
                 sound.duration_ms
             );
         }
+    }
+
+    #[test]
+    fn an_ogg_without_its_end_flag_is_listed_with_its_duration() {
+        let (_scratch, root, mut store, library) = edit_fixture();
+        store.data.settings.extra_audio_formats = true;
+        crate::audio::write_ogg_without_end_flag(&root.join("nota de voz.ogg"));
+        crate::audio::write_ogg_without_packets(&root.join("sin audio.ogg"));
+        let snapshot = library.scan(&mut store).unwrap();
+        let names: Vec<_> = snapshot.sounds.iter().map(|sound| &sound.name).collect();
+        assert_eq!(names, ["nota de voz"]);
+        let duration = snapshot.sounds[0].duration_ms;
+        assert!((480..=540).contains(&duration), "{duration} ms");
+        assert_eq!(snapshot.warnings.len(), 1, "{:?}", snapshot.warnings);
+        assert!(snapshot.warnings[0].contains("sin audio.ogg"));
     }
 
     #[test]
