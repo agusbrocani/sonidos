@@ -50,7 +50,10 @@ pub fn bootstrap(app: AppHandle, state: State<AppState>) -> CommandResult<Bootst
         }
         refresh_shortcuts(&app);
         sync_default_input(&app, &state, Some(&devices));
-        let settings = state.settings.lock().data.settings.clone();
+        let (settings, recovery_warning) = {
+            let mut store = state.settings.lock();
+            (store.data.settings.clone(), store.recovery_warning.take())
+        };
         let repeat_current = state.playback_queue.lock().repeat_current;
         crate::perf_log::ready();
         Ok(BootstrapData {
@@ -62,6 +65,7 @@ pub fn bootstrap(app: AppHandle, state: State<AppState>) -> CommandResult<Bootst
             trash: trash_entries,
             #[cfg(windows)]
             tool_updates_available: crate::import_audio::manifest::enabled(),
+            recovery_warning,
         })
     })())
 }

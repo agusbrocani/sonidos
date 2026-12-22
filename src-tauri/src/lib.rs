@@ -98,9 +98,6 @@ pub fn run() {
             let start_minimized = store.data.settings.start_minimized;
             let normalize_audio = store.data.settings.normalize_audio;
             let audio = AudioEngine::new(&store.data.settings.audio);
-            if let Some(warning) = store.recovery_warning.as_deref() {
-                commands::emit_error(app.handle(), warning);
-            }
             app.manage(AppState {
                 settings: Mutex::new(store),
                 library: LibraryManager::default(),
