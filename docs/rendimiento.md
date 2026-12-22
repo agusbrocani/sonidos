@@ -124,3 +124,23 @@ Los conteos de reproducción se guardan en lotes después de 900 ms y se vacían
 Los 80 ms del limitador representan una constante de tiempo. Después de un pico aislado, en esos 80 ms se recupera aproximadamente el 63 % de la ganancia perdida. El cálculo interno conserva precisión suficiente para volver a ganancia unitaria.
 
 La suite del frontend pasó 42 pruebas y registró 80,98 % de cobertura de líneas. La referencia de mezcla compara tres segundos cuadro por cuadro. En Windows pasaron 96 pruebas de Rust con los casos de hardware, incluidos la reproducción del canal central de archivos WAV, OGG Vorbis y FLAC 5.1, la captura de la mezcla por VB-CABLE y la restauración de los tres roles de entrada tras terminar el proceso padre. Se volvieron a simular 21 horas y 2.000 cambios rápidos de reproducción. Queda pendiente comparar una llamada prolongada en Discord con la v0.5.6, incluidos la latencia desde el atajo hasta el dispositivo y el consumo de CPU y memoria del proceso completo.
+
+## Correcciones de Sonidos 0.6.2
+
+Las mediciones de la tabla se tomaron en el mismo equipo, con el código de la v0.6.1 y con el de la v0.6.2.
+
+| Medición | v0.6.1 | v0.6.2 |
+| --- | ---: | ---: |
+| Mezcla del bloque de 10 ms, mediana | 0,0091 ms | 0,0125 ms |
+| Mezcla del bloque de 10 ms, p99 | 0,0146 ms | 0,0144 ms |
+| Primer bloque del decodificador, p95 | 0,890 ms | 0,864 ms |
+| Resampleo de 10 s de estéreo de 44,1 a 48 kHz, mediana | 65,85 ms | 65,47 ms |
+
+- **Micrófono a la misma frecuencia que la salida.** El control de deriva deja la lectura entre dos muestras, y la interpolación lineal apagaba los agudos de la voz: a mitad de camino perdía 1,25 dB a 8 kHz y 3 dB a 12 kHz, y el efecto variaba a medida que avanzaba la deriva. Ahora una interpolación de Lagrange de seis puntos pierde menos de 0,1 dB a 8 kHz y menos de 0,5 dB a 12 kHz en ese peor caso. En una posición entera devuelve la muestra sin cambios, así que la prueba dorada de la mezcla sigue idéntica. Lee tres muestras por delante, dos más que la lineal. Se probó también el filtro sinc de 16 coeficientes que se usa cuando las frecuencias difieren, pero lee ocho muestras por delante y vació una vez la cola en el escenario de 48 000 / 48 048 Hz con bloques de 20 ms, por eso se descartó. El aumento de la mediana de la mezcla equivale al 0,03 % del bloque.
+- **Resistencia.** Las siete sesiones simuladas de tres horas dieron los mismos resultados que con el código anterior: cero descartes, cero faltantes de clips, la misma demora final y la misma ocupación mínima de la cola.
+- **Colas de salida.** Cuando una cola de salida se llena, se descartan muestras de a una mientras el dispositivo las toma, y eso podía intercambiar los canales izquierdo y derecho. Cada muestra marca ahora el comienzo de su cuadro y el callback se alinea con el siguiente. Una prueba concurrente sin dispositivos confirma que ningún canal recibe muestras del otro.
+- **Cambio de modo durante la reproducción.** El volumen del sonido llega al valor del nuevo modo en 10 ms como máximo, en lugar de saltar en un solo paso. Al pasar a **Todos**, la demora local de 160 ms entra con un fundido de 5 ms. Al salir de **Todos**, la demora sigue hasta el sonido siguiente para no saltear el audio que contiene. Cambiar de modo ya no vuelve a seleccionar la entrada predeterminada de Windows.
+- **Control de deriva.** El objetivo de la cola usa el bloque de salida más grande observado, en lugar del bloque actual, y los valores del control son constantes con nombre.
+- **Normalización.** El análisis en segundo plano ya no copia la biblioteca cada 2 segundos. Solo la consulta cuando hay sonidos sin medir.
+
+La suite del frontend pasó 45 pruebas. En Windows 10 pasaron 101 pruebas de Rust, sin contar las que requieren hardware o red, y Clippy sin avisos.

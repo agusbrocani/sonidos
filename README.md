@@ -25,7 +25,7 @@ Si Sonidos ya está instalado, cerralo y ejecutá el instalador de Windows. Eleg
 3. En Discord, dejá **Micrófono** en **Predeterminado de Windows**. Podés dejar también **Altavoces** en **Predeterminado de Windows** o elegir tus auriculares. Sonidos sólo cambia la entrada predeterminada de Windows.
 4. En Sonidos, seleccioná **Todos**. Con el VB-CABLE estándar, la app detecta **CABLE Input**, abre el micrófono físico y pone temporalmente **CABLE Output** como entrada predeterminada. Podés revisar el micrófono elegido en **Configurar audio**.
 
-Si ya tenés el chat configurado, Sonidos intenta reabrirlo al iniciar. La entrada de Windows es compartida, así que el cambio también puede afectar a otras apps que usan el micrófono predeterminado. Al cerrar con la **X**, elegir **Salir** en la bandeja o pulsar **Usar solo salida local** en la configuración, Sonidos intenta restaurar la entrada anterior si sigue apuntando al cable. Minimizar la ventana mantiene la ruta activa. Tras un cierre inesperado, la recuperación guardada queda disponible en el siguiente inicio. Si necesitás recuperar el micrófono de inmediato, seleccioná tu entrada habitual en **Configuración de Windows → Sistema → Sonido**.
+Si ya tenés el chat configurado, Sonidos intenta reabrirlo al iniciar. La entrada de Windows es compartida, así que el cambio también puede afectar a otras apps que usan el micrófono predeterminado. Al cerrar con la **X**, elegir **Salir** en la bandeja o pulsar **Usar solo salida local** en la configuración, Sonidos intenta restaurar la entrada anterior si sigue apuntando al cable. Minimizar la ventana mantiene la ruta activa. Tras un cierre inesperado, el guardián descrito más abajo restaura la entrada y, si no pudiera hacerlo, Sonidos la recupera en el siguiente inicio. Si necesitás recuperar el micrófono de inmediato, elegí **Restaurar micrófono de Windows** desde el ícono de la bandeja o seleccioná tu entrada habitual en **Configuración de Windows → Sistema → Sonido**.
 
 **Cable activo** indica que Sonidos abrió la ruta local de mezcla. Probá con otro participante para confirmar que Discord la recibe. Si la voz llega pero el MP3 se recorta, probá ajustar la sensibilidad o la supresión de ruido en el chat. La compatibilidad depende del cliente de voz y los dispositivos. La selección automática de la entrada corresponde al VB-CABLE estándar.
 
@@ -102,10 +102,13 @@ npm run check
 npm test
 npm run build
 cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
+npm run lint:rust -- --all-targets
 npm run test:rust
 ```
 
-Las pruebas normales no cambian la entrada de Windows. Las dos pruebas de audio que requieren VB-CABLE están marcadas como ignoradas. Una de ellas cambia temporalmente la entrada predeterminada y comprueba su restauración.
+Las pruebas normales no cambian la entrada de Windows. Las cuatro pruebas que requieren VB-CABLE están marcadas como ignoradas. Dos de ellas, la del guardián y la de la entrada predeterminada, cambian temporalmente la entrada de Windows y comprueban su restauración.
+
+En PowerShell, `npm` suele abrirse con su script `npm.ps1`, que descarta el primer `--` de la línea. Los comandos con dos `--`, como el de generar el instalador o los que pasan `--ignored` a las pruebas, necesitan `npm.cmd` en lugar de `npm`.
 
 `npm test` ejecuta las pruebas del frontend con el backend de Tauri simulado. Usá `npm run test:watch` para repetirlas al editar o `npm test -- --coverage` para ver la cobertura.
 
