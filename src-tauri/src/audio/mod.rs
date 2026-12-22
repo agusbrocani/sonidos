@@ -20,14 +20,15 @@ use std::{
     fs::File,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering},
     },
     thread,
     time::{Duration, Instant},
 };
 use symphonia::core::{
-    codecs::audio::AudioDecoderOptions,
+    codecs::{audio::AudioDecoderOptions, registry::CodecRegistry},
+    common::Tier,
     errors::Error as SymphoniaError,
     formats::{FormatOptions, FormatReader, SeekMode, SeekTo, TrackType, probe::Hint},
     io::MediaSourceStream,
@@ -1370,7 +1371,7 @@ fn decode_into_queues(
         .as_ref()
         .and_then(|params| params.audio())
         .context("Faltan parámetros de audio")?;
-    let mut decoder = symphonia::default::get_codecs()
+    let mut decoder = codecs()
         .make_audio_decoder(params, &AudioDecoderOptions::default())
         .context("No se pudo crear el decodificador")?;
     if source_start > 0
@@ -1479,6 +1480,19 @@ fn decode_into_queues(
     }
     push_resampled(&routes, &resamplers, generation, shared);
     Ok(())
+}
+
+/// Symphonia's built-in decoders plus the pure-Rust Opus decoder used by
+/// Ogg Opus and WebM files. Opus stays at the fallback tier so a first-party
+/// Symphonia decoder would take precedence if it is enabled later.
+pub(crate) fn codecs() -> &'static CodecRegistry {
+    static CODECS: OnceLock<CodecRegistry> = OnceLock::new();
+    CODECS.get_or_init(|| {
+        let mut registry = CodecRegistry::new();
+        symphonia::default::register_enabled_codecs(&mut registry);
+        registry.register_audio_decoder_at_tier::<symphonia_opus::OpusDecoder>(Tier::Fallback);
+        registry
+    })
 }
 
 pub(crate) fn open_audio(path: &Path, options: FormatOptions) -> Result<Box<dyn FormatReader>> {

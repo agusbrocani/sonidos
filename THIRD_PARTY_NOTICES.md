@@ -14,7 +14,7 @@ Este documento identifica los componentes de terceros que se distribuyen con Son
 
 La función opcional **Importar audio** descarga yt-dlp, FFmpeg y FFprobe desde sus publicaciones oficiales o las compilaciones de Windows enlazadas por FFmpeg. Sonidos verifica los archivos que descarga. Las versiones, licencias, fuentes y procedimiento de actualización están en la [documentación de importación](docs/importar-audio.md).
 
-Entre las dependencias directas están React y React DOM (MIT), Tauri y sus plugins (MIT o Apache-2.0), CPAL (Apache-2.0), y Symphonia (MPL-2.0). Hay dependencias transitivas con sus propios avisos, entre ellas ICU4X (Unicode-3.0) y otros paquetes MPL-2.0 en el grafo de Rust. Las herramientas de desarrollo, como Vite y Lightning CSS, también tienen sus propias licencias.
+Entre las dependencias directas están React y React DOM (MIT), Tauri y sus plugins (MIT o Apache-2.0), CPAL (Apache-2.0), Symphonia (MPL-2.0) y symphonia-opus (MPL-2.0). Hay dependencias transitivas con sus propios avisos, entre ellas ICU4X (Unicode-3.0) y otros paquetes MPL-2.0 en el grafo de Rust. Las herramientas de desarrollo, como Vite y Lightning CSS, también tienen sus propias licencias.
 
 El motor utiliza Rubato 0.16.2 y ebur128 0.1.11 (MIT) y Crossbeam Queue 0.3.14 (MIT o Apache-2.0). La verificación del manifiesto usa minisign-verify 0.3.2 (MIT).
 
@@ -24,6 +24,7 @@ Los paquetes MPL-2.0 del grafo de compilación Windows x64 de esta versión incl
 | --- | --- |
 | Symphonia 0.6.1 | [symphonia](https://crates.io/api/v1/crates/symphonia/0.6.1/download) · [symphonia-bundle-mp3](https://crates.io/api/v1/crates/symphonia-bundle-mp3/0.6.1/download) · [symphonia-core](https://crates.io/api/v1/crates/symphonia-core/0.6.1/download) · [symphonia-metadata](https://crates.io/api/v1/crates/symphonia-metadata/0.6.1/download) |
 | WAV, OGG Vorbis y FLAC | [symphonia-bundle-flac](https://crates.io/api/v1/crates/symphonia-bundle-flac/0.6.1/download) · [symphonia-codec-pcm](https://crates.io/api/v1/crates/symphonia-codec-pcm/0.6.1/download) · [symphonia-codec-vorbis](https://crates.io/api/v1/crates/symphonia-codec-vorbis/0.6.1/download) · [symphonia-common](https://crates.io/api/v1/crates/symphonia-common/0.6.1/download) · [symphonia-format-ogg](https://crates.io/api/v1/crates/symphonia-format-ogg/0.6.1/download) · [symphonia-format-riff](https://crates.io/api/v1/crates/symphonia-format-riff/0.6.1/download) |
+| AAC, MP4, WebM y Opus | [symphonia-codec-aac](https://crates.io/api/v1/crates/symphonia-codec-aac/0.6.1/download) · [symphonia-format-isomp4](https://crates.io/api/v1/crates/symphonia-format-isomp4/0.6.1/download) · [symphonia-format-mkv](https://crates.io/api/v1/crates/symphonia-format-mkv/0.6.1/download) · [symphonia-opus 0.1.3](https://crates.io/api/v1/crates/symphonia-opus/0.1.3/download) |
 | Procesamiento de CSS y utilidades | [cssparser 0.38.0](https://crates.io/api/v1/crates/cssparser/0.38.0/download) · [cssparser-macros 0.7.1](https://crates.io/api/v1/crates/cssparser-macros/0.7.1/download) · [dtoa-short 0.3.5](https://crates.io/api/v1/crates/dtoa-short/0.3.5/download) · [option-ext 0.2.0](https://crates.io/api/v1/crates/option-ext/0.2.0/download) · [selectors 0.41.0](https://crates.io/api/v1/crates/selectors/0.41.0/download) |
 
 ## Al publicar un instalador o ejecutable

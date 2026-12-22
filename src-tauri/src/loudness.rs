@@ -127,8 +127,8 @@ fn analyze(path: &Path, enabled: &AtomicBool) -> Result<Option<MeasuredLoudness>
         .as_ref()
         .and_then(|params| params.audio())
         .context("Sin parámetros de audio")?;
-    let mut decoder = symphonia::default::get_codecs()
-        .make_audio_decoder(params, &AudioDecoderOptions::default())?;
+    let mut decoder =
+        crate::audio::codecs().make_audio_decoder(params, &AudioDecoderOptions::default())?;
     let mut analysis: Option<(AudioSpec, Option<StereoDownmix>, EbuR128)> = None;
     let mut samples = Vec::<f32>::new();
     let mut stereo = Vec::<f32>::new();
