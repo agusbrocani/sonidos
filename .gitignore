@@ -18,6 +18,9 @@ VBCABLE*.zip
 !/src-tauri/vendor/VBCABLE_Driver_Pack46.zip
 sonidos.json
 sonidos.json.bak
+# Archivos breves y generados para las pruebas de decodificación
+!/src-tauri/tests/fixtures/*.mp3
+!/src-tauri/tests/fixtures/sonidos*.json
 
 # Configuración local, secretos y certificados
 .env

@@ -25,8 +25,8 @@ use std::{
 use storage::{Directory, ensure_space, file_size, read_limited};
 use tauri::{AppHandle, Manager, ipc::Channel};
 use tools::{
-    InterruptedTransfer, MAX_DURATION, MAX_INPUT, MAX_OUTPUT, MEDIA_DOWNLOAD_TIMEOUT, MIB, Tools,
-    arguments, capture, fetch, prepare_yt_dlp,
+    MAX_DURATION, MAX_INPUT, MAX_OUTPUT, MEDIA_DOWNLOAD_TIMEOUT, MIB, RateMeter, Tools, arguments,
+    capture, fetch_chunked, prepare_yt_dlp,
 };
 
 const JOB_TIMEOUT: Duration = Duration::from_secs(8 * 60);
@@ -114,9 +114,75 @@ impl Stage {
 }
 
 #[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct Progress {
     stage: Stage,
     fraction: Option<f64>,
+    /// Bytes received in a download stage.
+    received: Option<u64>,
+    /// Expected download size, when the server or YouTube informs it.
+    total: Option<u64>,
+    /// Recent average download speed in bytes per second.
+    speed: Option<f64>,
+}
+
+impl Progress {
+    fn stage(stage: Stage, fraction: Option<f64>) -> Self {
+        Self {
+            stage,
+            fraction,
+            received: None,
+            total: None,
+            speed: None,
+        }
+    }
+}
+
+/// Turns the byte counts of a download into throttled progress reports.
+struct TransferReport<'a> {
+    stage: Stage,
+    total: Option<u64>,
+    meter: RateMeter,
+    last_report: Option<(Instant, Option<u64>)>,
+    report: &'a dyn Fn(Progress),
+}
+
+impl<'a> TransferReport<'a> {
+    const INTERVAL: Duration = Duration::from_millis(250);
+
+    fn new(stage: Stage, total: Option<u64>, report: &'a dyn Fn(Progress)) -> Self {
+        Self {
+            stage,
+            total: total.filter(|total| *total > 0),
+            meter: RateMeter::new(),
+            last_report: None,
+            report,
+        }
+    }
+
+    fn observe(&mut self, received: u64) {
+        let now = Instant::now();
+        let speed = self.meter.observe(now, received);
+        let percent = self
+            .total
+            .map(|total| (received.saturating_mul(100) / total).min(100));
+        // Report every percent and refresh the speed a few times per second.
+        if self.last_report.is_some_and(|(at, previous)| {
+            previous == percent && now.duration_since(at) < Self::INTERVAL
+        }) {
+            return;
+        }
+        self.last_report = Some((now, percent));
+        (self.report)(Progress {
+            stage: self.stage,
+            fraction: self
+                .total
+                .map(|total| (received as f64 / total as f64).min(1.0)),
+            received: Some(received),
+            total: self.total,
+            speed,
+        });
+    }
 }
 
 #[derive(Serialize)]
@@ -161,12 +227,12 @@ pub(crate) async fn start_audio_import(
         let state = app.state::<AppState>();
         let _lease = ReleaseSlot(&state.imports);
         let current_stage = Cell::new(Stage::Validating);
-        let report = |stage, fraction| {
-            current_stage.set(stage);
+        let report = |progress: Progress| {
+            current_stage.set(progress.stage);
             // UI updates are best-effort and never hold up the download worker.
-            let _ = updates.try_send(Progress { stage, fraction });
+            let _ = updates.try_send(progress);
         };
-        match run(&app, &operation, &url, &root, &category, report) {
+        match run(&app, &operation, &url, &root, &category, &report) {
             Ok(outcome) => Ok(outcome),
             Err(_) if operation.cancelled.load(Ordering::Acquire) => Ok(Outcome::Cancelled),
             Err(error) => Err(format!("{} {error}", current_stage.get().failure())),
@@ -261,9 +327,9 @@ fn run(
     url: &str,
     root: &str,
     category: &str,
-    report: impl Fn(Stage, Option<f64>),
+    report: &dyn Fn(Progress),
 ) -> Result<Outcome> {
-    report(Stage::Validating, None);
+    report(Progress::stage(Stage::Validating, None));
     operation.check()?;
     let id = network::parse_youtube_id(url)?;
     let state = app.state::<AppState>();
@@ -308,7 +374,7 @@ fn run(
     let destination_id = destination.identity()?;
     drop(destination);
 
-    report(Stage::Preparing, None);
+    report(Progress::stage(Stage::Preparing, None));
     let base = data_dir.join(DATA_FOLDER);
     let cache = base.join("tools");
     let jobs = base.join("jobs");
@@ -327,22 +393,34 @@ fn run(
         .tempdir_in(&jobs)
         .context("No se pudo preparar el espacio temporal de importación")?;
     let working = work.path();
-    let (yt_dlp, _executable) = prepare_yt_dlp(operation, &cache, working, manifest.as_ref())?;
-    report(Stage::Information, None);
+    let (yt_dlp, _executable) = prepare_yt_dlp(
+        operation,
+        &cache,
+        working,
+        manifest.as_ref(),
+        &mut tool_progress(report),
+    )?;
+    report(Progress::stage(Stage::Information, None));
     let media = provider::youtube(&id, operation, working, &yt_dlp)?;
     // Start using the temporary media URL before preparing the conversion tools.
-    download_audio(operation, working, &media, &report)?;
+    download_audio(operation, working, &media, report)?;
 
-    report(Stage::Preparing, None);
-    let tools = Tools::prepare(operation, &cache, working, manifest.as_ref())?;
-    report(Stage::Converting, Some(0.0));
+    report(Progress::stage(Stage::Preparing, None));
+    let tools = Tools::prepare(
+        operation,
+        &cache,
+        working,
+        manifest.as_ref(),
+        &mut tool_progress(report),
+    )?;
+    report(Progress::stage(Stage::Converting, Some(0.0)));
     let encoded = convert(operation, working, &tools, &media, |fraction| {
-        report(Stage::Converting, Some(fraction))
+        report(Progress::stage(Stage::Converting, Some(fraction)))
     })?;
-    report(Stage::Checking, None);
+    report(Progress::stage(Stage::Checking, None));
     verify(operation, working, &tools, &encoded, &media)?;
 
-    report(Stage::Saving, None);
+    report(Progress::stage(Stage::Saving, None));
     let destination = Directory::destination(&root, category)?;
     ensure!(
         destination.identity()? == destination_id,
@@ -380,59 +458,44 @@ fn download_audio(
     operation: &Operation,
     work: &Path,
     media: &provider::Media,
-    progress: impl Fn(Stage, Option<f64>),
+    report: &dyn Fn(Progress),
 ) -> Result<()> {
-    progress(Stage::Connecting, None);
+    report(Progress::stage(Stage::Connecting, None));
     let proxy = Proxy::start(Network::Download, operation.deadline)?;
     let content = work.join("source.media");
     let deadline = operation
         .deadline
         .min(Instant::now() + MEDIA_DOWNLOAD_TIMEOUT);
-    let mut can_retry = true;
-    loop {
-        let mut started = false;
-        let mut previous = None;
-        let downloaded = fetch(
-            operation,
-            &proxy,
-            &media.url,
-            &content,
-            MAX_INPUT,
-            deadline.saturating_duration_since(Instant::now()),
-            |received| {
-                if received == 0 {
-                    return;
-                }
-                let percent = media
-                    .size
-                    .map(|total| (received.saturating_mul(100) / total).min(100));
-                if !started || percent != previous {
-                    started = true;
-                    previous = percent;
-                    progress(
-                        Stage::Downloading,
-                        percent.map(|value| value as f64 / 100.0),
-                    );
-                }
-            },
-        );
-        match downloaded {
-            Err(error)
-                if can_retry && error.is::<InterruptedTransfer>() && Instant::now() < deadline =>
-            {
-                operation.check()?;
-                fs::remove_file(&content).context("No se pudo limpiar la descarga incompleta")?;
-                progress(Stage::Connecting, None);
-                can_retry = false;
+    let total = media.size.or_else(|| provider::declared_length(&media.url));
+    let mut transfer = TransferReport::new(Stage::Downloading, total, report);
+    let downloaded = fetch_chunked(
+        operation,
+        &proxy,
+        &media.url,
+        &content,
+        total,
+        MAX_INPUT,
+        deadline,
+        |received| {
+            if received > 0 {
+                transfer.observe(received);
             }
-            result => {
-                ensure!(
-                    result? && file_size(&content, MAX_INPUT)? > 0,
-                    "No se pudo descargar el audio. Revisá la conexión o probá más tarde."
-                );
-                return Ok(());
-            }
-        }
+        },
+    )?;
+    ensure!(
+        downloaded && file_size(&content, MAX_INPUT)? > 0,
+        "No se pudo descargar el audio. Revisá la conexión o probá más tarde."
+    );
+    Ok(())
+}
+
+/// Reports the progress of a verified tool download during preparation.
+fn tool_progress(report: &dyn Fn(Progress)) -> impl FnMut(u64, Option<u64>) + '_ {
+    let mut transfer = None;
+    move |received, total| {
+        transfer
+            .get_or_insert_with(|| TransferReport::new(Stage::Preparing, total, report))
+            .observe(received);
     }
 }
 
@@ -752,7 +815,7 @@ mod tests {
             .unwrap();
         let job = tempfile::tempdir().unwrap();
         let work = job.path().canonicalize().unwrap();
-        let tools = Tools::prepare(&operation, &cache, &work, None).unwrap();
+        let tools = Tools::prepare(&operation, &cache, &work, None, &mut |_, _| {}).unwrap();
         let generate = arguments(&[
             "-nostdin",
             "-hide_banner",
@@ -876,8 +939,9 @@ mod tests {
         let work = base.join("job");
         fs::create_dir(&cache).unwrap();
         fs::create_dir(&work).unwrap();
-        let (yt_dlp, _executable) = prepare_yt_dlp(&operation, &cache, &work, None).unwrap();
-        let _tools = Tools::prepare(&operation, &cache, &work, None).unwrap();
+        let (yt_dlp, _executable) =
+            prepare_yt_dlp(&operation, &cache, &work, None, &mut |_, _| {}).unwrap();
+        let _tools = Tools::prepare(&operation, &cache, &work, None, &mut |_, _| {}).unwrap();
         let args = arguments(&["--version"]);
         let version = capture(
             &operation,
@@ -903,13 +967,14 @@ mod tests {
             .unwrap();
         let job = tempfile::tempdir().unwrap();
         let work = job.path().canonicalize().unwrap();
-        let (yt_dlp, _executable) = prepare_yt_dlp(&operation, &cache, &work, None).unwrap();
+        let (yt_dlp, _executable) =
+            prepare_yt_dlp(&operation, &cache, &work, None, &mut |_, _| {}).unwrap();
         let id = network::parse_youtube_id(&url).unwrap();
         let media = provider::youtube(&id, &operation, &work, &yt_dlp).unwrap();
         assert!(media.duration > 0.0);
         if std::env::var_os("SONIDOS_IMPORT_TEST_YOUTUBE_DOWNLOAD").is_some() {
-            download_audio(&operation, &work, &media, |_, _| {}).unwrap();
-            let tools = Tools::prepare(&operation, &cache, &work, None).unwrap();
+            download_audio(&operation, &work, &media, &|_| {}).unwrap();
+            let tools = Tools::prepare(&operation, &cache, &work, None, &mut |_, _| {}).unwrap();
             let encoded = convert(&operation, &work, &tools, &media, |_| {}).unwrap();
             verify(&operation, &work, &tools, &encoded, &media).unwrap();
         }

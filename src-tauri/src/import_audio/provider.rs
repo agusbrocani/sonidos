@@ -90,6 +90,19 @@ pub(super) fn youtube(
     video.into_media(id)
 }
 
+/// The media servers declare the exact length of the file in the `clen`
+/// parameter. It is used when YouTube does not report the file size.
+pub(super) fn declared_length(url: &str) -> Option<u64> {
+    url::Url::parse(url)
+        .ok()?
+        .query_pairs()
+        .find(|(key, _)| key == "clen")?
+        .1
+        .parse()
+        .ok()
+        .filter(|length| *length > 0 && *length <= MAX_INPUT)
+}
+
 impl Video {
     fn live(&self) -> bool {
         self.is_live == Some(true)
@@ -169,5 +182,20 @@ mod tests {
         }
         let video: Video = serde_json::from_value(fixture).unwrap();
         assert!(video.into_media("AbCdEf01234").is_ok());
+    }
+
+    #[test]
+    fn reads_the_declared_media_length() {
+        let base = "https://rr1---sn-test.googlevideo.com/videoplayback?itag=140";
+        assert_eq!(
+            declared_length(&format!("{base}&clen=4253263&dur=262.7")),
+            Some(4_253_263)
+        );
+        assert_eq!(declared_length(base), None);
+        assert_eq!(declared_length(&format!("{base}&clen=0")), None);
+        assert_eq!(
+            declared_length(&format!("{base}&clen={}", MAX_INPUT + 1)),
+            None
+        );
     }
 }

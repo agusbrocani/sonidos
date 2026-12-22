@@ -24,6 +24,7 @@ use walkdir::WalkDir;
 pub struct LibraryManager {
     snapshot: Mutex<LibrarySnapshot>,
     explorer_orders: Mutex<Option<(PathBuf, FolderOrders)>>,
+    failures: Mutex<HashMap<String, (Fingerprint, String)>>,
 }
 
 impl LibraryManager {
@@ -109,6 +110,8 @@ impl LibraryManager {
         let mut candidates = Vec::new();
         let mut unavailable_paths = HashSet::new();
         let mut warnings = Vec::new();
+        let failures = std::mem::take(&mut *self.failures.lock());
+        let mut seen_failures = HashMap::new();
         for entry in WalkDir::new(&root)
             .follow_links(false)
             .into_iter()
@@ -139,14 +142,19 @@ impl LibraryManager {
             if !entry.file_type().is_file() || !is_sound_file(entry.path(), extra_audio) {
                 continue;
             }
-            match candidate(entry.path(), &root, &cached) {
-                Ok(value) => candidates.push(value),
+            match candidate(entry.path(), &root, &cached, &failures) {
+                Ok(Probe::Ready(value)) => candidates.push(value),
+                Ok(Probe::Invalid(fingerprint, warning)) => {
+                    warnings.push(warning.clone());
+                    seen_failures.insert(path_key(entry.path()), (fingerprint, warning));
+                }
                 Err(error) if temporarily_unavailable(&error) => {
                     unavailable_paths.insert(path_key(entry.path()));
                 }
                 Err(error) => warnings.push(format!("{}: {error:#}", entry.path().display())),
             }
         }
+        *self.failures.lock() = seen_failures;
 
         let candidate_counts =
             candidates
@@ -308,6 +316,17 @@ impl LibraryManager {
             .find(|item| item.id == id)
             .context("El sonido ya no existe en la biblioteca")?;
         Ok(Path::new(root).join(&sound.relative_path))
+    }
+
+    /// Keeps the items whose sound is listed, without copying the library.
+    pub fn retain_listed<T>(&self, items: &mut Vec<T>, id: impl Fn(&T) -> &str) {
+        let snapshot = self.snapshot.lock();
+        let listed: HashSet<&str> = snapshot
+            .sounds
+            .iter()
+            .map(|sound| sound.id.as_str())
+            .collect();
+        items.retain(|item| listed.contains(id(item)));
     }
 
     pub fn sound(&self, id: &str) -> Option<Sound> {
@@ -558,7 +577,19 @@ fn temporarily_unavailable(error: &anyhow::Error) -> bool {
     })
 }
 
-fn candidate(path: &Path, root: &Path, cached: &HashMap<&str, &Sound>) -> Result<Candidate> {
+enum Probe {
+    Ready(Candidate),
+    /// The file could not be decoded. The warning is kept with the fingerprint
+    /// so that an unchanged file is not probed again on every reconciliation.
+    Invalid(Fingerprint, String),
+}
+
+fn candidate(
+    path: &Path,
+    root: &Path,
+    cached: &HashMap<&str, &Sound>,
+    failures: &HashMap<String, (Fingerprint, String)>,
+) -> Result<Probe> {
     let fingerprint = fingerprint(path)?;
     let relative = path.strip_prefix(root)?.to_path_buf();
     let duration_ms = match cached.get(relative_string(&relative).as_str()) {
@@ -567,15 +598,34 @@ fn candidate(path: &Path, root: &Path, cached: &HashMap<&str, &Sound>) -> Result
         {
             sound.source_duration_ms.unwrap_or(sound.duration_ms)
         }
-        _ => sound_duration(path, is_sound_file(path, false))
-            .context("Audio inválido o todavía en proceso de copia")?,
+        _ => {
+            if let Some((known, warning)) = failures.get(&path_key(path))
+                && known == &fingerprint
+            {
+                return Ok(Probe::Invalid(fingerprint, warning.clone()));
+            }
+            // The content decides how a file is decoded. Files that Windows
+            // plays with a mismatched extension, such as AAC saved as .mp3,
+            // are accepted like any other supported audio.
+            match sound_duration(path, false) {
+                Ok(duration) => duration,
+                Err(error) => {
+                    let error = error.context("Audio inválido o todavía en proceso de copia");
+                    if temporarily_unavailable(&error) {
+                        return Err(error);
+                    }
+                    let warning = format!("{}: {error:#}", path.display());
+                    return Ok(Probe::Invalid(fingerprint, warning));
+                }
+            }
+        }
     };
-    Ok(Candidate {
+    Ok(Probe::Ready(Candidate {
         absolute: path.to_path_buf(),
         relative,
         fingerprint,
         duration_ms,
-    })
+    }))
 }
 
 pub(crate) fn fingerprint(path: &Path) -> Result<Fingerprint> {
@@ -597,10 +647,11 @@ pub fn mp3_duration(path: &Path) -> Result<u64> {
 }
 
 fn sound_duration(path: &Path, require_mp3: bool) -> Result<u64> {
-    let format = crate::audio::open_audio(path, FormatOptions::default())?;
+    let mut format = crate::audio::open_audio(path, FormatOptions::default())?;
     let track = format
         .default_track(TrackType::Audio)
-        .context("el archivo no contiene una pista de audio")?;
+        .context("el archivo no contiene una pista de audio")?
+        .clone();
     let params = track
         .codec_params
         .as_ref()
@@ -610,15 +661,33 @@ fn sound_duration(path: &Path, require_mp3: bool) -> Result<u64> {
         !require_mp3 || params.codec == symphonia::core::codecs::audio::well_known::CODEC_ID_MP3,
         "el contenido no es un MP3 compatible"
     );
-    symphonia::default::get_codecs()
+    crate::audio::codecs()
         .make_audio_decoder(params, &AudioDecoderOptions::default())
         .context("no hay decodificador para esta pista")?;
-    let seconds = track
+    let declared = track
         .time_base
         .zip(track.duration)
-        .and_then(|(base, duration)| base.calc_duration(duration))
-        .map(|time| time.as_secs_f64())
-        .unwrap_or(0.0);
+        .and_then(|(base, duration)| base.calc_duration(duration));
+    let seconds = match (declared, track.time_base) {
+        (Some(time), _) => time.as_secs_f64(),
+        // WebM files usually omit the track duration. Reading the packet
+        // timestamps is enough and avoids decoding the audio.
+        (None, Some(base)) => {
+            let mut end = None;
+            while let Some(packet) = format.next_packet()? {
+                if packet.track_id == track.id {
+                    let last = packet.pts.saturating_add(packet.dur);
+                    end = Some(
+                        end.map_or(last, |current: symphonia::core::units::Timestamp| {
+                            current.max(last)
+                        }),
+                    );
+                }
+            }
+            end.map_or(0.0, |end| base.calc_time_saturating(end).as_secs_f64())
+        }
+        (None, None) => 0.0,
+    };
     Ok((seconds.max(0.0) * 1000.0).round() as u64)
 }
 
@@ -1052,6 +1121,123 @@ mod tests {
         );
         fs::remove_dir(junction).unwrap();
     }
+    fn copy_fixture(name: &str, target: &Path) {
+        let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(name);
+        fs::copy(source, target).unwrap();
+    }
+
+    fn decoded_tone(path: &Path) -> (usize, f32) {
+        let mut format = crate::audio::open_audio(path, FormatOptions::default()).unwrap();
+        let track = format.default_track(TrackType::Audio).unwrap().clone();
+        let params = track.codec_params.as_ref().unwrap().audio().unwrap();
+        let mut decoder = crate::audio::codecs()
+            .make_audio_decoder(params, &AudioDecoderOptions::default())
+            .unwrap();
+        let (mut frames, mut peak, mut samples) = (0, 0.0_f32, Vec::<f32>::new());
+        while let Some(packet) = format.next_packet().unwrap() {
+            let decoded = decoder.decode(&packet).unwrap();
+            samples.clear();
+            decoded.copy_to_vec_interleaved(&mut samples);
+            frames += samples.len() / decoded.spec().channels().count();
+            peak = samples
+                .iter()
+                .fold(peak, |peak, value| peak.max(value.abs()));
+        }
+        (frames, peak)
+    }
+
+    #[test]
+    fn opus_ogg_and_mislabeled_mp3_files_are_playable_without_warnings() {
+        let (_scratch, root, mut store, library) = edit_fixture();
+        copy_fixture("opus-tone.ogg", &root.join("whatsapp.ogg"));
+        copy_fixture("aac-tone-as-mp3.mp3", &root.join("china theme.mp3"));
+        copy_fixture("webm-tone-as-mp3.mp3", &root.join("Memory.mp3"));
+        for name in ["whatsapp.ogg", "china theme.mp3", "Memory.mp3"] {
+            let (frames, peak) = decoded_tone(&root.join(name));
+            assert!(frames >= 20_000, "{name}: {frames} frames");
+            assert!((0.09..0.2).contains(&peak), "{name}: peak {peak}");
+        }
+
+        let only_mp3 = library.scan(&mut store).unwrap();
+        assert!(only_mp3.warnings.is_empty(), "{:?}", only_mp3.warnings);
+        let mut names: Vec<_> = only_mp3.sounds.iter().map(|sound| &sound.name).collect();
+        names.sort();
+        assert_eq!(names, ["Memory", "china theme"]);
+
+        store.data.settings.extra_audio_formats = true;
+        let all = library.scan(&mut store).unwrap();
+        assert!(all.warnings.is_empty(), "{:?}", all.warnings);
+        assert_eq!(all.sounds.len(), 3);
+        for sound in &all.sounds {
+            assert!(
+                (480..=540).contains(&sound.duration_ms),
+                "{}: {} ms",
+                sound.name,
+                sound.duration_ms
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_audio_is_reported_once_per_version_of_the_file() {
+        let (_scratch, root, mut store, library) = edit_fixture();
+        let broken = root.join("roto.mp3");
+        fs::write(&broken, b"not audio at all").unwrap();
+        let first = library.scan(&mut store).unwrap();
+        assert_eq!(first.warnings.len(), 1);
+        assert!(first.warnings[0].contains("roto.mp3"));
+        assert!(
+            library
+                .failures
+                .lock()
+                .keys()
+                .any(|key| key.ends_with("roto.mp3"))
+        );
+        // An unchanged file keeps its warning without being decoded again.
+        assert_eq!(library.scan(&mut store).unwrap().warnings, first.warnings);
+
+        write_test_mp3(&broken);
+        let repaired = library.scan(&mut store).unwrap();
+        assert!(repaired.warnings.is_empty());
+        assert_eq!(repaired.sounds.len(), 1);
+        assert!(library.failures.lock().is_empty());
+    }
+
+    #[test]
+    fn explorer_type_order_groups_every_supported_format() {
+        let sound = |name: &str| Sound {
+            id: name.into(),
+            name: name.into(),
+            relative_path: name.into(),
+            category_path: String::new(),
+            duration_ms: 1,
+            shortcut: None,
+            size: 1,
+            modified_ms: 0,
+            stats: Default::default(),
+            trim: None,
+            source_duration_ms: None,
+        };
+        let mut sounds = vec![
+            sound("a.ogg"),
+            sound("b.mp3"),
+            sound("c.wav"),
+            sound("d.ogg"),
+            sound("e.mp3"),
+        ];
+        let by_type = ["b.mp3", "e.mp3", "a.ogg", "d.ogg", "c.wav"];
+        let orders = [(
+            String::new(),
+            by_type.iter().map(|name| name.to_string()).collect(),
+        )]
+        .into();
+        apply_explorer_order(&mut sounds, &orders);
+        let ordered: Vec<_> = sounds.iter().map(|sound| sound.name.as_str()).collect();
+        assert_eq!(ordered, by_type);
+    }
+
     #[test]
     fn extension_is_case_insensitive() {
         assert!(is_sound_file(Path::new("ok.Mp3"), false));

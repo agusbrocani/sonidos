@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { api, type ImportProgress } from "../api/tauri";
+import { transferDetail } from "../importProgress";
 import { importUrlError, maxImportUrlLength } from "../importUrl";
 import { displayPath } from "../libraryDisplay";
 import type { LibrarySnapshot } from "../types";
@@ -106,6 +107,7 @@ export function ImportAudio({ library, selected, trashOpen, toolUpdatesAvailable
   const destination = root ? displayPath(category ? `${root}${root.endsWith("\\") || root.endsWith("/") ? "" : "/"}${category}` : root) : "";
   const canCancel = Boolean(progress && progress.stage !== "saving" && !cancelling);
   const status = cancelling ? "Cancelando…" : progress ? progressLabels[progress.stage] : progressLabels.validating;
+  const detail = cancelling ? undefined : transferDetail(progress);
 
   function notify(notice: Notice) {
     const id = nextNoticeId.current++;
@@ -121,7 +123,8 @@ export function ImportAudio({ library, selected, trashOpen, toolUpdatesAvailable
       setProgress(undefined);
       let lastStage: ImportProgress["stage"] | undefined;
       try {
-        if (request.refreshTools) await api.refreshImportTools();
+        // A failed lookup keeps the verified tools already installed, so the retry still runs.
+        if (request.refreshTools) await api.refreshImportTools().catch(() => {});
         const outcome = await api.importAudio(request.url, request.root, request.category, (value) => {
           lastStage = value.stage;
           if (running.current === request) setProgress(value);
@@ -197,8 +200,10 @@ export function ImportAudio({ library, selected, trashOpen, toolUpdatesAvailable
         </div>}
         {active && <div className="import-active">
           <span role="status">{status}{waiting > 0 && ` · ${waiting} en espera`}</span>
+          {detail && <small className="import-transfer">{detail}</small>}
           <div className="import-active-controls">
-            <progress aria-label={status} max={1} value={cancelling ? undefined : progress?.fraction ?? undefined} />
+            <progress aria-label={status} aria-valuetext={detail} max={1}
+              value={cancelling ? undefined : progress?.fraction ?? undefined} />
             <button type="button" className="text-button"
               onClick={() => setForm({ url: active.url, category: active.category, request: active })}>Ver descarga</button>
           </div>
@@ -231,7 +236,9 @@ export function ImportAudio({ library, selected, trashOpen, toolUpdatesAvailable
             {!locked && error && <p id="import-error" className="field-error" role="status">{error}</p>}
             {locked && <div className="import-progress">
               <p role="status">{locked === active ? status : "Descarga en espera…"}</p>
-              {locked === active && <progress aria-label={status} max={1} value={cancelling ? undefined : progress?.fraction ?? undefined} />}
+              {locked === active && <progress aria-label={status} aria-valuetext={detail} max={1}
+                value={cancelling ? undefined : progress?.fraction ?? undefined} />}
+              {locked === active && detail && <p className="import-transfer">{detail}</p>}
             </div>}
           </div>
           <footer>

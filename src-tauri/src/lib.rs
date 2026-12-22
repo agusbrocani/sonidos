@@ -75,13 +75,22 @@ pub fn run() {
         .plugin(shortcuts::plugin())
         .setup(move |app| {
             let data_dir = app.path().app_local_data_dir()?;
-            let store = {
-                let _lock = settings::SettingsLock::acquire()?;
-                let mut store = SettingsStore::load(&data_dir)?;
-                if let Err(error) = default_audio::restore(&mut store) {
-                    eprintln!("No se pudo recuperar el micrófono al iniciar: {error:#}");
+            let store = match settings::SettingsLock::acquire() {
+                Ok(_lock) => {
+                    let mut store = SettingsStore::load(&data_dir)?;
+                    if let Err(error) = default_audio::restore(&mut store) {
+                        eprintln!("No se pudo recuperar el micrófono al iniciar: {error:#}");
+                    }
+                    store
                 }
-                store
+                // Another Sonidos process, such as the guardian of the previous
+                // session, still holds the settings. Opening the app matters
+                // more than this recovery, which that process or the next
+                // start performs.
+                Err(error) => {
+                    eprintln!("Se omitió la recuperación del micrófono al iniciar: {error:#}");
+                    SettingsStore::load_unlocked(&data_dir)?
+                }
             };
             if let Some(started) = performance_start {
                 perf_log::start(&data_dir, started);

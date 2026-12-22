@@ -181,7 +181,9 @@ export default function App() {
     if (selectedCategory) setConfirmation({
       question: "¿Estás seguro de que querés enviar esta carpeta a la papelera?",
       detail: "Se moverá la carpeta «" + displayPath(selectedCategory.relativePath)
-        + "» con sus subcarpetas. El contador muestra solo los MP3 detectados. Si hay otros archivos o enlaces, movelos fuera de la carpeta antes de continuar.",
+        + "» con sus subcarpetas. El contador muestra solo los "
+        + (data.settings.extraAudioFormats ? "archivos de audio compatibles" : "MP3")
+        + " detectados. Si hay otros archivos o enlaces, movelos fuera de la carpeta antes de continuar.",
       confirmLabel: "Enviar carpeta a papelera",
       action: async () => state.replaceLibrary(await api.trashCategory(selectedCategory.relativePath)),
     });

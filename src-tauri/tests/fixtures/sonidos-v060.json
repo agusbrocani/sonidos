@@ -1,0 +1,96 @@
+{
+  "settings": {
+    "root": "C:\\Audio de prueba",
+    "audio": {
+      "inputDevice": "mic-id",
+      "localOutputDevice": "speaker-id",
+      "virtualOutputDevice": "cable-id",
+      "outputMode": "todos",
+      "localVolume": 0.625,
+      "transmitVolume": 0.375
+    },
+    "manageDefaultInput": false,
+    "extraAudioFormats": true,
+    "normalizeAudio": true,
+    "shortcutsEnabled": true,
+    "startMinimized": false,
+    "continuousPlayback": true,
+    "actionShortcuts": {
+      "configureAudio": "Control+Alt+C",
+      "next": "Control+Alt+Right",
+      "playPause": "Control+Alt+P",
+      "previous": "Control+Alt+Left",
+      "shuffle": "Control+Alt+A",
+      "stop": "Control+Alt+K"
+    }
+  },
+  "sounds": [
+    {
+      "id": "uno",
+      "absolutePath": "C:\\Audio de prueba\\Voces\\Hola.mp3",
+      "fingerprint": { "size": 1600, "modifiedMs": 1735689600000 },
+      "shortcut": "Control+Shift+1",
+      "addedAtMs": 1735689600000,
+      "playCount": 37,
+      "trim": { "startMs": 250, "endMs": 1750 },
+      "loudness": { "centiLufs": -1830, "centiDbtp": -120 }
+    },
+    {
+      "id": "cuatro",
+      "absolutePath": "C:\\Audio de prueba\\Voces\\Silencio.ogg",
+      "fingerprint": { "size": 1888, "modifiedMs": 1735689700000 },
+      "shortcut": null,
+      "addedAtMs": null,
+      "playCount": 0,
+      "loudness": { "centiLufs": null }
+    }
+  ],
+  "trash": [
+    {
+      "id": "papelera-sonido",
+      "name": "Antes.mp3",
+      "originalPath": "Antes.mp3",
+      "trashedPath": "papelera-sonido/Antes.mp3",
+      "deletedAt": "2025-02-01T12:00:00Z",
+      "soundId": "dos",
+      "fingerprint": { "size": 2000, "modifiedMs": 1735689650000 },
+      "shortcut": "Control+Shift+2",
+      "addedAtMs": 1735689600000,
+      "playCount": 5,
+      "trim": { "startMs": 0, "endMs": 900 },
+      "loudness": { "centiLufs": -2310, "centiDbtp": -450 }
+    },
+    {
+      "id": "papelera-categoria",
+      "name": "Archivo",
+      "originalPath": "Archivo",
+      "trashedPath": "papelera-categoria/Archivo",
+      "deletedAt": "2025-03-01T12:00:00Z",
+      "categorySounds": [
+        {
+          "id": "tres",
+          "absolutePath": "C:\\Audio de prueba\\Archivo\\Corto.mp3",
+          "fingerprint": { "size": 1250, "modifiedMs": 1735690000000 },
+          "shortcut": null,
+          "addedAtMs": 1735689600000,
+          "playCount": 1,
+          "trim": { "startMs": 100, "endMs": 400 },
+          "loudness": { "centiLufs": -1600 }
+        }
+      ]
+    }
+  ],
+  "defaultInputRestore": {
+    "session": "6f9c3a2e-8d41-4b7a-9e15-2c0d5b8a7f31",
+    "targetEndpoint": "cable-capture-id",
+    "console": "mic-console-id",
+    "multimedia": null,
+    "communications": "mic-communications-id"
+  },
+  "toolsManifest": {
+    "serial": 3,
+    "body": "{\"serial\":3}",
+    "signature": "untrusted comment: firma de prueba\nRWQ="
+  },
+  "toolsManifestCheckedAt": 1766400000
+}

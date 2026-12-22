@@ -67,10 +67,11 @@ fn optional_multichannel_formats_preserve_center_through_playback() {
 }
 
 fn fill(route: &OutputRoute, values: impl IntoIterator<Item = f32>) {
-    for value in values {
+    for (index, value) in values.into_iter().enumerate() {
         route.samples.force_push(QueuedSample {
             generation: 0,
             value,
+            frame_start: index % route.channels == 0,
         });
     }
 }
@@ -486,10 +487,11 @@ fn sends_test_mix_through_real_vb_cable() {
                 *value = (std::f32::consts::TAU * 500.0 * time).sin() * 0.28;
                 if (200..400).contains(&block) {
                     let effect = (std::f32::consts::TAU * 900.0 * time).sin() * 0.55;
-                    for _ in 0..route.channels {
+                    for channel in 0..route.channels {
                         route.samples.force_push(QueuedSample {
                             generation: 0,
                             value: effect,
+                            frame_start: channel == 0,
                         });
                     }
                 }

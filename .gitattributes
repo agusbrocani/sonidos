@@ -14,3 +14,5 @@
 *.icns binary
 *.ico binary
 *.png binary
+*.mp3 binary
+*.ogg binary

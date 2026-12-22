@@ -7,6 +7,82 @@ use symphonia::core::audio::{ChannelLabel, Channels, Position};
 const BLOCK: usize = 128;
 const MIC_TAPS: usize = 16;
 const MIC_PHASES: usize = 128;
+const NEARBY_TAPS: usize = 6;
+/// Taps before the current sample. They start silent, so the first output is
+/// the first captured sample.
+const NEARBY_HISTORY: usize = 2;
+
+/// Six-point Lagrange interpolation for a microphone that runs at the output
+/// rate. It only follows the clock drift, so no low-pass filter is needed: a
+/// whole-sample position returns the input unchanged, and a fractional one
+/// keeps the voice band flat. It reads three samples ahead, two more than a
+/// linear interpolation, so the queue keeps almost the same safety margin.
+pub(super) struct MicNearby {
+    samples: [f32; NEARBY_TAPS],
+    loaded: usize,
+    phase: f64,
+}
+
+impl Default for MicNearby {
+    fn default() -> Self {
+        Self {
+            samples: [0.0; NEARBY_TAPS],
+            loaded: NEARBY_HISTORY,
+            phase: 0.0,
+        }
+    }
+}
+
+impl MicNearby {
+    pub(super) fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Loaded samples that the output has not reached yet.
+    pub(super) fn buffered(&self) -> usize {
+        self.loaded
+            .saturating_sub(NEARBY_HISTORY + self.phase as usize)
+    }
+
+    pub(super) fn next(
+        &mut self,
+        queue: &crossbeam_queue::ArrayQueue<f32>,
+        ratio: f64,
+    ) -> Option<f32> {
+        while self.loaded < NEARBY_TAPS {
+            self.samples[self.loaded] = queue.pop()?;
+            self.loaded += 1;
+        }
+        while self.phase >= 1.0 {
+            let sample = queue.pop()?;
+            self.samples.copy_within(1.., 0);
+            self.samples[NEARBY_TAPS - 1] = sample;
+            self.phase -= 1.0;
+        }
+        let value = lagrange(&self.samples, self.phase as f32);
+        self.phase += ratio;
+        Some(value)
+    }
+}
+
+/// Interpolates at `t` in [0, 1) past the third of six samples. At `t = 0`
+/// every other weight is exactly zero, so the sample passes unchanged.
+fn lagrange(samples: &[f32; NEARBY_TAPS], t: f32) -> f32 {
+    let [a, b, c, d, e, f] = [t + 2.0, t + 1.0, t, t - 1.0, t - 2.0, t - 3.0];
+    let weights = [
+        b * c * d * e * f / -120.0,
+        a * c * d * e * f / 24.0,
+        a * b * d * e * f / -12.0,
+        a * b * c * e * f / 12.0,
+        a * b * c * d * f / -24.0,
+        a * b * c * d * e / 120.0,
+    ];
+    samples
+        .iter()
+        .zip(weights)
+        .map(|(sample, weight)| sample * weight)
+        .sum()
+}
 
 pub(super) struct MicSinc {
     weights: Box<[[f32; MIC_TAPS]]>,
@@ -424,5 +500,68 @@ mod tests {
         let fundamental = 2.0 * (sine * sine + cosine * cosine) / f64::from(count);
         let db = 10.0 * ((power - fundamental).max(0.0) / fundamental).log10();
         assert!(db < -50.0, "Micrófono 16 → 48 kHz: {db:.2} dB");
+    }
+
+    /// Level in dB of a tone after the equal-rate interpolation, starting
+    /// halfway between two input samples, the worst case of the drift
+    /// correction.
+    fn equal_rate_gain(frequency: f64, ratio: f64) -> f64 {
+        let rate = 48_000;
+        let queue = crossbeam_queue::ArrayQueue::new(rate);
+        let omega = std::f64::consts::TAU * frequency / rate as f64;
+        for index in 0..rate {
+            queue.push((omega * index as f64).sin() as f32).unwrap();
+        }
+        let mut filter = MicNearby {
+            phase: 0.5,
+            ..MicNearby::default()
+        };
+        for _ in 0..480 {
+            filter.next(&queue, ratio).unwrap();
+        }
+        let count = 24_000;
+        let (mut sine, mut cosine) = (0.0, 0.0);
+        for index in 0..count {
+            let sample = f64::from(filter.next(&queue, ratio).unwrap());
+            let (a, b) = (omega * ratio * index as f64).sin_cos();
+            sine += sample * a;
+            cosine += sample * b;
+        }
+        let amplitude = 2.0 * (sine * sine + cosine * cosine).sqrt() / count as f64;
+        20.0 * amplitude.log10()
+    }
+
+    #[test]
+    fn microphone_at_equal_rates_keeps_the_voice_band_flat() {
+        // A linear interpolation loses 1.25 dB at 8 kHz and 3 dB at 12 kHz
+        // halfway between two samples.
+        for (frequency, limit) in [
+            (100.0, 0.01),
+            (1_000.0, 0.01),
+            (4_000.0, 0.02),
+            (8_000.0, 0.1),
+            (12_000.0, 0.5),
+        ] {
+            for ratio in [1.0, 1.0 + 1e-4] {
+                let gain = equal_rate_gain(frequency, ratio);
+                assert!(gain.abs() < limit, "{frequency} Hz: {gain:.3} dB");
+            }
+        }
+    }
+
+    #[test]
+    fn microphone_at_equal_rates_passes_whole_samples_unchanged() {
+        let queue = crossbeam_queue::ArrayQueue::new(64);
+        let input: Vec<f32> = (0..64)
+            .map(|index| ((index * 7 % 13) as f32 - 6.0) / 8.0)
+            .collect();
+        for sample in &input {
+            queue.push(*sample).unwrap();
+        }
+        let mut filter = MicNearby::default();
+        assert_eq!(filter.buffered(), 0);
+        let output: Vec<f32> = (0..60).map(|_| filter.next(&queue, 1.0).unwrap()).collect();
+        assert_eq!(output, input[..60]);
+        assert_eq!(filter.buffered() + queue.len(), 4);
     }
 }

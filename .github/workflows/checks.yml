@@ -48,6 +48,8 @@ jobs:
       - run: rustup update stable --no-self-update
       - working-directory: src-tauri
         run: cargo +stable fmt --all -- --check
+      - working-directory: src-tauri
+        run: cargo +stable clippy --locked --all-targets -- -D warnings
       - run: npm run test:rust
         env:
           RUSTUP_TOOLCHAIN: stable
