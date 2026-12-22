@@ -698,8 +698,13 @@ pub fn trash_sound(
     state: State<AppState>,
     sound_id: String,
 ) -> CommandResult<LibrarySnapshot> {
+    let _queue = state.playback_queue.lock();
     mutate_library(&app, &state, |manager, store| {
-        trash::move_sound_to_trash(manager, store, &sound_id)
+        trash::move_sound_to_trash(manager, store, &sound_id, |source| {
+            if state.audio.is_playing_in(source) {
+                let _ = app.emit("playback-changed", state.audio.stop());
+            }
+        })
     })
 }
 #[tauri::command]

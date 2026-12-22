@@ -20,6 +20,7 @@ pub fn move_sound_to_trash(
     library: &LibraryManager,
     store: &mut SettingsStore,
     sound_id: &str,
+    before_move: impl FnOnce(&Path),
 ) -> Result<LibrarySnapshot> {
     let source = library.sound_path(sound_id)?;
     check_ancestors(&source)?;
@@ -36,6 +37,7 @@ pub fn move_sound_to_trash(
         .find(|item| item.id == sound_id)
         .cloned()
         .context("No se encontraron los metadatos del sonido")?;
+    before_move(&source);
     put_in_trash(
         library,
         store,
@@ -187,7 +189,13 @@ pub fn restore(
     }
     let parent = target.parent().context("La ruta original no es válida")?;
     fs::create_dir_all(parent).context("No se pudo recrear la categoría original")?;
-    move_between_volumes(&source, &target).context("No se pudo restaurar el contenido")?;
+    move_between_volumes(&source, &target).map_err(|error| {
+        anyhow::anyhow!(
+            "No se pudo restaurar «{}»: {}",
+            entry.name,
+            move_error(&error, &source)
+        )
+    })?;
     store.data.trash.remove(index);
     match entry.contents {
         TrashContents::Category { category_sounds } => {
@@ -267,12 +275,42 @@ fn move_into_trash(source: &Path, target: &Path, is_category: bool) -> Result<()
                 || (cfg!(windows) && matches!(error.raw_os_error(), Some(32 | 33))))
         {
             bail!(
-                "Windows no pudo mover la carpeta. Si está abierta en el Explorador, salí de ella y cerrá los archivos que estén en uso. Si el error sigue, revisá los permisos de la carpeta."
+                "Windows no pudo mover la carpeta. Si está abierta en el Explorador, salí de ella y cerrá los archivos que estén en uso. Si el error sigue, revisá los permisos de la carpeta. ({error})"
             );
         }
-        return Err(error).context("No se pudo mover a la papelera de Sonidos");
+        let name = source.file_name().unwrap_or_default().to_string_lossy();
+        bail!(
+            "No se pudo enviar «{name}» a la papelera de Sonidos: {}",
+            move_error(&error, source)
+        );
     }
     Ok(())
+}
+
+/// Explains why a file could not be moved, keeping the system's message.
+fn move_error(error: &std::io::Error, path: &Path) -> String {
+    use std::io::ErrorKind;
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let cause = match (error.kind(), error.raw_os_error()) {
+        (_, Some(32 | 33)) => {
+            format!("otro programa tiene abierto «{name}» o un archivo que contiene")
+        }
+        (ErrorKind::StorageFull, _) | (_, Some(39 | 112)) => {
+            "no hay espacio suficiente en el disco de destino".to_owned()
+        }
+        (ErrorKind::ReadOnlyFilesystem, _) | (_, Some(19)) => {
+            "el disco está protegido contra escritura".to_owned()
+        }
+        (ErrorKind::PermissionDenied, _) => {
+            format!("Windows no permite mover o borrar «{name}». Revisá los permisos de la carpeta")
+        }
+        (ErrorKind::NotFound, _) => format!("«{name}» ya no está en su ubicación"),
+        (ErrorKind::AlreadyExists, _) => {
+            "ya hay un archivo con ese nombre en el destino".to_owned()
+        }
+        _ => return error.to_string(),
+    };
+    format!("{cause} ({error})")
 }
 
 pub fn empty(store: &mut SettingsStore) -> Result<EmptyTrashResult> {
@@ -304,6 +342,7 @@ pub fn empty(store: &mut SettingsStore) -> Result<EmptyTrashResult> {
 mod tests {
     use super::*;
     use crate::library::write_test_mp3;
+    use anyhow::ensure;
 
     #[test]
     fn category_moves_to_trash_and_restores_mp3_with_same_id() {
@@ -406,7 +445,7 @@ mod tests {
         let played = library.snapshot_after(initial.revision).unwrap();
         assert_eq!(played.sounds[0].stats.play_count, 1);
         assert!(played.sounds[0].stats.added_at_ms.is_some());
-        move_sound_to_trash(&library, &mut store, id).unwrap();
+        move_sound_to_trash(&library, &mut store, id, |_| {}).unwrap();
 
         let mut reloaded = SettingsStore::load(store.data_dir()).unwrap();
         let entry_id = reloaded.data.trash[0].id.clone();
@@ -453,7 +492,7 @@ mod tests {
         assert_eq!(shortcut(&other), Some("Control+1"));
 
         // The same applies to a sound deleted on its own.
-        move_sound_to_trash(&library, &mut store, &other).unwrap();
+        move_sound_to_trash(&library, &mut store, &other, |_| {}).unwrap();
         assign(&mut store, "first.mp3", "Control+1");
         let entry = store.data.trash[0].id.clone();
         restore(&library, &mut store, &entry).unwrap();
@@ -479,7 +518,7 @@ mod tests {
         store.data.settings.root = Some(root.to_string_lossy().into_owned());
         let library = LibraryManager::default();
         let id = library.scan(&mut store).unwrap().sounds[0].id.clone();
-        move_sound_to_trash(&library, &mut store, &id).unwrap();
+        move_sound_to_trash(&library, &mut store, &id, |_| {}).unwrap();
 
         // Another file takes the path and then leaves the library.
         let mut other = fs::read(store.data.trash[0].trashed_path.clone()).unwrap();
@@ -501,6 +540,48 @@ mod tests {
             .map(|record| record.id.as_str())
             .collect();
         assert_eq!(at_path, [id.as_str()]);
+    }
+
+    #[test]
+    fn sending_the_playing_sound_stops_it_before_moving() {
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path().join("library");
+        fs::create_dir(&root).unwrap();
+        let sound = root.join("sound.mp3");
+        write_test_mp3(&sound);
+        let mut store = SettingsStore::load(&scratch.path().join("settings")).unwrap();
+        store.data.settings.root = Some(root.to_string_lossy().into_owned());
+        let library = LibraryManager::default();
+        let id = library.scan(&mut store).unwrap().sounds[0].id.clone();
+        let mut stopped = None;
+        move_sound_to_trash(&library, &mut store, &id, |path| {
+            stopped = Some((path.to_path_buf(), path.exists()));
+        })
+        .unwrap();
+        let (path, existed) = stopped.unwrap();
+        assert!(existed && !sound.exists());
+        assert_eq!(path.file_name(), sound.file_name());
+    }
+
+    #[test]
+    fn explains_why_a_file_could_not_be_moved() {
+        let path = Path::new(r"D:\Sonidos\hola.mp3");
+        let explain = |error: std::io::Error| move_error(&error, path);
+        assert!(
+            explain(std::io::Error::from_raw_os_error(32))
+                .contains("otro programa tiene abierto «hola.mp3»")
+        );
+        assert!(
+            explain(std::io::Error::from_raw_os_error(112)).contains("no hay espacio suficiente")
+        );
+        assert!(explain(std::io::Error::from_raw_os_error(5)).contains("Windows no permite"));
+        assert!(
+            explain(std::io::Error::from_raw_os_error(19)).contains("protegido contra escritura")
+        );
+        assert!(explain(std::io::Error::from_raw_os_error(3)).contains("«hola.mp3» ya no está"));
+        // The system message stays, for whatever has no explanation.
+        let other = explain(std::io::Error::other("La copia no coincide"));
+        assert!(other.contains("La copia no coincide"));
     }
 
     #[test]
@@ -528,7 +609,7 @@ mod tests {
         let initial = library.scan(&mut store).unwrap();
         let (sound_id, nested_id) = (id(&initial, "sound"), id(&initial, "inner"));
 
-        move_sound_to_trash(&library, &mut store, &sound_id).unwrap();
+        move_sound_to_trash(&library, &mut store, &sound_id, |_| {}).unwrap();
         assert!(!sound.exists());
         let entry = store.data.trash[0].clone();
         assert_eq!(dated(Path::new(&entry.trashed_path)), sound_before);
@@ -543,7 +624,7 @@ mod tests {
         assert_eq!(id(&restored, "inner"), nested_id);
 
         // When the index cannot be saved, the content goes back.
-        move_sound_to_trash(&library, &mut store, &sound_id).unwrap();
+        move_sound_to_trash(&library, &mut store, &sound_id, |_| {}).unwrap();
         let trashed = PathBuf::from(&store.data.trash[0].trashed_path);
         let settings = store.data_dir().join("sonidos.json");
         fs::remove_file(&settings).unwrap();
@@ -552,11 +633,134 @@ mod tests {
         assert!(restore(&library, &mut store, &entry).is_err());
         assert!(!sound.exists());
         assert_eq!(dated(&trashed), sound_before);
-        assert!(move_sound_to_trash(&library, &mut store, &nested_id).is_err());
+        assert!(move_sound_to_trash(&library, &mut store, &nested_id, |_| {}).is_err());
         assert_eq!(dated(&nested), nested_before);
         assert_eq!(store.data.trash.len(), 1);
         let trash = fs::read_dir(store.data_dir().join("trash")).unwrap();
         assert_eq!(trash.count(), 1);
+    }
+
+    /// Sends sounds and a category from a library on a second disk to the
+    /// trash on the system disk and back. Set SONIDOS_SECOND_DISK_DIR to an
+    /// empty folder of that disk, such as one on a mounted virtual disk.
+    #[test]
+    #[ignore = "uses the folder of a second disk from SONIDOS_SECOND_DISK_DIR"]
+    fn sends_and_restores_between_two_real_disks() {
+        let folder = PathBuf::from(
+            std::env::var_os("SONIDOS_SECOND_DISK_DIR").expect("SONIDOS_SECOND_DISK_DIR"),
+        );
+        let disk = tempfile::tempdir_in(&folder).unwrap();
+        let settings = tempfile::tempdir().unwrap();
+        assert_ne!(
+            disk.path().components().next(),
+            settings.path().components().next(),
+            "the library and the trash must be on different disks"
+        );
+        let root = disk.path().join("library");
+        let category = root.join("category");
+        fs::create_dir_all(category.join("nested")).unwrap();
+        let files = ["sound", "playing", "read only"].map(|name| root.join(format!("{name}.mp3")));
+        let nested = category.join("nested").join("inner.mp3");
+        for path in files.iter().chain([&nested]) {
+            write_test_mp3(path);
+        }
+        for path in [&files[2], &nested] {
+            let mut permissions = fs::metadata(path).unwrap().permissions();
+            permissions.set_readonly(true);
+            fs::set_permissions(path, permissions).unwrap();
+        }
+        let dated = |path: &Path| {
+            let metadata = fs::metadata(path)?;
+            Ok::<_, std::io::Error>((
+                fs::read(path)?,
+                metadata.modified()?,
+                metadata.permissions().readonly(),
+            ))
+        };
+        let before: Vec<_> = files
+            .iter()
+            .chain([&nested])
+            .map(|path| dated(path).unwrap())
+            .collect();
+        let mut store = SettingsStore::load(settings.path()).unwrap();
+        store.data.settings.root = Some(root.to_string_lossy().into_owned());
+        let library = LibraryManager::default();
+        let snapshot = library.scan(&mut store).unwrap();
+        let id = |name: &str| {
+            let sound = snapshot.sounds.iter().find(|sound| sound.name == name);
+            sound.unwrap().id.clone()
+        };
+
+        let mut failures = Vec::new();
+        let mut check = |scenario: &str, result: Result<()>| {
+            println!("{scenario}: {result:?}");
+            if let Err(error) = result {
+                failures.push(format!("{scenario}: {error:#}"));
+            }
+        };
+        // Stopping a sound closes its file a moment later, on the decoder thread.
+        let playing = std::sync::Mutex::new(None);
+        let stop = |_: &Path| {
+            if let Some(file) = playing.lock().unwrap().take() {
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(30));
+                    drop(file);
+                });
+            }
+        };
+        let round_trip = |store: &mut SettingsStore, index: usize, sound_id: &str| -> Result<()> {
+            move_sound_to_trash(&library, store, sound_id, stop).context("al enviar")?;
+            let entry = store.data.trash.last().unwrap().clone();
+            ensure!(!files[index].exists(), "el original sigue en la biblioteca");
+            let trashed = dated(Path::new(&entry.trashed_path))?;
+            ensure!(
+                trashed == before[index],
+                "la copia de la papelera cambió: {:?} en vez de {:?}",
+                (trashed.1, trashed.2),
+                (before[index].1, before[index].2)
+            );
+            restore(&library, store, &entry.id).context("al restaurar")?;
+            let restored = dated(&files[index])?;
+            ensure!(
+                restored == before[index],
+                "el sonido restaurado cambió: {:?} en vez de {:?}",
+                (restored.1, restored.2),
+                (before[index].1, before[index].2)
+            );
+            Ok(())
+        };
+        check("sonido", round_trip(&mut store, 0, &id("sound")));
+        let file =
+            crate::audio::open_audio(&files[1], Default::default()).and_then(|mut format| {
+                crate::audio::Packets::new(format.as_mut()).next_packet()?;
+                Ok(format)
+            });
+        check(
+            "sonido en reproducción",
+            file.and_then(|file| {
+                *playing.lock().unwrap() = Some(file);
+                round_trip(&mut store, 1, &id("playing"))
+            }),
+        );
+        check(
+            "sonido de sólo lectura",
+            round_trip(&mut store, 2, &id("read only")),
+        );
+        let category_result = (|| {
+            move_category_to_trash(&library, &mut store, "category", |_| {})
+                .context("al enviar")?;
+            ensure!(!category.exists(), "la categoría sigue en la biblioteca");
+            let entry = store.data.trash.last().unwrap().id.clone();
+            restore(&library, &mut store, &entry).context("al restaurar")?;
+            ensure!(
+                dated(&nested)? == before[3],
+                "el sonido de la categoría cambió"
+            );
+            Ok(())
+        })();
+        check("categoría", category_result);
+        assert!(failures.is_empty(), "{failures:#?}");
+        assert!(store.data.trash.is_empty());
     }
 
     #[test]

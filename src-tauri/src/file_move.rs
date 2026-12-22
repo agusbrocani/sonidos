@@ -107,6 +107,9 @@ fn copy_into(source: &Path, target: &Path) -> io::Result<()> {
             source.display()
         )));
     }
+    if metadata.permissions().readonly() {
+        fs::set_permissions(target, metadata.permissions())?;
+    }
     Ok(())
 }
 
@@ -149,12 +152,37 @@ fn put_back(copy: &Path, original: &Path) -> io::Result<()> {
     }
 }
 
+/// Removes a file, or a folder with its content, also when it is read-only.
 fn remove(path: &Path) -> io::Result<()> {
-    if fs::symlink_metadata(path)?.is_dir() {
-        fs::remove_dir_all(path)
-    } else {
-        fs::remove_file(path)
+    let metadata = fs::symlink_metadata(path)?;
+    if metadata.is_dir() {
+        for entry in fs::read_dir(path)? {
+            remove(&entry?.path())?;
+        }
+        return fs::remove_dir(path);
     }
+    let permissions = metadata.permissions();
+    if permissions.readonly() {
+        // exFAT and FAT do not delete read-only files. On Windows this only
+        // clears the read-only attribute.
+        let mut writable = permissions.clone();
+        #[allow(clippy::permissions_set_readonly_false)]
+        writable.set_readonly(false);
+        fs::set_permissions(path, writable)?;
+    }
+    if let Err(error) = fs::remove_file(path) {
+        let _ = fs::set_permissions(path, permissions);
+        return Err(error);
+    }
+    // On disks like exFAT the name stays until every program closes the
+    // file, such as a decoder that is stopping. Wait a moment for it.
+    for _ in 0..50 {
+        if fs::symlink_metadata(path).is_err() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -241,6 +269,35 @@ mod tests {
         let nested = copied.join("Graves").join("chau.mp3");
         assert_eq!(fs::read(&nested).unwrap(), b"chau");
         assert_eq!(modified(&nested), date);
+    }
+
+    #[test]
+    fn a_copy_keeps_read_only_files_read_only() {
+        let scratch = tempfile::tempdir().unwrap();
+        let read_only = |path: &Path| {
+            let mut permissions = fs::metadata(path).unwrap().permissions();
+            permissions.set_readonly(true);
+            fs::set_permissions(path, permissions).unwrap();
+        };
+        let is_read_only = |path: &Path| fs::metadata(path).unwrap().permissions().readonly();
+        let file = scratch.path().join("sonido.mp3");
+        let date = write_dated(&file, b"audio");
+        read_only(&file);
+        let moved = scratch.path().join("otro disco.mp3");
+        move_or_copy(&file, &moved, other_volume).unwrap();
+        assert!(!file.exists());
+        assert_eq!(fs::read(&moved).unwrap(), b"audio");
+        assert_eq!(modified(&moved), date);
+        assert!(is_read_only(&moved));
+
+        let folder = scratch.path().join("Voces");
+        fs::create_dir(&folder).unwrap();
+        write_dated(&folder.join("hola.mp3"), b"hola");
+        read_only(&folder.join("hola.mp3"));
+        let copied = scratch.path().join("Voces en otro disco");
+        move_or_copy(&folder, &copied, other_volume).unwrap();
+        assert!(!folder.exists());
+        assert!(is_read_only(&copied.join("hola.mp3")));
     }
 
     #[test]
