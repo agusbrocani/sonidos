@@ -118,6 +118,17 @@ impl SettingsStore {
         Ok(())
     }
 
+    /// Applies `change` and saves the result. If either fails, the data goes
+    /// back to how it was, so memory always matches what was saved.
+    pub fn update<T>(&mut self, change: impl FnOnce(&mut PersistedData) -> Result<T>) -> Result<T> {
+        let previous = self.data.clone();
+        let result = change(&mut self.data).and_then(|value| self.save().map(|()| value));
+        if result.is_err() {
+            self.data = previous;
+        }
+        result
+    }
+
     pub fn schedule_play_save(&self) {
         if self.pending_plays.get().is_none() {
             self.pending_plays.set(Some(Instant::now()));
@@ -225,7 +236,7 @@ impl Drop for SettingsLock {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn assert_round_trip(fixture: &[u8]) -> SettingsStore {
@@ -244,6 +255,44 @@ mod tests {
         assert_eq!(serde_json::to_value(&reloaded.data).unwrap(), expected);
         assert_eq!(read_json::<serde_json::Value>(&path).unwrap(), expected);
         reloaded
+    }
+
+    /// Makes the next saves fail by putting a folder where the file goes.
+    pub(crate) fn break_saving(store: &SettingsStore) {
+        let path = store.data_dir().join("sonidos.json");
+        let _ = fs::remove_file(&path);
+        fs::create_dir(&path).unwrap();
+    }
+
+    #[test]
+    fn update_keeps_the_previous_data_when_the_change_or_the_save_fails() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = SettingsStore::load(directory.path()).unwrap();
+        let shown = store
+            .update(|data| {
+                data.settings.start_minimized = true;
+                Ok(data.settings.start_minimized)
+            })
+            .unwrap();
+        assert!(shown);
+        let saved = SettingsStore::load(directory.path()).unwrap();
+        assert!(saved.data.settings.start_minimized);
+
+        let failed = store.update(|data| -> Result<()> {
+            data.settings.start_minimized = false;
+            data.sounds.clear();
+            anyhow::bail!("cambio inválido")
+        });
+        assert!(failed.is_err());
+        assert!(store.data.settings.start_minimized);
+
+        break_saving(&store);
+        let failed = store.update(|data| {
+            data.settings.start_minimized = false;
+            Ok(())
+        });
+        assert!(failed.is_err());
+        assert!(store.data.settings.start_minimized);
     }
 
     #[test]

@@ -1,5 +1,7 @@
 use crate::{
-    AppState, default_audio,
+    AppState,
+    audio::AudioEngine,
+    default_audio,
     models::{
         AppSettings, AudioDevices, AudioSettings, BootstrapData, EmptyTrashResult, LibrarySnapshot,
         OutputChange, OutputMode, PlaybackState, SoundTrim, TrashEntry,
@@ -9,6 +11,7 @@ use crate::{
     shortcuts, trash, watcher,
 };
 use anyhow::{Context, Result, bail};
+use parking_lot::Mutex;
 use std::path::PathBuf;
 use tauri::{AppHandle, Emitter, Manager, State};
 
@@ -91,8 +94,10 @@ pub fn set_library_root(
             if canonical.starts_with(store.data_dir().join(crate::import_audio::DATA_FOLDER)) {
                 bail!("El espacio privado de importación no se puede usar como biblioteca");
             }
-            store.data.settings.root = Some(canonical.to_string_lossy().into_owned());
-            store.save()?;
+            store.update(|data| {
+                data.settings.root = Some(canonical.to_string_lossy().into_owned());
+                Ok(())
+            })?;
             state.library.scan(&mut store)?
         };
         watcher::start(app.clone(), canonical)?;
@@ -211,12 +216,12 @@ pub fn set_continuous_playback(state: State<AppState>, enabled: bool) -> Command
     command((|| {
         let _queue = state.playback_queue.lock();
         let mut store = state.settings.lock();
-        let previous = store.data.settings.continuous_playback;
-        store.data.settings.continuous_playback = enabled;
-        if let Err(error) = store.save() {
-            store.data.settings.continuous_playback = previous;
-            return Err(error).context("No se pudo guardar el modo de reproducción");
-        }
+        store
+            .update(|data| {
+                data.settings.continuous_playback = enabled;
+                Ok(())
+            })
+            .context("No se pudo guardar el modo de reproducción")?;
         Ok(enabled)
     })())
 }
@@ -340,11 +345,7 @@ pub fn set_output(
                     audio.transmit_volume,
                 )
             };
-        {
-            let mut store = state.settings.lock();
-            store.data.settings.audio = audio.clone();
-            store.save()?;
-        }
+        save_audio(&state.settings, &state.audio, &audio, None)?;
         if state.audio.has_virtual_output() && had_virtual_output {
             // Switching between modes keeps the same chat route. Selecting the
             // Windows input again would make chat apps reopen the microphone
@@ -427,18 +428,47 @@ fn apply_audio_configuration(
         );
     }
     state.audio.configure_preserving_playback(&audio)?;
-    {
-        let mut store = state.settings.lock();
-        store.data.settings.audio = audio;
-        if let Some(manage_default_input) = manage_default_input {
-            store.data.settings.manage_default_input = manage_default_input;
-        }
-        store.save()?;
-    }
+    save_audio(&state.settings, &state.audio, &audio, manage_default_input)?;
     sync_default_input(app, state, devices.as_ref());
     let settings = state.settings.lock().data.settings.clone();
     app.emit("playback-changed", state.audio.state())?;
     Ok(settings)
+}
+
+/// Saves the audio settings the engine already uses. If the save fails, the
+/// engine goes back to the previous settings, as the store does.
+fn save_audio(
+    settings: &Mutex<SettingsStore>,
+    engine: &AudioEngine,
+    audio: &AudioSettings,
+    manage_default_input: Option<bool>,
+) -> Result<()> {
+    let mut store = settings.lock();
+    let previous = store.data.settings.audio.clone();
+    let Err(error) = store.update(|data| {
+        data.settings.audio = audio.clone();
+        if let Some(manage) = manage_default_input {
+            data.settings.manage_default_input = manage;
+        }
+        Ok(())
+    }) else {
+        return Ok(());
+    };
+    drop(store);
+    let same_devices = previous.input_device == audio.input_device
+        && previous.local_output_device == audio.local_output_device
+        && previous.virtual_output_device == audio.virtual_output_device;
+    if !same_devices && let Err(rollback) = engine.configure_preserving_playback(&previous) {
+        return Err(error.context(format!(
+            "Tampoco se pudo volver a la configuración de audio anterior: {rollback:#}"
+        )));
+    }
+    engine.set_output(
+        previous.output_mode,
+        previous.local_volume,
+        previous.transmit_volume,
+    );
+    Err(error)
 }
 
 pub fn restore_windows_microphone(app: &AppHandle) -> Result<()> {
@@ -558,12 +588,9 @@ pub fn set_shortcut(
             .filter(|value| !value.is_empty());
         shortcuts::validate_unique(&app, &target, accelerator.as_deref())?;
         shortcuts::check_available(&app, accelerator.as_deref())?;
-        {
-            let mut store = state.settings.lock();
-            let previous = store.data.clone();
+        state.settings.lock().update(|data| {
             if let Some(id) = target.strip_prefix("sound:") {
-                let sound = store
-                    .data
+                let sound = data
                     .sounds
                     .iter_mut()
                     .find(|sound| sound.id == id)
@@ -571,20 +598,13 @@ pub fn set_shortcut(
                 sound.shortcut = accelerator;
             } else if let Some(action) = target.strip_prefix("action:") {
                 if let Some(value) = accelerator {
-                    store
-                        .data
-                        .settings
-                        .action_shortcuts
-                        .insert(action.into(), value);
+                    data.settings.action_shortcuts.insert(action.into(), value);
                 } else {
-                    store.data.settings.action_shortcuts.remove(action);
+                    data.settings.action_shortcuts.remove(action);
                 }
             }
-            if let Err(error) = store.save() {
-                store.data = previous;
-                return Err(error);
-            }
-        }
+            Ok(())
+        })?;
         shortcuts::register_all(&app)?;
         let settings = state.settings.lock().data.settings.clone();
         if target.starts_with("sound:") {
@@ -610,11 +630,10 @@ pub fn set_shortcuts_enabled(
     enabled: bool,
 ) -> CommandResult<AppSettings> {
     command((|| {
-        {
-            let mut store = state.settings.lock();
-            store.data.settings.shortcuts_enabled = enabled;
-            store.save()?;
-        }
+        state.settings.lock().update(|data| {
+            data.settings.shortcuts_enabled = enabled;
+            Ok(())
+        })?;
         refresh_shortcuts(&app);
         Ok(state.settings.lock().data.settings.clone())
     })())
@@ -622,15 +641,10 @@ pub fn set_shortcuts_enabled(
 
 #[tauri::command]
 pub fn set_start_minimized(state: State<AppState>, enabled: bool) -> CommandResult<AppSettings> {
-    command((|| {
-        let mut store = state.settings.lock();
-        let previous = std::mem::replace(&mut store.data.settings.start_minimized, enabled);
-        if let Err(error) = store.save() {
-            store.data.settings.start_minimized = previous;
-            return Err(error);
-        }
-        Ok(store.data.settings.clone())
-    })())
+    command(state.settings.lock().update(|data| {
+        data.settings.start_minimized = enabled;
+        Ok(data.settings.clone())
+    }))
 }
 
 #[tauri::command]
@@ -643,17 +657,15 @@ pub fn set_media_preferences(
     command((|| {
         let (settings, library) = {
             let mut store = state.settings.lock();
-            let previous = store.data.settings.clone();
-            if let Some(extra) = extra_audio_formats {
-                store.data.settings.extra_audio_formats = extra;
-            }
-            if let Some(normalize) = normalize_audio {
-                store.data.settings.normalize_audio = normalize;
-            }
-            if let Err(error) = store.save() {
-                store.data.settings = previous;
-                return Err(error);
-            }
+            store.update(|data| {
+                if let Some(extra) = extra_audio_formats {
+                    data.settings.extra_audio_formats = extra;
+                }
+                if let Some(normalize) = normalize_audio {
+                    data.settings.normalize_audio = normalize;
+                }
+                Ok(())
+            })?;
             let library = extra_audio_formats
                 .map(|_| state.library.scan(&mut store))
                 .transpose()?;
@@ -982,6 +994,46 @@ mod tests {
         let mut local_only = AudioSettings::default();
         pin_chat_input(&mut local_only, true, Some(&restore), &devices);
         assert_eq!(local_only.input_device, None);
+    }
+
+    #[test]
+    fn a_failed_audio_save_returns_the_settings_and_the_engine_to_before() {
+        let scratch = tempfile::tempdir().unwrap();
+        let store = SettingsStore::load(scratch.path()).unwrap();
+        let previous = store.data.settings.audio.clone();
+        let settings = parking_lot::Mutex::new(store);
+        let engine = crate::audio::AudioEngine::new(&previous);
+        let applied = AudioSettings {
+            local_volume: 0.25,
+            transmit_volume: 0.35,
+            ..previous.clone()
+        };
+        engine.set_output(
+            applied.output_mode.clone(),
+            applied.local_volume,
+            applied.transmit_volume,
+        );
+        save_audio(&settings, &engine, &applied, Some(false)).unwrap();
+        assert_eq!(settings.lock().data.settings.audio, applied);
+
+        crate::settings::tests::break_saving(&settings.lock());
+        let changed = AudioSettings {
+            local_volume: 0.5,
+            transmit_volume: 0.6,
+            ..applied.clone()
+        };
+        engine.set_output(
+            changed.output_mode.clone(),
+            changed.local_volume,
+            changed.transmit_volume,
+        );
+        assert!(save_audio(&settings, &engine, &changed, Some(true)).is_err());
+        let store = settings.lock();
+        assert_eq!(store.data.settings.audio, applied);
+        assert!(!store.data.settings.manage_default_input);
+        let playback = engine.state();
+        assert_eq!(playback.local_volume, applied.local_volume);
+        assert_eq!(playback.transmit_volume, applied.transmit_volume);
     }
 
     #[test]
