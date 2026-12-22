@@ -721,10 +721,29 @@ impl AudioEngine {
     }
 
     pub fn seek(&self, position_ms: u64, settings: &AudioSettings) -> Result<PlaybackState> {
-        let current = self.current.lock();
-        let track = current.clone().context("No hay un sonido activo")?;
-        drop(current);
-        self.play(track, settings, position_ms)
+        let (track, paused) = self.seek_target()?;
+        self.configure_for_playback(settings)?;
+        self.start_track(track, position_ms, paused)?;
+        Ok(self.state())
+    }
+
+    /// Track to restart at a new position, and whether it must stay paused.
+    fn seek_target(&self) -> Result<(CurrentTrack, bool)> {
+        let track = self
+            .current
+            .lock()
+            .clone()
+            .context("No hay un sonido activo")?;
+        let paused = self.clock.lock().status == PlaybackStatus::Pausado;
+        Ok((track, paused))
+    }
+
+    /// Points the current track at its file after the sound or its folder is
+    /// renamed or moved, so a later seek or resume opens the right path.
+    pub fn relocate_current(&self, id: &str, path: PathBuf) {
+        if let Some(track) = self.current.lock().as_mut().filter(|track| track.id == id) {
+            track.path = path;
+        }
     }
 
     pub fn set_output(
@@ -1708,6 +1727,42 @@ fn push_outputs(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn current_track(id: &str, path: &str) -> CurrentTrack {
+        CurrentTrack {
+            id: id.into(),
+            title: id.into(),
+            path: path.into(),
+            duration_ms: 10_000,
+            trim: None,
+            gain: 1.0,
+        }
+    }
+
+    #[test]
+    fn seeking_a_paused_sound_keeps_it_paused() {
+        let engine = AudioEngine::new(&AudioSettings::default());
+        *engine.current.lock() = Some(current_track("a", "a.mp3"));
+        engine.clock.lock().status = PlaybackStatus::Pausado;
+        assert!(engine.seek_target().unwrap().1);
+        engine.clock.lock().status = PlaybackStatus::Reproduciendo;
+        assert!(!engine.seek_target().unwrap().1);
+        *engine.current.lock() = None;
+        assert!(engine.seek_target().is_err());
+    }
+
+    #[test]
+    fn the_current_track_follows_its_renamed_or_moved_file() {
+        let engine = AudioEngine::new(&AudioSettings::default());
+        *engine.current.lock() = Some(current_track("a", "old/a.mp3"));
+        engine.relocate_current("b", PathBuf::from("other/b.mp3"));
+        assert_eq!(engine.seek_target().unwrap().0.path, Path::new("old/a.mp3"));
+        engine.relocate_current("a", PathBuf::from("new/renamed.mp3"));
+        assert_eq!(
+            engine.seek_target().unwrap().0.path,
+            Path::new("new/renamed.mp3")
+        );
+    }
 
     #[test]
     fn only_a_fatal_chat_stream_error_requests_one_restore() {

@@ -744,6 +744,12 @@ where
             let mut store = state.settings.lock();
             operation(&state.library, &mut store)?
         };
+        // Renaming or moving the sound that plays, or its folder, keeps its id.
+        if let Some(id) = state.audio.current_sound_id()
+            && let Ok(path) = state.library.sound_path(&id)
+        {
+            state.audio.relocate_current(&id, path);
+        }
         app.emit("library-changed", &snapshot)?;
         let _ = shortcuts::register_all(app);
         Ok(snapshot)
