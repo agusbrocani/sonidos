@@ -83,11 +83,7 @@ pub(crate) fn monitor(app: AppHandle) -> Result<()> {
             }
             for (_, path, fingerprint) in tasks {
                 if !state.loudness.enabled() { break; }
-                let measured = match analyze(&path, &state.loudness.enabled) {
-                    Ok(Some(value)) => value,
-                    Ok(None) => continue,
-                    Err(_) => MeasuredLoudness { centi_lufs: None, centi_dbtp: Some(SILENCE_CENTI_DBTP) },
-                };
+                let Some(measured) = outcome(analyze(&path, &state.loudness.enabled)) else { continue };
                 if state.loudness.enabled() && matches!(crate::library::fingerprint(&path), Ok(current) if current == fingerprint) {
                     store_result(&state, &path, &fingerprint, measured);
                 }
@@ -96,6 +92,46 @@ pub(crate) fn monitor(app: AppHandle) -> Result<()> {
         }
     }).context("No se pudo iniciar el análisis de sonoridad")?;
     Ok(())
+}
+
+/// What to store for an analysis. `None` leaves the sound pending, so the
+/// next check measures it again.
+fn outcome(result: Result<Option<MeasuredLoudness>>) -> Option<MeasuredLoudness> {
+    match result {
+        Ok(measured) => measured,
+        Err(error) if is_temporary(&error) => None,
+        // An unreadable format would fail again, so it is stored as
+        // silence, which keeps unity gain and is not analyzed again.
+        Err(_) => Some(MeasuredLoudness {
+            centi_lufs: None,
+            centi_dbtp: Some(SILENCE_CENTI_DBTP),
+        }),
+    }
+}
+
+/// Whether the file could not be read for now: another program holds it, or
+/// it is being moved or replaced. Damaged audio ends with other errors.
+fn is_temporary(error: &anyhow::Error) -> bool {
+    use std::io::ErrorKind;
+    // ERROR_SHARING_VIOLATION and ERROR_LOCK_VIOLATION.
+    const IN_USE: [i32; 2] = [32, 33];
+    error
+        .chain()
+        .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
+        .any(|error| {
+            error
+                .raw_os_error()
+                .is_some_and(|code| IN_USE.contains(&code))
+                || matches!(
+                    error.kind(),
+                    ErrorKind::NotFound
+                        | ErrorKind::PermissionDenied
+                        | ErrorKind::ResourceBusy
+                        | ErrorKind::Interrupted
+                        | ErrorKind::WouldBlock
+                        | ErrorKind::TimedOut
+                )
+        })
 }
 
 /// Sounds of the index that still need a measurement.
@@ -296,6 +332,40 @@ mod tests {
         assert!(
             tasks.is_empty(),
             "sounds outside the library are not measured"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn retries_a_sound_in_use_but_not_an_invalid_one() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let enabled = AtomicBool::new(true);
+        let locked = directory.path().join("en uso.wav");
+        crate::library::write_test_wav(&locked, 1_000);
+        {
+            let _exclusive = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&locked)
+                .unwrap();
+            assert_eq!(outcome(analyze(&locked, &enabled)), None);
+        }
+        assert!(
+            outcome(analyze(&locked, &enabled))
+                .unwrap()
+                .centi_lufs
+                .is_some()
+        );
+
+        let invalid = directory.path().join("inválido.mp3");
+        std::fs::write(&invalid, b"no es audio").unwrap();
+        assert_eq!(
+            outcome(analyze(&invalid, &enabled)),
+            Some(MeasuredLoudness {
+                centi_lufs: None,
+                centi_dbtp: Some(SILENCE_CENTI_DBTP),
+            })
         );
     }
 
