@@ -276,6 +276,10 @@ pub struct BootstrapData {
     pub trash: Vec<TrashEntry>,
     #[cfg(windows)]
     pub tool_updates_available: bool,
+    /// Sent with the first data because the window is not listening to
+    /// events while the settings load.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recovery_warning: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]

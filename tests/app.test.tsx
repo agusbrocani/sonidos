@@ -263,3 +263,15 @@ test("lee y conserva las claves y los formatos de personalización existentes", 
   await act(async () => emitBackend("backend-error", "Mensaje de prueba"));
   expect(screen.getByRole("alert")).toHaveTextContent("Mensaje de prueba");
 });
+
+test("un aviso emitido al iniciar sigue visible después de cargar la biblioteca", async () => {
+  const warning = "No se activaron todos los atajos. Control+1: Windows u otra aplicación ya lo usa";
+  const calls = mockBackend({ bootstrap: async () => {
+    await emitBackend("backend-error", warning);
+    return bootstrap();
+  } });
+  render(<App />);
+  await ready();
+  await waitFor(() => expect(calls.some(({ command }) => command === "set_playback_queue")).toBe(true));
+  expect(screen.getByRole("alert")).toHaveTextContent(warning);
+});

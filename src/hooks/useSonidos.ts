@@ -48,6 +48,7 @@ export function useSonidos() {
         if (mounted) {
           replaceLibrary(initial.library);
           setData({ ...initial, library: latestLibrary.current ?? initial.library });
+          if (initial.recoveryWarning) setError(initial.recoveryWarning);
         }
       } catch (reason) {
         if (mounted) setError(String(reason));

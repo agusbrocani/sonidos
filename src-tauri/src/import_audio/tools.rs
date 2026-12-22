@@ -21,6 +21,9 @@ pub(super) const MAX_INPUT: u64 = 80 * MIB;
 pub(super) const MAX_OUTPUT: u64 = 50 * MIB;
 pub(super) const MAX_DURATION: f64 = 30.0 * 60.0;
 pub(super) const MEDIA_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(4 * 60);
+/// Upper limit for each tool package. A stalled transfer stops much earlier,
+/// after `TRANSFER_IDLE_TIMEOUT`, so this only has to allow slow connections.
+pub(super) const TOOL_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 /// The range size used by yt-dlp for YouTube. Larger requests are throttled.
 pub(super) const DOWNLOAD_CHUNK: u64 = 10 * MIB;
 const MAX_CHUNK_RETRIES: u32 = 2;
@@ -300,7 +303,7 @@ fn provision(
         spec.url,
         &download,
         spec.maximum,
-        Duration::from_secs(100),
+        TOOL_DOWNLOAD_TIMEOUT,
         |received| {
             if received > 0 {
                 progress(received, spec.size);
@@ -668,6 +671,15 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(transfer.bytes_received, total);
+    }
+
+    #[test]
+    fn a_two_megabit_connection_can_download_every_tool() {
+        let speed = 2_000_000 / 8;
+        for tool in [&YTDLP, &FFMPEG] {
+            let needed = Duration::from_secs(tool.size.unwrap().div_ceil(speed));
+            assert!(needed < TOOL_DOWNLOAD_TIMEOUT, "{}: {needed:?}", tool.file);
+        }
     }
 
     #[test]

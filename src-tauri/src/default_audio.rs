@@ -1,4 +1,7 @@
-use crate::settings::{DefaultInputRestore, SettingsStore};
+use crate::{
+    models::AudioDevices,
+    settings::{DefaultInputRestore, SettingsStore},
+};
 use anyhow::{Context, Result, bail};
 
 #[derive(Clone, Copy)]
@@ -186,6 +189,28 @@ fn same_endpoint(left: &str, right: &str) -> bool {
     endpoint_id_from_cpal(left).eq_ignore_ascii_case(endpoint_id_from_cpal(right))
 }
 
+/// Physical microphone for the chat: the Windows default, or the one that was
+/// the default before Sonidos selected CABLE Output, or else the first one.
+/// Without the saved default, a cable left as the default by an unclean exit
+/// would make Sonidos capture whatever device Windows lists first.
+pub(crate) fn chat_microphone<'a>(
+    devices: &'a AudioDevices,
+    restore: Option<&DefaultInputRestore>,
+) -> Option<&'a str> {
+    let physical = || devices.inputs.iter().filter(|device| !device.is_virtual);
+    physical()
+        .find(|device| device.is_default)
+        .or_else(|| {
+            let restore = restore?;
+            INPUT_ROLES
+                .iter()
+                .filter_map(|role| restore.previous(*role))
+                .find_map(|previous| physical().find(|device| same_endpoint(&device.id, previous)))
+        })
+        .or_else(|| physical().next())
+        .map(|device| device.id.as_str())
+}
+
 pub fn verify_activation(target: &str) -> Result<()> {
     check_input_roles(target, current_default_endpoint)
 }
@@ -360,6 +385,89 @@ fn set_default_endpoint(_endpoint: &str, _role: InputRole) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn devices(inputs: &[(&str, bool, bool)]) -> AudioDevices {
+        AudioDevices {
+            inputs: inputs
+                .iter()
+                .map(|&(id, is_default, is_virtual)| crate::models::AudioDevice {
+                    id: id.into(),
+                    name: id.into(),
+                    is_default,
+                    is_virtual,
+                })
+                .collect(),
+            ..AudioDevices::default()
+        }
+    }
+
+    #[test]
+    fn chat_microphone_prefers_the_physical_windows_default() {
+        let devices = devices(&[
+            ("wasapi:{webcam}", false, false),
+            ("wasapi:{mic}", true, false),
+        ]);
+        let restore = DefaultInputRestore {
+            console: Some("{webcam}".into()),
+            ..DefaultInputRestore::default()
+        };
+        assert_eq!(
+            chat_microphone(&devices, Some(&restore)),
+            Some("wasapi:{mic}")
+        );
+    }
+
+    #[test]
+    fn chat_microphone_returns_to_the_default_saved_before_the_cable() {
+        let devices = devices(&[
+            ("wasapi:{webcam}", false, false),
+            ("wasapi:{headset}", false, false),
+            ("wasapi:{mic}", false, false),
+            ("wasapi:{cable}", true, true),
+        ]);
+        let restore = DefaultInputRestore {
+            target_endpoint: "{cable}".into(),
+            console: Some("{MIC}".into()),
+            communications: Some("{headset}".into()),
+            ..DefaultInputRestore::default()
+        };
+        assert_eq!(
+            chat_microphone(&devices, Some(&restore)),
+            Some("wasapi:{mic}")
+        );
+
+        // A role that pointed at a device no longer listed is skipped.
+        let restore = DefaultInputRestore {
+            console: Some("{unplugged}".into()),
+            communications: Some("{headset}".into()),
+            ..DefaultInputRestore::default()
+        };
+        assert_eq!(
+            chat_microphone(&devices, Some(&restore)),
+            Some("wasapi:{headset}")
+        );
+    }
+
+    #[test]
+    fn chat_microphone_falls_back_to_the_first_physical_input() {
+        let devices = devices(&[
+            ("wasapi:{cable}", true, true),
+            ("wasapi:{webcam}", false, false),
+        ]);
+        let restore = DefaultInputRestore {
+            console: Some("{cable}".into()),
+            ..DefaultInputRestore::default()
+        };
+        assert_eq!(
+            chat_microphone(&devices, Some(&restore)),
+            Some("wasapi:{webcam}")
+        );
+        assert_eq!(chat_microphone(&devices, None), Some("wasapi:{webcam}"));
+        assert_eq!(
+            chat_microphone(&self::devices(&[("wasapi:{cable}", true, true)]), None),
+            None
+        );
+    }
 
     #[test]
     fn extracts_the_native_wasapi_endpoint_id() {

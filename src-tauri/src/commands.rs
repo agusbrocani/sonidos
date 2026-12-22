@@ -5,7 +5,7 @@ use crate::{
         OutputChange, OutputMode, PlaybackState, SoundTrim, TrashEntry,
     },
     playback,
-    settings::SettingsStore,
+    settings::{DefaultInputRestore, SettingsStore},
     shortcuts, trash, watcher,
 };
 use anyhow::{Context, Result, bail};
@@ -32,18 +32,28 @@ pub fn bootstrap(app: AppHandle, state: State<AppState>) -> CommandResult<Bootst
         if let Some(root) = settings.root.as_deref() {
             let _ = watcher::start(app.clone(), PathBuf::from(root));
         }
-        if let Err(error) = state.audio.configure_for_playback(&settings.audio) {
+        let devices = AudioEngineFacade::devices().unwrap_or_default();
+        let audio = {
+            let mut store = state.settings.lock();
+            let mut audio = store.data.settings.audio.clone();
+            pin_chat_input(
+                &mut audio,
+                store.data.settings.manage_default_input,
+                store.data.default_input_restore.as_ref(),
+                &devices,
+            );
+            store.data.settings.audio.input_device = audio.input_device.clone();
+            audio
+        };
+        if let Err(error) = state.audio.configure_for_playback(&audio) {
             emit_error(&app, format!("Audio todavía no activado: {error:#}"));
         }
-        if let Err(error) = shortcuts::register_all(&app) {
-            emit_error(
-                &app,
-                format!("No se restauraron todos los atajos: {error:#}"),
-            );
-        }
-        let devices = AudioEngineFacade::devices().unwrap_or_default();
+        refresh_shortcuts(&app);
         sync_default_input(&app, &state, Some(&devices));
-        let settings = state.settings.lock().data.settings.clone();
+        let (settings, recovery_warning) = {
+            let mut store = state.settings.lock();
+            (store.data.settings.clone(), store.recovery_warning.take())
+        };
         let repeat_current = state.playback_queue.lock().repeat_current;
         crate::perf_log::ready();
         Ok(BootstrapData {
@@ -55,6 +65,7 @@ pub fn bootstrap(app: AppHandle, state: State<AppState>) -> CommandResult<Bootst
             trash: trash_entries,
             #[cfg(windows)]
             tool_updates_available: crate::import_audio::manifest::enabled(),
+            recovery_warning,
         })
     })())
 }
@@ -311,6 +322,15 @@ pub fn set_output(
                     return Ok(OutputChange::SetupRequired { devices });
                 };
                 audio.virtual_output_device = Some(cable.to_owned());
+                {
+                    let store = state.settings.lock();
+                    pin_chat_input(
+                        &mut audio,
+                        store.data.settings.manage_default_input,
+                        store.data.default_input_restore.as_ref(),
+                        &devices,
+                    );
+                }
                 state.audio.configure_preserving_playback(&audio)?;
                 state.audio.state()
             } else {
@@ -396,6 +416,16 @@ fn apply_audio_configuration(
     if audio.virtual_output_device.is_none() {
         audio.output_mode = OutputMode::SoloYo;
     }
+    let devices = AudioEngineFacade::devices().ok();
+    if let Some(devices) = &devices {
+        let store = state.settings.lock();
+        pin_chat_input(
+            &mut audio,
+            manage_default_input.unwrap_or(store.data.settings.manage_default_input),
+            store.data.default_input_restore.as_ref(),
+            devices,
+        );
+    }
     state.audio.configure_preserving_playback(&audio)?;
     {
         let mut store = state.settings.lock();
@@ -405,7 +435,6 @@ fn apply_audio_configuration(
         }
         store.save()?;
     }
-    let devices = AudioEngineFacade::devices().ok();
     sync_default_input(app, state, devices.as_ref());
     let settings = state.settings.lock().data.settings.clone();
     app.emit("playback-changed", state.audio.state())?;
@@ -586,7 +615,7 @@ pub fn set_shortcuts_enabled(
             store.data.settings.shortcuts_enabled = enabled;
             store.save()?;
         }
-        shortcuts::register_all(&app)?;
+        refresh_shortcuts(&app);
         Ok(state.settings.lock().data.settings.clone())
     })())
 }
@@ -632,7 +661,7 @@ pub fn set_media_preferences(
         };
         state.loudness.set_enabled(settings.normalize_audio);
         if let Some(library) = library {
-            shortcuts::register_all(&app)?;
+            refresh_shortcuts(&app);
             app.emit("library-changed", library)?;
         }
         Ok(settings)
@@ -667,9 +696,21 @@ pub fn restore_trash(
     state: State<AppState>,
     entry_id: String,
 ) -> CommandResult<LibrarySnapshot> {
-    mutate_library(&app, &state, |manager, store| {
+    let mut taken = Vec::new();
+    let snapshot = mutate_library(&app, &state, |manager, store| {
+        taken = trash::taken_shortcuts(store, &entry_id);
         trash::restore(manager, store, &entry_id)
-    })
+    })?;
+    if !taken.is_empty() {
+        emit_error(
+            &app,
+            format!(
+                "Se restauró sin estos atajos, porque ya los usa otro sonido o acción: {}",
+                taken.join(", ")
+            ),
+        );
+    }
+    Ok(snapshot)
 }
 #[tauri::command]
 pub fn empty_trash(state: State<AppState>) -> CommandResult<EmptyTrashResult> {
@@ -681,6 +722,14 @@ pub fn empty_trash(state: State<AppState>) -> CommandResult<EmptyTrashResult> {
 #[tauri::command]
 pub fn get_trash(state: State<AppState>) -> Vec<TrashEntry> {
     state.settings.lock().data.trash.clone()
+}
+
+/// Registers the shortcuts again and reports the ones that did not work. The
+/// others stay available, so the calling operation is not a failure.
+fn refresh_shortcuts(app: &AppHandle) {
+    if let Err(error) = shortcuts::register_all(app) {
+        emit_error(app, format!("No se activaron todos los atajos. {error:#}"));
+    }
 }
 
 fn mutate_library<F>(
@@ -699,6 +748,12 @@ where
             let mut store = state.settings.lock();
             operation(&state.library, &mut store)?
         };
+        // Renaming or moving the sound that plays, or its folder, keeps its id.
+        if let Some(id) = state.audio.current_sound_id()
+            && let Ok(path) = state.library.sound_path(&id)
+        {
+            state.audio.relocate_current(&id, path);
+        }
         app.emit("library-changed", &snapshot)?;
         let _ = shortcuts::register_all(app);
         Ok(snapshot)
@@ -795,6 +850,23 @@ fn sync_default_input(app: &AppHandle, state: &AppState, devices: Option<&AudioD
     }
 }
 
+/// Pins the chat microphone before the engine opens it, so the streams, the
+/// saved settings and the interface use the same device from the start and
+/// the first sound does not reopen the streams. Only a managed default input
+/// can turn into the cable, so a manual setup keeps following Windows.
+fn pin_chat_input(
+    audio: &mut AudioSettings,
+    manage_default_input: bool,
+    restore: Option<&DefaultInputRestore>,
+    devices: &AudioDevices,
+) {
+    if audio.virtual_output_device.is_some() && manage_default_input && audio.input_device.is_none()
+    {
+        audio.input_device =
+            default_audio::chat_microphone(devices, restore).map(ToOwned::to_owned);
+    }
+}
+
 fn apply_default_input(
     store: &mut SettingsStore,
     virtual_output: bool,
@@ -806,17 +878,13 @@ fn apply_default_input(
         return restore(store);
     }
     if let Some(devices) = devices {
-        if store.data.settings.audio.input_device.is_none()
-            && let Some(input) = devices
-                .inputs
-                .iter()
-                .find(|device| device.is_default && !device.is_virtual)
-                .or_else(|| devices.inputs.iter().find(|device| !device.is_virtual))
-        {
+        if store.data.settings.audio.input_device.is_none() {
             // Pin the physical microphone before CABLE becomes the Windows
             // default. This prevents the next launch from capturing its own
             // virtual endpoint after an unclean shutdown.
-            store.data.settings.audio.input_device = Some(input.id.clone());
+            store.data.settings.audio.input_device =
+                default_audio::chat_microphone(devices, store.data.default_input_restore.as_ref())
+                    .map(ToOwned::to_owned);
         }
         match devices.chat_input_for_default() {
             Some(endpoint) => activate(store, endpoint),
@@ -835,6 +903,86 @@ fn apply_default_input(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::AudioDevice;
+
+    fn input(id: &str, is_default: bool, is_virtual: bool) -> AudioDevice {
+        AudioDevice {
+            id: id.into(),
+            name: id.into(),
+            is_default,
+            is_virtual,
+        }
+    }
+
+    /// CABLE Output is the Windows default and a webcam is listed before the
+    /// microphone that was the default before Sonidos selected the cable.
+    fn cable_as_default() -> (AudioDevices, DefaultInputRestore) {
+        let devices = AudioDevices {
+            inputs: vec![
+                input("wasapi:{0.0.1.00000000}.{webcam}", false, false),
+                input("wasapi:{0.0.1.00000000}.{mic}", false, false),
+                input("wasapi:{0.0.1.00000000}.{cable}", true, true),
+            ],
+            recommended_chat_input: Some("wasapi:{0.0.1.00000000}.{cable}".into()),
+            ..AudioDevices::default()
+        };
+        let restore = DefaultInputRestore {
+            target_endpoint: "{0.0.1.00000000}.{cable}".into(),
+            console: Some("{0.0.1.00000000}.{MIC}".into()),
+            ..DefaultInputRestore::default()
+        };
+        (devices, restore)
+    }
+
+    #[test]
+    fn pins_the_microphone_that_was_default_before_the_cable() {
+        let scratch = tempfile::tempdir().unwrap();
+        let mut store = SettingsStore::load(scratch.path()).unwrap();
+        let (devices, restore) = cable_as_default();
+        store.data.default_input_restore = Some(restore);
+        apply_default_input(&mut store, true, Some(&devices), |_, _| Ok(()), |_| Ok(())).unwrap();
+        assert_eq!(
+            store.data.settings.audio.input_device.as_deref(),
+            Some("wasapi:{0.0.1.00000000}.{mic}")
+        );
+    }
+
+    #[test]
+    fn pins_the_chat_microphone_before_the_engine_opens_it() {
+        let (devices, restore) = cable_as_default();
+        let mut audio = AudioSettings {
+            virtual_output_device: Some("wasapi:{0.0.0.00000000}.{cable-in}".into()),
+            ..AudioSettings::default()
+        };
+        pin_chat_input(&mut audio, true, Some(&restore), &devices);
+        assert_eq!(
+            audio.input_device.as_deref(),
+            Some("wasapi:{0.0.1.00000000}.{mic}")
+        );
+
+        // A choice already made is kept.
+        audio.input_device = Some("wasapi:{0.0.1.00000000}.{webcam}".into());
+        pin_chat_input(&mut audio, true, Some(&restore), &devices);
+        assert_eq!(
+            audio.input_device.as_deref(),
+            Some("wasapi:{0.0.1.00000000}.{webcam}")
+        );
+    }
+
+    #[test]
+    fn leaves_the_microphone_unpinned_without_a_managed_chat_route() {
+        let (devices, restore) = cable_as_default();
+        let mut manual = AudioSettings {
+            virtual_output_device: Some("wasapi:{0.0.0.00000000}.{cable-in}".into()),
+            ..AudioSettings::default()
+        };
+        pin_chat_input(&mut manual, false, Some(&restore), &devices);
+        assert_eq!(manual.input_device, None);
+
+        let mut local_only = AudioSettings::default();
+        pin_chat_input(&mut local_only, true, Some(&restore), &devices);
+        assert_eq!(local_only.input_device, None);
+    }
 
     #[test]
     fn manual_input_restores_pending_default_without_activating_the_cable() {

@@ -96,9 +96,19 @@ export function Player({ state, audioStatus, connectingAudio, canPlay, shuffle, 
 export function PlaybackProgress({ state, onSeek }: { state: PlaybackState; onSeek: Props["onSeek"] }) {
   const { status, positionMs, durationMs, revision } = state;
   const [position, setPosition] = useState(positionMs);
+  // While the pointer drags the thumb, the position stays local and a single
+  // seek is sent on release. Keyboard changes still seek right away.
+  const [dragged, setDragged] = useState<number>();
+  const commitDrag = () => {
+    if (dragged === undefined) return;
+    setDragged(undefined);
+    onSeek(dragged);
+  };
 
   useLayoutEffect(() => {
     setPosition(positionMs);
+    // A stopped sound disables the bar, which may never report the release.
+    if (status === "detenido") setDragged(undefined);
     if (status !== "reproduciendo") return;
 
     const startedAt = performance.now();
@@ -115,14 +125,21 @@ export function PlaybackProgress({ state, onSeek }: { state: PlaybackState; onSe
 
   return (
     <div className="progress-row">
-      <span>{formatTime(position)}</span>
+      <span>{formatTime(dragged ?? position)}</span>
       <input
         aria-label="Progreso"
         type="range"
         min={0}
         max={Math.max(1, durationMs)}
-        value={Math.min(position, durationMs)}
-        onChange={(event) => onSeek(Number(event.target.value))}
+        value={Math.min(dragged ?? position, durationMs)}
+        onPointerDown={(event) => setDragged(Number(event.currentTarget.value))}
+        onChange={(event) => {
+          const value = Number(event.target.value);
+          if (dragged === undefined) onSeek(value);
+          else setDragged(value);
+        }}
+        onPointerUp={commitDrag}
+        onBlur={commitDrag}
         disabled={status === "detenido"}
       />
       <span>{formatTime(durationMs)}</span>

@@ -98,7 +98,13 @@ fn cleanup(local: &Path, roaming: &Path, operation: Operation) -> Result<()> {
             clean_except(&webview, "Default")?;
             clean_except(&webview.join("Default"), "Local Storage")?;
         } else {
-            for entry in ["EBWebView", "trash", "sonidos.json", "sonidos.json.bak"] {
+            for entry in [
+                "EBWebView",
+                "trash",
+                "sonidos.json",
+                "sonidos.json.bak",
+                crate::settings::DAMAGED_FILE,
+            ] {
                 remove(&local.join(entry))?;
             }
             remove_if_empty(local)?;

@@ -317,6 +317,8 @@ struct AudioShared {
     generation: AtomicU64,
     decoded_generation: AtomicU64,
     failed_generation: AtomicU64,
+    /// The local output still delays the sound, whatever the current mode is.
+    local_delayed: AtomicBool,
     last_stream_error: Mutex<Option<String>>,
     stream_errors: ArrayQueue<(&'static str, ErrorKind)>,
 }
@@ -331,6 +333,7 @@ impl AudioShared {
             generation: AtomicU64::new(0),
             decoded_generation: AtomicU64::new(0),
             failed_generation: AtomicU64::new(0),
+            local_delayed: AtomicBool::new(false),
             last_stream_error: Mutex::new(None),
             stream_errors: ArrayQueue::new(8),
         }
@@ -718,10 +721,29 @@ impl AudioEngine {
     }
 
     pub fn seek(&self, position_ms: u64, settings: &AudioSettings) -> Result<PlaybackState> {
-        let current = self.current.lock();
-        let track = current.clone().context("No hay un sonido activo")?;
-        drop(current);
-        self.play(track, settings, position_ms)
+        let (track, paused) = self.seek_target()?;
+        self.configure_for_playback(settings)?;
+        self.start_track(track, position_ms, paused)?;
+        Ok(self.state())
+    }
+
+    /// Track to restart at a new position, and whether it must stay paused.
+    fn seek_target(&self) -> Result<(CurrentTrack, bool)> {
+        let track = self
+            .current
+            .lock()
+            .clone()
+            .context("No hay un sonido activo")?;
+        let paused = self.clock.lock().status == PlaybackStatus::Pausado;
+        Ok((track, paused))
+    }
+
+    /// Points the current track at its file after the sound or its folder is
+    /// renamed or moved, so a later seek or resume opens the right path.
+    pub fn relocate_current(&self, id: &str, path: PathBuf) {
+        if let Some(track) = self.current.lock().as_mut().filter(|track| track.id == id) {
+            track.path = path;
+        }
     }
 
     pub fn set_output(
@@ -756,7 +778,6 @@ impl AudioEngine {
             .lock()
             .as_ref()
             .is_some_and(OutputRoute::is_active);
-        let virtual_active = self.has_virtual_output();
         if [&self.shared.local_config, &self.shared.virtual_config]
             .iter()
             .any(|route| {
@@ -768,7 +789,9 @@ impl AudioEngine {
         {
             return None;
         }
-        if local_active && virtual_active && self.shared.routing.mode() == OutputMode::Todos {
+        // Leaving "Todos" keeps the delay until the next sound, so the output
+        // decides whether the end of this one is still waiting to be heard.
+        if local_active && self.shared.local_delayed.load(Ordering::Relaxed) {
             let drained_at = clock.drained_at.get_or_insert_with(Instant::now);
             if drained_at.elapsed() < Duration::from_millis(LOCAL_MONITOR_DELAY_MS) {
                 return None;
@@ -1292,6 +1315,11 @@ impl OutputCallback {
                 }
             }
         }
+        if !virtual_output {
+            shared
+                .local_delayed
+                .store(self.monitor.is_delayed(), Ordering::Relaxed);
+        }
     }
 }
 
@@ -1390,6 +1418,10 @@ impl LocalMonitor {
             // that has not happened yet.
             self.pending = None;
         }
+    }
+
+    fn is_delayed(&self) -> bool {
+        !self.delay.is_empty()
     }
 
     #[inline]
@@ -1695,6 +1727,42 @@ fn push_outputs(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn current_track(id: &str, path: &str) -> CurrentTrack {
+        CurrentTrack {
+            id: id.into(),
+            title: id.into(),
+            path: path.into(),
+            duration_ms: 10_000,
+            trim: None,
+            gain: 1.0,
+        }
+    }
+
+    #[test]
+    fn seeking_a_paused_sound_keeps_it_paused() {
+        let engine = AudioEngine::new(&AudioSettings::default());
+        *engine.current.lock() = Some(current_track("a", "a.mp3"));
+        engine.clock.lock().status = PlaybackStatus::Pausado;
+        assert!(engine.seek_target().unwrap().1);
+        engine.clock.lock().status = PlaybackStatus::Reproduciendo;
+        assert!(!engine.seek_target().unwrap().1);
+        *engine.current.lock() = None;
+        assert!(engine.seek_target().is_err());
+    }
+
+    #[test]
+    fn the_current_track_follows_its_renamed_or_moved_file() {
+        let engine = AudioEngine::new(&AudioSettings::default());
+        *engine.current.lock() = Some(current_track("a", "old/a.mp3"));
+        engine.relocate_current("b", PathBuf::from("other/b.mp3"));
+        assert_eq!(engine.seek_target().unwrap().0.path, Path::new("old/a.mp3"));
+        engine.relocate_current("a", PathBuf::from("new/renamed.mp3"));
+        assert_eq!(
+            engine.seek_target().unwrap().0.path,
+            Path::new("new/renamed.mp3")
+        );
+    }
 
     #[test]
     fn only_a_fatal_chat_stream_error_requests_one_restore() {
@@ -2045,6 +2113,52 @@ mod tests {
         assert_eq!(monitor.process(0.3), 0.1);
         monitor.configure(3, 0);
         assert_eq!(monitor.process(0.4), 0.4);
+    }
+
+    #[test]
+    fn completion_waits_for_the_delayed_end_after_leaving_todos() {
+        let config = StreamConfig {
+            channels: 2,
+            sample_rate: 48_000,
+            buffer_size: cpal::BufferSize::Default,
+        };
+        // Starting mode, mode set halfway, whether the end is still delayed.
+        for (start, end, delayed) in [
+            (OutputMode::Todos, OutputMode::Todos, true),
+            (OutputMode::Todos, OutputMode::SoloYo, true),
+            (OutputMode::SoloYo, OutputMode::SoloYo, false),
+        ] {
+            let engine = AudioEngine::new(&AudioSettings::default());
+            let local = OutputRoute::new(config);
+            let chat = OutputRoute::new(config);
+            *engine.shared.local_config.lock() = Some(local.clone());
+            *engine.shared.virtual_config.lock() = Some(chat.clone());
+            engine.set_output(start, 1.0, 1.0);
+            engine.shared.generation.store(1, Ordering::SeqCst);
+            engine.clock.lock().status = PlaybackStatus::Reproduciendo;
+            let mut output =
+                OutputCallback::new(config, false, &local, None, Some(chat.health.clone()));
+            let mut block = [0.0_f32; 960];
+            for index in 0..60 {
+                if index == 30 {
+                    engine.set_output(end.clone(), 1.0, 1.0);
+                }
+                for sample in 0..block.len() {
+                    local.samples.force_push(queued(1, 0.5, sample % 2 == 0));
+                }
+                output.render(&engine.shared, &mut block);
+            }
+            engine.shared.decoded_generation.store(1, Ordering::SeqCst);
+            assert_eq!(engine.completion().is_none(), delayed);
+            if delayed {
+                let drained = Instant::now() - Duration::from_millis(LOCAL_MONITOR_DELAY_MS);
+                engine.clock.lock().drained_at = Some(drained);
+                assert!(matches!(
+                    engine.completion(),
+                    Some(TrackCompletion::Finished)
+                ));
+            }
+        }
     }
 
     #[test]

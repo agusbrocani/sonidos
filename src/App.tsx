@@ -26,7 +26,7 @@ const isTheme = (value: unknown): value is Theme => value === "dark" || value ==
 
 export default function App() {
   const state = useSonidos();
-  const { run, visibleSounds, setData, audioRequest, query, selectedCategory: categoryPath, sort } = state;
+  const { run, reportError, visibleSounds, setData, audioRequest, query, selectedCategory: categoryPath, sort } = state;
   const [panel, setPanel] = useState<"audio" | "preferences">();
   const [requestedMode, setRequestedMode] = useState<OutputMode>();
   const [connectingAudio, setConnectingAudio] = useState(false);
@@ -48,7 +48,7 @@ export default function App() {
   const sidebarWidth = Math.min(preferredSidebarWidth, maxSidebarWidth);
   const libraryReady = Boolean(state.data);
   const root = state.data?.library.root ?? null;
-  const volumes = useVolumes(state.data?.playback, state.replacePlayback, state.reportError);
+  const volumes = useVolumes(state.data?.playback, state.replacePlayback, reportError);
 
   useLayoutEffect(() => { document.documentElement.dataset.theme = theme; }, [theme]);
 
@@ -80,9 +80,10 @@ export default function App() {
     }
     previousQueueView.current = { ids, sort, categoryPath, query, root };
     if (!previous || ids.length !== previous.ids.length || ids.some((id, index) => id !== previous.ids[index])) {
-      void run(() => api.setPlaybackQueue(ids));
+      // This runs on its own, so it must not clear a message the user has not read.
+      void api.setPlaybackQueue(ids).catch((reason) => reportError(String(reason)));
     }
-  }, [libraryReady, run, visibleSounds, sort, categoryPath, query, root]);
+  }, [libraryReady, reportError, visibleSounds, sort, categoryPath, query, root]);
 
   const changeTheme = () => {
     const next = theme === "dark" ? "light" : "dark";

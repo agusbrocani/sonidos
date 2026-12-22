@@ -105,6 +105,7 @@ export interface BootstrapData {
   devices: AudioDevices;
   trash: TrashEntry[];
   toolUpdatesAvailable?: boolean;
+  recoveryWarning?: string;
 }
 
 export interface EmptyTrashResult {

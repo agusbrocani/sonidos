@@ -35,11 +35,17 @@ pub struct DefaultInputRestore {
     pub communications: Option<String>,
 }
 
+/// Copy of a main settings file that could not be read, kept for inspection.
+pub(crate) const DAMAGED_FILE: &str = "sonidos.json.dañado";
+
 pub struct SettingsStore {
     path: PathBuf,
     pub data: PersistedData,
     pub recovery_warning: Option<String>,
     pending_plays: Cell<Option<Instant>>,
+    /// The main file could not be read when loading, so its replacement must
+    /// not become the backup.
+    damaged: Cell<bool>,
 }
 
 impl SettingsStore {
@@ -57,37 +63,57 @@ impl SettingsStore {
             .context("No se pudo resolver el directorio local de Sonidos")?;
         let path = data_dir.join("sonidos.json");
         let backup = data_dir.join("sonidos.json.bak");
-        let (data, recovery_warning) = if !path.exists() {
-            (PersistedData::default(), None)
-        } else {
-            match read_json(&path) {
-                Ok(data) => (data, None),
-                Err(primary_error) => match read_json(&backup) {
-                    Ok(data) => (
-                        data,
-                        Some(format!(
-                            "La configuración principal estaba dañada y se recuperó la copia de seguridad: {primary_error}"
-                        )),
+        let primary = path.exists().then(|| read_json(&path));
+        let damaged = matches!(primary, Some(Err(_)));
+        if damaged {
+            // Keep the damaged file for inspection; the next save replaces it.
+            let _ = fs::copy(&path, data_dir.join(DAMAGED_FILE));
+        }
+        let (data, recovery_warning) = match primary {
+            Some(Ok(data)) => (data, None),
+            None if !backup.exists() => (PersistedData::default(), None),
+            Some(Err(primary_error)) => match read_json(&backup) {
+                Ok(data) => (
+                    data,
+                    Some(format!(
+                        "La configuración principal estaba dañada y se recuperó la copia de seguridad: {primary_error}"
+                    )),
+                ),
+                Err(_) => (
+                    PersistedData::default(),
+                    Some(format!(
+                        "La configuración estaba dañada. Se inició una nueva sin tocar los MP3: {primary_error}"
+                    )),
+                ),
+            },
+            None => match read_json(&backup) {
+                Ok(data) => (
+                    data,
+                    Some(
+                        "No se encontró la configuración principal y se recuperó la copia de seguridad."
+                            .to_owned(),
                     ),
-                    Err(_) => (
-                        PersistedData::default(),
-                        Some(format!(
-                            "La configuración estaba dañada. Se inició una nueva sin tocar los MP3: {primary_error}"
-                        )),
-                    ),
-                },
-            }
+                ),
+                Err(backup_error) => (
+                    PersistedData::default(),
+                    Some(format!(
+                        "No se encontró la configuración principal y la copia de seguridad estaba dañada. Se inició una nueva sin tocar los MP3: {backup_error}"
+                    )),
+                ),
+            },
         };
         Ok(Self {
             path,
             data,
             recovery_warning,
             pending_plays: Cell::default(),
+            damaged: Cell::new(damaged),
         })
     }
 
     pub fn save(&self) -> Result<()> {
-        write_atomic(&self.path, &self.data)?;
+        write_atomic(&self.path, &self.data, !self.damaged.get())?;
+        self.damaged.set(false);
         self.pending_plays.set(None);
         Ok(())
     }
@@ -123,7 +149,10 @@ fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T> {
     serde_json::from_slice(&bytes).with_context(|| format!("JSON inválido en {}", path.display()))
 }
 
-pub fn write_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+/// Replaces the file atomically. The current file becomes the backup only
+/// when `back_up_current` is set, so a damaged file never replaces a healthy
+/// backup.
+pub fn write_atomic<T: Serialize>(path: &Path, value: &T, back_up_current: bool) -> Result<()> {
     let _lock = SettingsLock::acquire()?;
     let parent = path
         .parent()
@@ -134,7 +163,7 @@ pub fn write_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
     temporary.write_all(&bytes)?;
     temporary.as_file().sync_all()?;
-    if path.exists() {
+    if back_up_current && path.exists() {
         let _ = fs::copy(path, &backup);
     }
     temporary
@@ -271,12 +300,53 @@ mod tests {
     }
 
     #[test]
+    fn recovers_from_the_backup_when_the_main_file_is_missing() {
+        let directory = tempfile::tempdir().unwrap();
+        let healthy = include_bytes!("../tests/fixtures/sonidos-v060.json");
+        fs::write(directory.path().join("sonidos.json.bak"), healthy).unwrap();
+        let store = SettingsStore::load(directory.path()).unwrap();
+        assert!(store.recovery_warning.is_some());
+        let expected: serde_json::Value = serde_json::from_slice(healthy).unwrap();
+        assert_eq!(serde_json::to_value(&store.data).unwrap(), expected);
+    }
+
+    #[test]
+    fn a_damaged_file_never_replaces_the_backup_and_is_kept_aside() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("sonidos.json");
+        let backup = directory.path().join("sonidos.json.bak");
+        let healthy = include_bytes!("../tests/fixtures/sonidos-v060.json");
+        fs::write(&path, b"{\"settings\": {").unwrap();
+        fs::write(&backup, healthy).unwrap();
+
+        let store = SettingsStore::load(directory.path()).unwrap();
+        assert!(store.recovery_warning.is_some());
+        store.save().unwrap();
+        assert_eq!(fs::read(&backup).unwrap(), healthy);
+        assert_eq!(
+            fs::read(directory.path().join("sonidos.json.dañado")).unwrap(),
+            b"{\"settings\": {"
+        );
+
+        // The main file is healthy again, so later saves back it up as usual.
+        let reloaded = SettingsStore::load(directory.path()).unwrap();
+        assert!(reloaded.recovery_warning.is_none());
+        reloaded.save().unwrap();
+        assert_eq!(fs::read(&backup).unwrap(), fs::read(&path).unwrap());
+    }
+
+    #[test]
     fn recovers_from_backup_without_touching_media() {
         let dir = std::env::temp_dir().join(format!("sonidos-settings-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("sonidos.json");
         fs::write(&path, b"{broken").unwrap();
-        write_atomic(&dir.join("sonidos.json.bak"), &PersistedData::default()).unwrap();
+        write_atomic(
+            &dir.join("sonidos.json.bak"),
+            &PersistedData::default(),
+            true,
+        )
+        .unwrap();
         let store = SettingsStore::load(&dir).unwrap();
         assert!(store.recovery_warning.is_some());
         fs::remove_dir_all(dir).unwrap();

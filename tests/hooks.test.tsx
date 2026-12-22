@@ -17,6 +17,14 @@ test("actualiza la ruta de audio elegida desde la bandeja sin perder las prefere
   expect(result.current.data?.settings.root).toBe(settings.root);
 });
 
+test("muestra al abrir el aviso de la configuración recuperada", async () => {
+  const warning = "La configuración principal estaba dañada y se recuperó la copia de seguridad.";
+  mockBackend({ bootstrap: () => bootstrap({ recoveryWarning: warning }) });
+  const { result } = renderHook(useSonidos);
+  await waitFor(() => expect(result.current.data).toBeDefined());
+  expect(result.current.error).toBe(warning);
+});
+
 test("consulta al reproducir en pantalla y reúne las resincronizaciones de foco y visibilidad", async () => {
   vi.useFakeTimers();
   const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
