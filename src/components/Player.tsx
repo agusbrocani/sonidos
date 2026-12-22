@@ -94,21 +94,25 @@ export function Player({ state, audioStatus, connectingAudio, canPlay, shuffle, 
 }
 
 export function PlaybackProgress({ state, onSeek }: { state: PlaybackState; onSeek: Props["onSeek"] }) {
-  const { status, positionMs, durationMs, revision } = state;
+  const { status, soundId, positionMs, durationMs, revision } = state;
   const [position, setPosition] = useState(positionMs);
-  // While the pointer drags the thumb, the position stays local and a single
-  // seek is sent on release. Keyboard changes still seek right away.
-  const [dragged, setDragged] = useState<number>();
-  const commitDrag = () => {
-    if (dragged === undefined) return;
-    setDragged(undefined);
-    onSeek(dragged);
+  // While the main button drags the thumb, the position stays local and a
+  // single seek is sent on release. Keyboard changes still seek right away.
+  // A discarded drag has no value and ignores its changes until the release.
+  const [drag, setDrag] = useState<{ value?: number }>();
+  const endDrag = (seek: boolean) => {
+    if (drag === undefined) return;
+    setDrag(undefined);
+    if (seek && drag.value !== undefined) onSeek(drag.value);
   };
+
+  // A drag that started over another sound must not seek in this one.
+  useLayoutEffect(() => setDrag((current) => current && {}), [soundId]);
 
   useLayoutEffect(() => {
     setPosition(positionMs);
     // A stopped sound disables the bar, which may never report the release.
-    if (status === "detenido") setDragged(undefined);
+    if (status === "detenido") setDrag(undefined);
     if (status !== "reproduciendo") return;
 
     const startedAt = performance.now();
@@ -125,21 +129,24 @@ export function PlaybackProgress({ state, onSeek }: { state: PlaybackState; onSe
 
   return (
     <div className="progress-row">
-      <span>{formatTime(dragged ?? position)}</span>
+      <span>{formatTime(drag?.value ?? position)}</span>
       <input
         aria-label="Progreso"
         type="range"
         min={0}
         max={Math.max(1, durationMs)}
-        value={Math.min(dragged ?? position, durationMs)}
-        onPointerDown={(event) => setDragged(Number(event.currentTarget.value))}
+        value={Math.min(drag?.value ?? position, durationMs)}
+        onPointerDown={(event) => {
+          if (event.button === 0) setDrag({ value: Number(event.currentTarget.value) });
+        }}
         onChange={(event) => {
           const value = Number(event.target.value);
-          if (dragged === undefined) onSeek(value);
-          else setDragged(value);
+          if (drag === undefined) onSeek(value);
+          else if (drag.value !== undefined) setDrag({ value });
         }}
-        onPointerUp={commitDrag}
-        onBlur={commitDrag}
+        onPointerUp={() => endDrag(true)}
+        onBlur={() => endDrag(true)}
+        onPointerCancel={() => endDrag(false)}
         disabled={status === "detenido"}
       />
       <span>{formatTime(durationMs)}</span>

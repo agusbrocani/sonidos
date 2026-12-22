@@ -65,3 +65,42 @@ test("si el sonido se detiene durante el arrastre, la barra vuelve a la posició
   fireEvent.pointerUp(slider);
   expect(onSeek).not.toHaveBeenCalled();
 });
+
+test("si cambia el sonido durante el arrastre, se descarta y no salta hasta soltar", () => {
+  const onSeek = vi.fn();
+  const state = playback({ status: "pausado", soundId: "a", positionMs: 1_000, durationMs: 10_000 });
+  const view = render(<PlaybackProgress state={state} onSeek={onSeek} />);
+  const slider = screen.getByRole<HTMLInputElement>("slider", { name: "Progreso" });
+  fireEvent.pointerDown(slider, { button: 0 });
+  fireEvent.change(slider, { target: { value: "6000" } });
+  view.rerender(<PlaybackProgress state={{ ...state, revision: 2, soundId: "b", positionMs: 0 }} onSeek={onSeek} />);
+  expect(slider.valueAsNumber).toBe(0);
+  fireEvent.change(slider, { target: { value: "7000" } });
+  expect(slider.valueAsNumber).toBe(0);
+  view.rerender(<PlaybackProgress state={{ ...state, revision: 3, soundId: "a", positionMs: 0 }} onSeek={onSeek} />);
+  fireEvent.change(slider, { target: { value: "8000" } });
+  fireEvent.pointerUp(slider);
+  fireEvent.blur(slider);
+  expect(onSeek).not.toHaveBeenCalled();
+
+  // After the release, the keyboard seeks again.
+  fireEvent.change(slider, { target: { value: "9000" } });
+  expect(onSeek.mock.calls).toEqual([[9_000]]);
+});
+
+test("sólo el botón principal arrastra y pointercancel descarta el arrastre", () => {
+  const onSeek = vi.fn();
+  render(<PlaybackProgress state={playback({ status: "pausado", positionMs: 1_000, durationMs: 10_000 })} onSeek={onSeek} />);
+  const slider = screen.getByRole<HTMLInputElement>("slider", { name: "Progreso" });
+  fireEvent.pointerDown(slider, { button: 2 });
+  fireEvent.change(slider, { target: { value: "5000" } });
+  expect(onSeek.mock.calls).toEqual([[5_000]]);
+
+  fireEvent.pointerDown(slider, { button: 0 });
+  fireEvent.change(slider, { target: { value: "6000" } });
+  fireEvent.pointerCancel(slider);
+  expect(slider.valueAsNumber).toBe(1_000);
+  fireEvent.pointerUp(slider);
+  fireEvent.blur(slider);
+  expect(onSeek.mock.calls).toEqual([[5_000]]);
+});
