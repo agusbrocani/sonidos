@@ -51,14 +51,15 @@ npm run check
 npm test
 npm run build
 cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
+npm.cmd run lint:rust -- --all-targets -- -D warnings
 npm run test:rust
 ```
 
 Las pruebas normales usan datos locales. La prueba de preparación oficial y la prueba de conversión con FFmpeg se ejecutan por separado. Para la segunda, `SONIDOS_IMPORT_TEST_TOOLS` debe apuntar a una carpeta que contenga los dos descargables verificados con los nombres de `tools.rs`.
 
 ```powershell
-npm run test:rust -- --offline provisions_verified_tools_from_github -- --ignored
-npm run test:rust -- --offline converts_and_registers_synthetic_audio_with_real_tools -- --ignored
+npm.cmd run test:rust -- --offline provisions_verified_tools_from_github -- --ignored
+npm.cmd run test:rust -- --offline converts_and_registers_synthetic_audio_with_real_tools -- --ignored
 ```
 
 La prueba opcional `resolves_public_link_metadata` toma un enlace de YouTube de `SONIDOS_IMPORT_TEST_URL`. Con `SONIDOS_IMPORT_TEST_CDN_HEAD=1` también consulta las cabeceras HTTPS del archivo asociado. Con `SONIDOS_IMPORT_TEST_YOUTUBE_DOWNLOAD=1` descarga y valida el audio. Con la descarga por partes, «HERO», de Blender Foundation, terminó en unos 10 segundos y «Big Buck Bunny», que antes alcanzaba el límite de cuatro minutos, en unos 13 segundos. [HERO en YouTube](https://www.youtube.com/watch?v=pKmSdY56VtY) · [Big Buck Bunny en YouTube](https://www.youtube.com/watch?v=YE7VzlLtp-4)

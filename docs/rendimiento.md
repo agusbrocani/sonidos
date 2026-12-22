@@ -5,9 +5,9 @@ Referencia funcional de Sonidos **v0.5.6**, commit `0c69589`. Las pruebas usan b
 ## Cómo reproducir las mediciones
 
 ```powershell
-npm test -- --coverage
+npm.cmd test -- --coverage
 npm run bench
-npm run test:rust -- --offline --release performance_baseline -- --ignored --nocapture --test-threads=1
+npm.cmd run test:rust -- --offline --release performance_baseline -- --ignored --nocapture --test-threads=1
 ```
 
 Ejecutá las mediciones de a una. Los percentiles usan el rango más próximo de la muestra ordenada. Con menos de 100 muestras, el p99 coincide con el máximo. Las mediciones de JavaScript excluyen el desmontaje y las de Rust excluyen la creación de los MP3 de prueba.
@@ -53,7 +53,7 @@ El banco registró cero muestras faltantes de los clips y cero muestras de una g
 Desde la raíz del proyecto, generá el ejecutable de esta rama y cerrá cualquier instancia de Sonidos que tengas abierta. Ejecutá el binario de referencia desde la misma consola con la variable configurada.
 
 ```powershell
-npm run tauri -- build --no-bundle -- --locked
+npm.cmd run tauri -- build --no-bundle -- --locked
 $env:SONIDOS_PERF_LOG = '1'
 & (Resolve-Path -LiteralPath 'src-tauri/target/release/sonidos.exe').Path
 Remove-Item Env:SONIDOS_PERF_LOG

@@ -23,7 +23,7 @@ Si Sonidos ya está instalado, cerralo y ejecutá el instalador de Windows. Eleg
 1. Abrí Sonidos, elegí la carpeta de tu biblioteca y reproducí un MP3. Si querés usar otros auriculares o parlantes, elegilos en **Configurar audio** y guardá la salida local.
 2. Si querés compartir en un chat y Windows todavía no detecta VB-CABLE, abrí **Configurar audio** y elegí **Instalar VB-CABLE**. Sonidos verifica el SHA-256 del ZIP incluido, la firma del instalador y la huella del certificado de VB-Audio antes de abrirlo.
 3. En Discord, dejá **Micrófono** en **Predeterminado de Windows**. Podés dejar también **Altavoces** en **Predeterminado de Windows** o elegir tus auriculares. Sonidos sólo cambia la entrada predeterminada de Windows.
-4. En Sonidos, seleccioná **Todos**. Con el VB-CABLE estándar, la app detecta **CABLE Input**, abre el micrófono físico y pone temporalmente **CABLE Output** como entrada predeterminada. Podés revisar el micrófono elegido en **Configurar audio**.
+4. En Sonidos, seleccioná **Todos**. Con el VB-CABLE estándar, la app detecta **CABLE Input**, abre el micrófono que tenías como predeterminado de Windows y pone temporalmente **CABLE Output** como entrada predeterminada. Si **CABLE Output** ya era la entrada predeterminada, usa el micrófono que tenías antes del cable. Podés revisar o cambiar el micrófono elegido en **Configurar audio**, en **Tu micrófono**.
 
 Si ya tenés el chat configurado, Sonidos intenta reabrirlo al iniciar. La entrada de Windows es compartida, así que el cambio también puede afectar a otras apps que usan el micrófono predeterminado. Al cerrar con la **X**, elegir **Salir** en la bandeja o pulsar **Usar solo salida local** en la configuración, Sonidos intenta restaurar la entrada anterior si sigue apuntando al cable. Minimizar la ventana mantiene la ruta activa. Tras un cierre inesperado, el guardián descrito más abajo restaura la entrada y, si no pudiera hacerlo, Sonidos la recupera en el siguiente inicio. Si necesitás recuperar el micrófono de inmediato, elegí **Restaurar micrófono de Windows** desde el ícono de la bandeja o seleccioná tu entrada habitual en **Configuración de Windows → Sistema → Sonido**.
 
@@ -48,6 +48,7 @@ Los volúmenes **Yo** y **Otros** ajustan el MP3 por separado. Activá **Vincula
 ## Biblioteca y reproducción
 
 - Un clic selecciona un sonido y un doble clic lo reproduce. El botón de la fila también permite pausarlo y reanudarlo.
+- Arrastrá la barra de progreso para saltar a otra parte del sonido: el salto ocurre al soltarla. Con la barra enfocada, cada flecha del teclado salta enseguida. Si el sonido está en pausa, sigue en pausa en la nueva posición.
 - Hacé clic en **Nombre**, **Categoría** o **Duración** para alternar entre orden ascendente, descendente y el orden original del directorio. Para limpiar el filtro, hacé clic en **×** o presioná **Esc** con el foco en el buscador.
 - En **Preferencias → Columnas de la biblioteca** podés activar **Añadido a la lista** y **Reproducciones**. Las dos columnas empiezan ocultas y admiten el mismo ordenamiento que las demás. Para los MP3 existentes, la fecha corresponde al primer escaneo después de actualizar y el conteo empieza en cero. Sonidos suma una reproducción cada vez que inicia el sonido.
 - En el orden del directorio, Sonidos sigue el orden de la carpeta abierta en el Explorador de Windows y lo actualiza cuando cambiás **Ordenar por**. Antes de detectar esa vista, muestra los archivos en su orden de lectura. Si cerrás el Explorador, conserva el último orden que detectó durante la sesión.
@@ -102,15 +103,15 @@ npm run check
 npm test
 npm run build
 cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
-npm run lint:rust -- --all-targets
+npm.cmd run lint:rust -- --all-targets -- -D warnings
 npm run test:rust
 ```
 
-Las pruebas normales no cambian la entrada de Windows. Las cuatro pruebas que requieren VB-CABLE están marcadas como ignoradas. Dos de ellas, la del guardián y la de la entrada predeterminada, cambian temporalmente la entrada de Windows y comprueban su restauración.
+Las pruebas normales no cambian la entrada de Windows. Hay 13 pruebas marcadas como ignoradas. Cuatro requieren VB-CABLE, y dos de ellas, la del guardián y la de la entrada predeterminada, cambian temporalmente la entrada de Windows y comprueban su restauración. Las demás miden el rendimiento o necesitan archivos, herramientas, conexión o permisos de Windows que no vienen con el repositorio.
 
-En PowerShell, `npm` suele abrirse con su script `npm.ps1`, que descarta el primer `--` de la línea. Los comandos con dos `--`, como el de generar el instalador o los que pasan `--ignored` a las pruebas, necesitan `npm.cmd` en lugar de `npm`.
+En PowerShell, `npm` suele abrirse con su script `npm.ps1`, que descarta el primer `--` de la línea, así que npm se queda con las opciones que siguen. Por eso los comandos que pasan opciones después de `--`, como Clippy, la cobertura, el instalador o las pruebas con `--ignored`, usan `npm.cmd`.
 
-`npm test` ejecuta las pruebas del frontend con el backend de Tauri simulado. Usá `npm run test:watch` para repetirlas al editar o `npm test -- --coverage` para ver la cobertura.
+`npm test` ejecuta las pruebas del frontend con el backend de Tauri simulado. Usá `npm run test:watch` para repetirlas al editar o `npm.cmd test -- --coverage` para ver la cobertura.
 
 La referencia de rendimiento y los comandos de medición están en [docs/rendimiento.md](docs/rendimiento.md).
 
@@ -121,12 +122,12 @@ Para verificar la integración con Windows, abrí en el Explorador el directorio
 Desde Windows x64 y con las dependencias instaladas, ejecutá este comando.
 
 ```powershell
-npm run tauri -- build --bundles nsis -- --locked
+npm.cmd run tauri -- build --bundles nsis -- --locked
 ```
 
 El instalador se genera en `src-tauri/target/release/bundle/nsis/`. Al empaquetar, Tauri descarga el instalador autónomo de WebView2 si hace falta. Si `makensis` no encuentra `zlib-x86-unicode`, usá `Get-Command makensis -All` para comprobar qué versión de NSIS está tomando la consola. Podés priorizar en `PATH` la distribución de NSIS que Tauri guarda en `src-tauri/target/.tauri/`.
 
-Los comandos `npm run tauri -- build`, `npm run tauri dev` y `npm run test:rust` limpian los archivos intermedios de Rust al terminar. Durante una sesión de desarrollo siguen disponibles para recompilar. Al generar correctamente un instalador de Sonidos, el comando retira los instaladores anteriores del mismo formato y conserva el paquete de WebView2 más reciente.
+Los comandos `npm run tauri -- build`, `npm run tauri dev`, `npm run test:rust` y `npm run lint:rust` limpian los archivos intermedios de Rust al terminar. Durante una sesión de desarrollo siguen disponibles para recompilar. Al generar correctamente un instalador de Sonidos, el comando retira los instaladores anteriores del mismo formato y conserva el paquete de WebView2 más reciente.
 
 Para probar los cambios de tu copia local, cerrá Sonidos y ejecutá el instalador que acabás de generar. Después podés abrirlo desde el acceso directo de siempre.
 
