@@ -2,6 +2,7 @@ mod audio;
 #[cfg(windows)]
 mod audio_guardian;
 mod cable_setup;
+mod chat_route;
 mod commands;
 mod default_audio;
 mod explorer;
@@ -33,7 +34,7 @@ use std::{
     sync::atomic::{AtomicBool, AtomicU64},
 };
 use tauri::{
-    Manager,
+    Emitter, Manager,
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
 };
@@ -241,8 +242,8 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
         "restore-microphone" => {
             let app = app.clone();
             tauri::async_runtime::spawn_blocking(move || {
-                if let Err(error) = commands::restore_windows_microphone(&app) {
-                    commands::emit_error(
+                if let Err(error) = chat_route::restore_windows_microphone(&app) {
+                    emit_error(
                         &app,
                         format!("No se pudo restaurar el micrófono: {error:#}"),
                     );
@@ -264,6 +265,11 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
     })
     .build(app)?;
     Ok(())
+}
+
+/// Shows an error notice in the interface.
+pub(crate) fn emit_error(app: &tauri::AppHandle, error: impl ToString) {
+    let _ = app.emit("backend-error", error.to_string());
 }
 
 fn show_window(app: &tauri::AppHandle) {

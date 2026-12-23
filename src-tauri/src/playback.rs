@@ -308,9 +308,35 @@ pub fn play(app: &AppHandle, state: &AppState, id: &str) -> Result<PlaybackState
     let result = state.library.record_play(&mut store, id);
     drop(store);
     if let Err(error) = result {
-        crate::commands::emit_error(app, format!("{error:#}"));
+        crate::emit_error(app, format!("{error:#}"));
     }
     Ok(playback)
+}
+
+pub fn skip(app: &AppHandle, state: &AppState, previous: bool) -> Result<PlaybackState> {
+    let mut queue = state.playback_queue.lock();
+    if let Some(playback) = queue.skip(app, state, previous)? {
+        app.emit("playback-changed", &playback)?;
+        Ok(playback)
+    } else {
+        Ok(state.audio.state())
+    }
+}
+
+pub fn toggle_shuffle(
+    app: &AppHandle,
+    state: &AppState,
+    sound_ids: Option<Vec<String>>,
+) -> Result<()> {
+    let mut queue = state.playback_queue.lock();
+    let current = state.audio.current_sound_id();
+    if let Some(sound_ids) = sound_ids {
+        queue.replace(sound_ids, current.as_deref());
+    }
+    let enabled = !queue.shuffle_enabled();
+    queue.set_shuffle(enabled, current.as_deref());
+    app.emit("shuffle-changed", enabled)?;
+    Ok(())
 }
 
 pub fn monitor(app: AppHandle) -> Result<()> {
@@ -324,7 +350,7 @@ pub fn monitor(app: AppHandle) -> Result<()> {
                 if let Some(store) = state.settings.try_lock()
                     && let Err(error) = store.flush_plays(false)
                 {
-                    crate::commands::emit_error(
+                    crate::emit_error(
                         &app,
                         format!("No se pudo guardar el conteo de reproducciones: {error:#}"),
                     );
@@ -333,11 +359,11 @@ pub fn monitor(app: AppHandle) -> Result<()> {
                     continue;
                 };
                 if let Some(restored) = state.audio.on_chat_stream_failure(|| {
-                    crate::commands::restore_after_chat_failure(&app, &state)
+                    crate::chat_route::restore_after_chat_failure(&app, &state)
                 }) {
                     recover_chat_default |= restored;
                 } else if recover_chat_default && state.audio.has_virtual_output() {
-                    crate::commands::recover_chat_default(&app, &state);
+                    crate::chat_route::recover_chat_default(&app, &state);
                     recover_chat_default = false;
                 }
                 let Some(completion) = state.audio.completion() else {
@@ -360,7 +386,7 @@ pub fn monitor(app: AppHandle) -> Result<()> {
                     Ok(Some(playback)) => playback,
                     Ok(None) => state.audio.stop(),
                     Err(error) => {
-                        crate::commands::emit_error(&app, error);
+                        crate::emit_error(&app, error);
                         state.audio.stop()
                     }
                 };

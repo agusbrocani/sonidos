@@ -453,7 +453,7 @@ fn run(
     };
     drop(destination);
     if let Err(error) = commands::rescan_library(app.clone(), state) {
-        commands::emit_error(
+        crate::emit_error(
             app,
             format!("El MP3 se guardó. No se pudo actualizar la biblioteca: {error}"),
         );

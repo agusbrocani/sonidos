@@ -1,10 +1,10 @@
-use crate::{AppState, commands, models::SoundIndexRecord, settings::PersistedData};
+use crate::{AppState, emit_error, models::SoundIndexRecord, playback, settings::PersistedData};
 use anyhow::{Context, Result, bail};
 use std::{
     collections::{HashMap, HashSet},
     sync::atomic::Ordering,
 };
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 
 pub fn plugin() -> tauri::plugin::TauriPlugin<tauri::Wry> {
@@ -24,9 +24,9 @@ pub fn plugin() -> tauri::plugin::TauriPlugin<tauri::Wry> {
                     }
                     let target = state.shortcut_bindings.lock().get(&key).cloned();
                     if let Some(target) = target
-                        && let Err(error) = commands::dispatch_shortcut(app, &target)
+                        && let Err(error) = dispatch(app, &target)
                     {
-                        commands::emit_error(app, error);
+                        emit_error(app, error);
                     }
                 }
                 ShortcutState::Released => {
@@ -35,6 +35,48 @@ pub fn plugin() -> tauri::plugin::TauriPlugin<tauri::Wry> {
             }
         })
         .build()
+}
+
+fn dispatch(app: &AppHandle, target: &str) -> Result<()> {
+    let state = app.state::<AppState>();
+    if let Some(id) = target.strip_prefix("sound:") {
+        crate::perf_log::measure_shortcut(|| {
+            let mut queue = state.playback_queue.lock();
+            let playback = playback::play(app, &state, id)?;
+            queue.record_selection(id);
+            app.emit("playback-changed", playback)?;
+            Ok::<_, anyhow::Error>(())
+        })?;
+        return Ok(());
+    }
+    match target.strip_prefix("action:") {
+        Some("playPause") => {
+            let mut queue = state.playback_queue.lock();
+            let playback = if state.audio.current_sound_id().is_some() {
+                state.audio.toggle_pause()
+            } else if let Some(playback) = queue.skip(app, &state, false)? {
+                playback
+            } else {
+                return Ok(());
+            };
+            app.emit("playback-changed", playback)?;
+        }
+        Some("stop") => {
+            let _queue = state.playback_queue.lock();
+            let playback = state.audio.stop();
+            app.emit("playback-changed", playback)?;
+        }
+        Some("next") | Some("previous") => {
+            playback::skip(app, &state, target.ends_with("previous"))?;
+        }
+        Some("shuffle") => playback::toggle_shuffle(app, &state, None)?,
+        Some("configureAudio") => {
+            crate::show_window(app);
+            app.emit("configure-audio-requested", ())?;
+        }
+        _ => bail!("Acción de atajo desconocida"),
+    }
+    Ok(())
 }
 
 pub fn register_all(app: &AppHandle) -> Result<()> {
