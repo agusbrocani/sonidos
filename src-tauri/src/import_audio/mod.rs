@@ -400,7 +400,7 @@ fn run(
         &mut tool_progress(report),
     )?;
     report(Progress::stage(Stage::Information, None));
-    let media = provider::youtube(&id, operation, working, &yt_dlp)?;
+    let mut media = provider::youtube(&id, operation, working, &yt_dlp)?;
     report(Progress::stage(Stage::Connecting, None));
     // Before downloading, both disks need room for the whole import: the
     // tools, the download and the MP3 in the job, and the copy in the library.
@@ -409,10 +409,14 @@ fn run(
         (&jobs, TOOLS_SPACE + media.download_size() + mp3),
         (&destination_path, mp3 + 8 * MIB),
     ])?;
-    // YouTube serves the audio after the ads that would play first.
-    operation.pause(media.wait_before_download(unix_now()))?;
     // Start using the temporary media URL before preparing the conversion tools.
-    download_audio(operation, working, &media, report)?;
+    download_media(
+        &mut media,
+        &|wait| operation.pause(wait),
+        &unix_now,
+        |media| download_audio(operation, working, media, report),
+        || provider::youtube(&id, operation, working, &yt_dlp),
+    )?;
 
     report(Progress::stage(Stage::Preparing, None));
     let tools = Tools::prepare(
@@ -461,6 +465,44 @@ fn run(
         );
     }
     Ok(Outcome::Completed { filename })
+}
+
+/// Downloads the audio once YouTube makes it available. If the media server
+/// keeps refusing the first range of the address, asks yt-dlp for a new
+/// address once and downloads from it when it is available.
+fn download_media(
+    media: &mut provider::Media,
+    pause: &dyn Fn(Duration) -> Result<()>,
+    now: &dyn Fn() -> f64,
+    mut download: impl FnMut(&provider::Media) -> Result<()>,
+    refresh: impl FnOnce() -> Result<provider::Media>,
+) -> Result<()> {
+    wait_for_audio(media, pause, now)?;
+    match download(media) {
+        Err(error) if error.is::<tools::FirstRangeDenied>() => {
+            eprintln!("Importación: {error} Se pide una dirección nueva a yt-dlp.");
+            *media = refresh()?;
+            wait_for_audio(media, pause, now)?;
+            download(media)
+        }
+        other => other,
+    }
+}
+
+/// YouTube serves the audio after the ads that would play first.
+fn wait_for_audio(
+    media: &provider::Media,
+    pause: &dyn Fn(Duration) -> Result<()>,
+    now: &dyn Fn() -> f64,
+) -> Result<()> {
+    let wait = media.wait_before_download(now());
+    if !wait.is_zero() {
+        eprintln!(
+            "Importación: se espera {:.1} s al audio de YouTube.",
+            wait.as_secs_f64()
+        );
+    }
+    pause(wait)
 }
 
 fn download_audio(
@@ -818,6 +860,130 @@ mod tests {
         let operation = imports.begin().unwrap();
         let _lease = ReleaseSlot(&imports);
         assert!(operation.deadline > Instant::now() + Duration::from_secs(365 * 24 * 60 * 60));
+    }
+
+    const NOW: f64 = 1_797_990_000.0;
+
+    fn media(url: &str, available_at: Option<f64>) -> provider::Media {
+        provider::Media {
+            title: "Demo".into(),
+            duration: 100.0,
+            input_format: "mov",
+            input_codecs: "aac",
+            size: None,
+            url: url.into(),
+            available_at,
+        }
+    }
+
+    /// Runs `download_media` with fake time: records each wait, and each
+    /// address requested, and fails the pause number `cancel_at`.
+    fn download_with(
+        first: provider::Media,
+        refused: &[&str],
+        cancel_at: Option<usize>,
+    ) -> (Result<()>, Vec<u64>, Vec<String>, usize) {
+        let pauses = std::cell::RefCell::new(Vec::new());
+        let pause = |wait: Duration| -> Result<()> {
+            pauses.borrow_mut().push(wait.as_secs());
+            ensure!(
+                Some(pauses.borrow().len()) != cancel_at,
+                "Importación cancelada."
+            );
+            Ok(())
+        };
+        let mut requested = Vec::new();
+        let mut renewed = 0;
+        let mut current = first;
+        let result = download_media(
+            &mut current,
+            &pause,
+            &|| NOW,
+            |media| {
+                requested.push(media.url.clone());
+                if refused.contains(&media.url.as_str()) {
+                    return Err(tools::FirstRangeDenied(403).into());
+                }
+                Ok(())
+            },
+            || {
+                renewed += 1;
+                Ok(media("segunda", Some(NOW + 5.0)))
+            },
+        );
+        (result, pauses.into_inner(), requested, renewed)
+    }
+
+    #[test]
+    fn waits_for_the_audio_before_the_first_request() {
+        // Fifteen seconds of ads, plus a second of margin.
+        let (result, pauses, requested, renewed) =
+            download_with(media("primera", Some(NOW + 15.0)), &[], None);
+        result.unwrap();
+        assert_eq!(
+            (pauses, requested, renewed),
+            (vec![16], vec!["primera".into()], 0)
+        );
+        // Without available_at, or already available: no wait.
+        for available_at in [None, Some(NOW - 30.0)] {
+            let (result, pauses, ..) = download_with(media("primera", available_at), &[], None);
+            result.unwrap();
+            assert_eq!(pauses, [0]);
+        }
+    }
+
+    #[test]
+    fn asks_yt_dlp_for_one_new_address_when_the_first_range_stays_refused() {
+        // The new address works after waiting for its own available_at.
+        let (result, pauses, requested, renewed) =
+            download_with(media("primera", Some(NOW + 15.0)), &["primera"], None);
+        result.unwrap();
+        assert_eq!(pauses, [16, 6]);
+        assert_eq!(requested, ["primera", "segunda"]);
+        assert_eq!(renewed, 1);
+
+        // The new one is refused too: the error, without a third address.
+        let (result, _, requested, renewed) =
+            download_with(media("primera", None), &["primera", "segunda"], None);
+        assert!(result.unwrap_err().is::<tools::FirstRangeDenied>());
+        assert_eq!(requested, ["primera", "segunda"]);
+        assert_eq!(renewed, 1);
+    }
+
+    #[test]
+    fn other_download_errors_do_not_ask_for_a_new_address() {
+        let pause = |_: Duration| Ok(());
+        let mut renewed = 0;
+        let mut current = media("primera", None);
+        let error = download_media(
+            &mut current,
+            &pause,
+            &|| NOW,
+            |_| anyhow::bail!("El archivo ya no está disponible en el servidor (HTTP 404)."),
+            || {
+                renewed += 1;
+                Ok(media("segunda", None))
+            },
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("404"));
+        assert_eq!(renewed, 0);
+    }
+
+    #[test]
+    fn cancelling_ends_each_wait_for_the_audio() {
+        // During the wait for the first address: nothing is requested.
+        let (result, _, requested, renewed) =
+            download_with(media("primera", Some(NOW + 15.0)), &["primera"], Some(1));
+        assert!(result.unwrap_err().to_string().contains("cancelada"));
+        assert!(requested.is_empty());
+        assert_eq!(renewed, 0);
+        // During the wait for the new address: it is never requested.
+        let (result, _, requested, renewed) =
+            download_with(media("primera", Some(NOW + 15.0)), &["primera"], Some(2));
+        assert!(result.unwrap_err().to_string().contains("cancelada"));
+        assert_eq!(requested, ["primera"]);
+        assert_eq!(renewed, 1);
     }
 
     #[test]

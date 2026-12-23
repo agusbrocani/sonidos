@@ -22,8 +22,13 @@ pub(super) const MIB: u64 = 1024 * 1024;
 pub(super) const TOOL_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 /// The range size used by yt-dlp for YouTube. Larger requests are throttled.
 pub(super) const DOWNLOAD_CHUNK: u64 = 10 * MIB;
-const MAX_CHUNK_RETRIES: u32 = 2;
-const CHUNK_RETRY_PAUSE: Duration = Duration::from_millis(500);
+/// Pauses before repeating a range that the media server refused or that the
+/// connection cut. A valid address is sometimes refused for a few seconds.
+const RETRY_PAUSES: [Duration; 3] = [
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+    Duration::from_secs(8),
+];
 const STALLED_TRANSFER: &str =
     "La transferencia dejó de recibir datos durante 35 segundos. Podés volver a intentarlo.";
 const MAX_BINARY: u64 = 180 * MIB;
@@ -321,6 +326,33 @@ fn provision(
 #[error("La conexión se interrumpió durante la descarga.")]
 pub(super) struct InterruptedTransfer;
 
+/// The media server kept refusing the first range of an address: yt-dlp can
+/// give a new address for the same audio.
+#[derive(Debug, thiserror::Error)]
+#[error("El servidor rechazó el acceso al archivo (HTTP {0}).")]
+pub(super) struct FirstRangeDenied(pub(super) u16);
+
+/// Repeats `attempt` after each of `RETRY_PAUSES` while the server refuses the
+/// access or the connection is cut. Other errors are returned at once.
+pub(super) fn with_retries<T>(
+    pause: &dyn Fn(Duration) -> Result<()>,
+    mut attempt: impl FnMut() -> Result<T>,
+) -> Result<T> {
+    for wait in RETRY_PAUSES {
+        match attempt() {
+            Err(error) if error.is::<InterruptedTransfer>() || error.is::<AccessDenied>() => {
+                eprintln!(
+                    "Importación: se repite la parte en {} s: {error}",
+                    wait.as_secs()
+                );
+                pause(wait)?;
+            }
+            other => return other,
+        }
+    }
+    attempt()
+}
+
 pub(super) fn fetch(
     operation: &Operation,
     proxy: &Proxy,
@@ -358,7 +390,6 @@ pub(super) fn fetch_chunked(
     let part = output.with_extension("part");
     let mut file = File::create_new(output)?;
     let mut received = 0_u64;
-    let mut retries = 0;
     loop {
         operation.check()?;
         let end = total.unwrap_or(maximum).min(maximum);
@@ -367,34 +398,39 @@ pub(super) fn fetch_chunked(
         }
         let last = (received + DOWNLOAD_CHUNK).min(end) - 1;
         let expected = last - received + 1;
-        let result = transfer(
-            operation,
-            proxy,
-            url,
-            &part,
-            maximum - received,
-            NO_TIMEOUT,
-            Some((received, last)),
-            |size| observed(received + size),
-        );
-        let (status, http) = match result {
-            // Media servers occasionally refuse a single range of a valid
-            // link; a fresh request for the same range usually succeeds.
-            Err(error)
-                if (error.is::<InterruptedTransfer>() || error.is::<AccessDenied>())
-                    && retries < MAX_CHUNK_RETRIES =>
-            {
-                retries += 1;
-                if part.exists() {
-                    fs::remove_file(&part).context("No se pudo limpiar la descarga incompleta")?;
-                }
-                std::thread::sleep(CHUNK_RETRY_PAUSE * retries);
-                continue;
+        // Media servers occasionally refuse a single range of a valid
+        // address; a new request for the same range usually succeeds.
+        let result = with_retries(&|wait| operation.pause(wait), || {
+            if part.exists() {
+                fs::remove_file(&part).context("No se pudo limpiar la descarga incompleta")?;
             }
+            transfer(
+                operation,
+                proxy,
+                url,
+                &part,
+                maximum - received,
+                NO_TIMEOUT,
+                Some((received, last)),
+                |size| observed(received + size),
+            )
+        });
+        let (status, http) = match result {
             // A range that starts at the end of a resource of unknown size.
             Err(error) if error.is::<RangeNotSatisfiable>() && received > 0 && total.is_none() => {
                 let _ = fs::remove_file(&part);
                 break;
+            }
+            // The address itself is refused. Nothing was saved, so the same
+            // output can receive the download from a new address.
+            Err(error) if received == 0 && error.is::<AccessDenied>() => {
+                let code = error
+                    .downcast::<AccessDenied>()
+                    .map_or(0, |denied| denied.0);
+                drop(file);
+                let _ = fs::remove_file(&part);
+                fs::remove_file(output).context("No se pudo limpiar la descarga rechazada")?;
+                return Err(FirstRangeDenied(code).into());
             }
             other => other?,
         };
@@ -419,7 +455,6 @@ pub(super) fn fetch_chunked(
             .context("No se pudo escribir la descarga en disco.")?;
         fs::remove_file(&part).context("No se pudo limpiar la descarga parcial")?;
         received += size;
-        retries = 0;
         observed(received);
         if whole || size < expected || size == 0 {
             break;
@@ -646,6 +681,67 @@ mod tests {
         // The server refused the file.
         assert!(!connection_cut(Some(403)));
         assert!(!connection_cut(Some(500)));
+    }
+
+    #[test]
+    fn repeats_a_refused_or_cut_range_with_the_same_address_after_two_four_and_eight_seconds() {
+        let pauses = std::cell::RefCell::new(Vec::new());
+        let pause = |wait: Duration| -> Result<()> {
+            pauses.borrow_mut().push(wait.as_secs());
+            Ok(())
+        };
+        // Refused, then cut, then served.
+        let mut answers = [
+            Err(AccessDenied(403).into()),
+            Err(InterruptedTransfer.into()),
+            Ok(206),
+        ]
+        .into_iter();
+        assert_eq!(
+            with_retries(&pause, || answers.next().unwrap()).unwrap(),
+            206
+        );
+        assert_eq!(*pauses.borrow(), [2, 4]);
+
+        // Refused every time: four attempts, then the error.
+        pauses.borrow_mut().clear();
+        let mut attempts = 0;
+        let error = with_retries(&pause, || -> Result<u16> {
+            attempts += 1;
+            Err(AccessDenied(401).into())
+        })
+        .unwrap_err();
+        assert!(error.is::<AccessDenied>());
+        assert_eq!(attempts, 4);
+        assert_eq!(*pauses.borrow(), [2, 4, 8]);
+
+        // Other answers, such as 404 or 429, are not repeated.
+        pauses.borrow_mut().clear();
+        attempts = 0;
+        let error = with_retries(&pause, || -> Result<u16> {
+            attempts += 1;
+            anyhow::bail!("El servidor limitó temporalmente las descargas (HTTP 429).")
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("429"));
+        assert_eq!(attempts, 1);
+        assert!(pauses.borrow().is_empty());
+    }
+
+    #[test]
+    fn cancelling_ends_the_wait_between_retries() {
+        let operation = Operation::without_time_limit();
+        operation
+            .cancelled
+            .store(true, std::sync::atomic::Ordering::Release);
+        let mut attempts = 0;
+        let error = with_retries(&|wait| operation.pause(wait), || -> Result<u16> {
+            attempts += 1;
+            Err(AccessDenied(403).into())
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("cancelada"), "{error}");
+        assert_eq!(attempts, 1);
     }
 
     #[test]
