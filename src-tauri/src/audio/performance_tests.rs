@@ -1,5 +1,12 @@
 use super::*;
+use super::{
+    decoder::OutputBlock,
+    microphone::{MIC_TARGET_MS, capture_microphone},
+    outputs::QueuedSample,
+    resample::TrackResampler,
+};
 use crate::{library::write_test_mp3, performance_tests::print_distribution};
+use cpal::{FromSample, Sample, SampleFormat, SizedSample};
 use std::hint::black_box;
 
 const RATE: usize = 48_000;

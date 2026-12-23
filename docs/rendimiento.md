@@ -70,7 +70,7 @@ En Windows 10 se verificó el arranque y la reproducción de un MP3 sintético e
 - `sonidos.json` conserva rutas, estadísticas, la papelera de sonidos y categorías, atajos, preferencias de audio y el estado de restauración de la entrada de Windows.
 - El frontend conserva los formatos de `sonidos.theme`, `sonidos.tableLayout` y `sonidos.linkedVolumes`. Los límites de los controles de volumen están en el reproductor y el motor aplica sus propios límites.
 - El banco de audio llama las mismas funciones de captura y mezcla que los callbacks reales. El reloj simulado permite comparar deriva, vaciados de cola y uso de memoria bajo las mismas entradas. La prueba dorada fija los resultados actuales de voz, MP3 y mezcla.
-- El traslado mecánico de la captura y mezcla está en `capture_microphone` y `OutputCallback::render_observed` de `src-tauri/src/audio/mod.rs`. Los casos de renombrado en el frontend fijan el texto enviado al backend para que la corrección posterior se pueda verificar por separado.
+- El traslado mecánico de la captura y mezcla está en `capture_microphone`, de `src-tauri/src/audio/microphone.rs`, y en `OutputCallback::render_observed`, de `src-tauri/src/audio/outputs.rs`. Los casos de renombrado en el frontend fijan el texto enviado al backend para que la corrección posterior se pueda verificar por separado.
 
 ## Segunda medición en Windows
 
