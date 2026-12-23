@@ -10,28 +10,27 @@ use crate::{AppState, commands, library};
 use anyhow::{Context, Result, ensure};
 use network::{Network, Proxy};
 use parking_lot::{Condvar, Mutex};
-use process::Operation;
+use process::{NO_TIMEOUT, Operation, Stall};
 use serde::Serialize;
 use std::{
     cell::Cell,
+    ffi::OsString,
     fs::{self, File},
+    io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, atomic::Ordering},
     time::{Duration, Instant},
 };
-use storage::{Directory, ensure_space, file_size, read_limited};
+use storage::{Directory, ensure_space, file_size};
 use tauri::{AppHandle, Manager, ipc::Channel};
-use tools::{
-    MAX_DURATION, MAX_INPUT, MAX_OUTPUT, MEDIA_DOWNLOAD_TIMEOUT, MIB, RateMeter,
-    TOOL_DOWNLOAD_TIMEOUT, Tools, arguments, capture, fetch_chunked, prepare_yt_dlp,
-};
+use tools::{MIB, RateMeter, Tools, arguments, capture, fetch_chunked, prepare_yt_dlp};
 
-/// Eight minutes for the audio, plus the two tool packages of the first use.
-const JOB_TIMEOUT: Duration = Duration::from_secs(8 * 60 + 2 * TOOL_DOWNLOAD_TIMEOUT.as_secs());
 pub(crate) const DATA_FOLDER: &str = "import-audio";
+/// Space that the tools take in a job: yt-dlp and FFmpeg extracted, about
+/// 250 MiB, and their packages when they are downloaded, about 137 MiB.
+const TOOLS_SPACE: u64 = 420 * MIB;
+/// The MP3 is encoded at 192 kb/s.
+const MP3_BYTES_PER_SECOND: f64 = 24_000.0;
 
 #[derive(Default)]
 pub(crate) struct Imports {
@@ -52,10 +51,9 @@ impl Imports {
         let mut slot = self.slot.lock();
         ensure!(!slot.closing, "Sonidos se está cerrando.");
         ensure!(slot.active.is_none(), "Ya hay una importación en curso.");
-        let operation = Arc::new(Operation {
-            cancelled: AtomicBool::new(false),
-            deadline: Instant::now() + JOB_TIMEOUT,
-        });
+        // Importing a long video takes long. It stops when cancelled or when
+        // a step stops advancing, never after a fixed time.
+        let operation = Arc::new(Operation::without_time_limit());
         slot.active = Some(operation.clone());
         Ok(operation)
     }
@@ -371,8 +369,8 @@ fn run(
         (store.data_dir().to_path_buf(), PathBuf::from(current))
     };
     let destination = Directory::destination(&root, category)?;
-    ensure_space(&destination.path, MAX_OUTPUT + 8 * MIB)?;
     let destination_id = destination.identity()?;
+    let destination_path = destination.path.clone();
     drop(destination);
 
     report(Progress::stage(Stage::Preparing, None));
@@ -388,7 +386,7 @@ fn run(
         let _guard = state.imports.recovery.lock();
         cleanup_jobs(&jobs, &root);
     }
-    ensure_space(&jobs, 600 * MIB)?;
+    ensure_space(&[(&jobs, TOOLS_SPACE)])?;
     let work = tempfile::Builder::new()
         .prefix("job-")
         .tempdir_in(&jobs)
@@ -403,6 +401,14 @@ fn run(
     )?;
     report(Progress::stage(Stage::Information, None));
     let media = provider::youtube(&id, operation, working, &yt_dlp)?;
+    report(Progress::stage(Stage::Connecting, None));
+    // Before downloading, both disks need room for the whole import: the
+    // tools, the download and the MP3 in the job, and the copy in the library.
+    let mp3 = encoded_size(&media);
+    ensure_space(&[
+        (&jobs, TOOLS_SPACE + media.download_size() + mp3),
+        (&destination_path, mp3 + 8 * MIB),
+    ])?;
     // Start using the temporary media URL before preparing the conversion tools.
     download_audio(operation, working, &media, report)?;
 
@@ -431,7 +437,7 @@ fn run(
         operation,
         &destination,
         &encoded,
-        MAX_OUTPUT,
+        mp3,
         working,
         &root,
         category,
@@ -461,13 +467,10 @@ fn download_audio(
     media: &provider::Media,
     report: &dyn Fn(Progress),
 ) -> Result<()> {
-    report(Progress::stage(Stage::Connecting, None));
     let proxy = Proxy::start(Network::Download, operation.deadline)?;
     let content = work.join("source.media");
-    let deadline = operation
-        .deadline
-        .min(Instant::now() + MEDIA_DOWNLOAD_TIMEOUT);
     let total = media.size.or_else(|| provider::declared_length(&media.url));
+    let maximum = media.download_size();
     let mut transfer = TransferReport::new(Stage::Downloading, total, report);
     let downloaded = fetch_chunked(
         operation,
@@ -475,8 +478,7 @@ fn download_audio(
         &media.url,
         &content,
         total,
-        MAX_INPUT,
-        deadline,
+        maximum,
         |received| {
             if received > 0 {
                 transfer.observe(received);
@@ -484,7 +486,7 @@ fn download_audio(
         },
     )?;
     ensure!(
-        downloaded && file_size(&content, MAX_INPUT)? > 0,
+        downloaded && file_size(&content, maximum)? > 0,
         "No se pudo descargar el audio. Revisá la conexión o probá más tarde."
     );
     Ok(())
@@ -577,6 +579,52 @@ pub(crate) fn remove_obsolete_archives(cache: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Upper size of the MP3, with a margin over the duration that `verify` accepts.
+/// It replaces a fixed limit: a source that lasts longer than YouTube informed
+/// cannot fill the disk.
+fn encoded_size(media: &provider::Media) -> u64 {
+    ((media.duration + 10.0) * MP3_BYTES_PER_SECOND) as u64 + MIB
+}
+
+/// Runs FFmpeg with a progress report and stops it when its position stops
+/// advancing. A longer audio takes longer, so there is no fixed time limit.
+fn run_ffmpeg(
+    operation: &Operation,
+    ffmpeg: &Path,
+    args: &[OsString],
+    work: &Path,
+    report: &str,
+    stalled: &'static str,
+    mut position: impl FnMut(u64) -> Result<()>,
+) -> Result<bool> {
+    let report = work.join(report);
+    let stream = File::create_new(&report)?;
+    let mut stall = Stall::new(Instant::now(), stalled);
+    operation.run(ffmpeg, args, work, Some(&stream), NO_TIMEOUT, || {
+        let micros = reported_position(&report)?.unwrap_or(0);
+        stall.observe(micros, Instant::now())?;
+        position(micros)
+    })
+}
+
+/// The last position that FFmpeg wrote to its progress report, in
+/// microseconds. Only the end is read, because the report grows with the audio.
+fn reported_position(report: &Path) -> Result<Option<u64>> {
+    const TAIL: u64 = 4096;
+    let length = file_size(report, u64::MAX)?;
+    let mut file = File::open(report)?;
+    file.seek(SeekFrom::Start(length.saturating_sub(TAIL)))?;
+    let mut tail = Vec::new();
+    file.take(TAIL).read_to_end(&mut tail)?;
+    let text = String::from_utf8_lossy(&tail);
+    // FFmpeg may still be writing the last line.
+    let complete = text.rsplit_once('\n').map_or("", |(lines, _)| lines);
+    Ok(complete
+        .lines()
+        .rev()
+        .find_map(|line| line.strip_prefix("out_time_us=")?.parse().ok()))
+}
+
 fn convert(
     operation: &Operation,
     work: &Path,
@@ -628,41 +676,31 @@ fn convert(
         "192k",
         "-threads",
         "1",
-        "-t",
-        "1801",
         "-f",
         "mp3",
         "encoded.mp3",
     ]);
-    let stats = work.join("conversion.txt");
-    let stream = File::create_new(&stats)?;
+    let maximum = encoded_size(media);
     let mut previous = 0_u64;
-    let ok = operation.run(
+    let ok = run_ffmpeg(
+        operation,
         &tools.ffmpeg,
         &args,
         work,
-        Some(&stream),
-        Duration::from_secs(90),
-        || {
-            file_size(&path, MAX_OUTPUT)?;
-            let metadata = read_limited(&stats, MIB)?;
-            if let Some(micros) = String::from_utf8_lossy(&metadata)
-                .lines()
-                .rev()
-                .find_map(|line| line.strip_prefix("out_time_us=")?.parse::<u64>().ok())
-            {
-                let percent =
-                    (micros as f64 / (media.duration * 1_000_000.0) * 100.0).floor() as u64;
-                if percent > previous && percent < 100 {
-                    previous = percent;
-                    progress(percent as f64 / 100.0);
-                }
+        "conversion.txt",
+        "La conversión dejó de avanzar durante 35 segundos. Podés volver a intentarlo.",
+        |micros| {
+            file_size(&path, maximum)?;
+            let percent = (micros as f64 / (media.duration * 1_000_000.0) * 100.0).floor() as u64;
+            if percent > previous && percent < 100 {
+                previous = percent;
+                progress(percent as f64 / 100.0);
             }
             Ok(())
         },
     )?;
     ensure!(
-        ok && file_size(&path, MAX_OUTPUT)? > 0,
+        ok && file_size(&path, maximum)? > 0,
         "No se pudo convertir el audio a MP3. El archivo puede estar dañado."
     );
     Ok(path)
@@ -689,6 +727,7 @@ fn verify(
         "json",
         "encoded.mp3",
     ]);
+    // FFprobe reads the MP3 header, so its time does not grow with the duration.
     let json = capture(
         operation,
         &tools.ffprobe,
@@ -705,9 +744,7 @@ fn verify(
         .and_then(|value| value.as_str())
         .and_then(|value| value.parse::<f64>().ok());
     ensure!(
-        duration.is_some_and(|d| d > 0.0
-            && d <= MAX_DURATION + 0.25
-            && (d - media.duration).abs() <= 6.0),
+        duration.is_some_and(|d| d > 0.0 && (d - media.duration).abs() <= 6.0),
         "El MP3 resultante está incompleto o tiene una duración inesperada."
     );
     ensure!(
@@ -725,6 +762,9 @@ fn verify(
         "-loglevel",
         "error",
         "-xerror",
+        "-nostats",
+        "-progress",
+        "pipe:1",
         "-max_alloc",
         "67108864",
         "-threads",
@@ -742,13 +782,14 @@ fn verify(
         "-",
     ]);
     ensure!(
-        operation.run(
+        run_ffmpeg(
+            operation,
             &tools.ffmpeg,
             &args,
             work,
-            None,
-            Duration::from_secs(60),
-            || Ok(())
+            "validation.txt",
+            "La validación del MP3 dejó de avanzar durante 35 segundos. Podés volver a intentarlo.",
+            |_| Ok(())
         )?,
         "{invalid}"
     );
@@ -760,10 +801,56 @@ mod tests {
     use super::*;
 
     fn operation() -> Operation {
-        Operation {
-            cancelled: AtomicBool::new(false),
-            deadline: Instant::now() + JOB_TIMEOUT,
+        Operation::without_time_limit()
+    }
+
+    #[test]
+    fn an_import_has_no_total_time_limit() {
+        let imports = Imports::default();
+        let operation = imports.begin().unwrap();
+        let _lease = ReleaseSlot(&imports);
+        assert!(operation.deadline > Instant::now() + Duration::from_secs(365 * 24 * 60 * 60));
+    }
+
+    #[test]
+    fn reads_the_last_position_of_a_long_progress_report() {
+        let work = tempfile::tempdir().unwrap();
+        let report = work.path().join("conversion.txt");
+        fs::write(&report, "progress=continue\n").unwrap();
+        assert_eq!(reported_position(&report).unwrap(), None);
+        // FFmpeg writes a report every half second, so a slow conversion of a
+        // long audio writes several megabytes.
+        let mut text = String::new();
+        for half_second in 0..3 * 60 * 60 * 2_u64 {
+            let micros = half_second * 500_000;
+            text.push_str(&format!(
+                "bitrate= 192.0kbits/s\ntotal_size={}\nout_time_us={micros}\nout_time_ms={micros}\nout_time=00:00:00.000000\ndup_frames=0\ndrop_frames=0\nspeed=1x\nprogress=continue\n",
+                micros / 1_000_000 * 24_000
+            ));
         }
+        assert!(text.len() as u64 > 2 * MIB);
+        // FFmpeg may be writing the last line.
+        text.push_str("out_time_us=1");
+        fs::write(&report, text).unwrap();
+        assert_eq!(
+            reported_position(&report).unwrap(),
+            Some((3 * 60 * 60 * 2 - 1) * 500_000)
+        );
+    }
+
+    #[test]
+    fn bounds_the_mp3_by_the_informed_duration() {
+        let media = |duration: f64| provider::Media {
+            title: "Demo".into(),
+            duration,
+            input_format: "mov",
+            input_codecs: "aac",
+            size: None,
+            url: String::new(),
+        };
+        // 192 kb/s for three hours and ten seconds of margin, plus one MiB.
+        assert_eq!(encoded_size(&media(3.0 * 60.0 * 60.0)), 259_440_000 + MIB);
+        assert!(encoded_size(&media(14.0)) < 2 * MIB);
     }
 
     #[test]
@@ -895,7 +982,7 @@ mod tests {
             &operation,
             &destination,
             &encoded,
-            MAX_OUTPUT,
+            encoded_size(&media),
             &work,
             &root,
             category,
@@ -915,6 +1002,7 @@ mod tests {
 
         fs::remove_file(&encoded).unwrap();
         fs::remove_file(work.join("conversion.txt")).unwrap();
+        fs::remove_file(work.join("validation.txt")).unwrap();
         let webm = provider::Media {
             input_format: "matroska",
             input_codecs: "opus",
@@ -927,6 +1015,161 @@ mod tests {
         drop(tools);
         job.close().unwrap();
         assert!(!work.exists());
+    }
+
+    #[test]
+    #[ignore = "requires explicitly downloaded, pinned tools in SONIDOS_IMPORT_TEST_TOOLS"]
+    fn converts_audio_longer_than_two_hours_with_real_tools() {
+        let _isolation = TestIsolation::from_environment();
+        let operation = operation();
+        let cache = PathBuf::from(std::env::var_os("SONIDOS_IMPORT_TEST_TOOLS").unwrap())
+            .canonicalize()
+            .unwrap();
+        let job = tempfile::tempdir().unwrap();
+        let work = job.path().canonicalize().unwrap();
+        let tools = Tools::prepare(&operation, &cache, &work, None, &mut |_, _| {}).unwrap();
+        let seconds = 2 * 60 * 60 + 60;
+        let sine = format!("sine=frequency=440:duration={seconds}");
+        let generate = arguments(&[
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            &sine,
+            "-c:a",
+            "aac",
+            "-b:a",
+            "32k",
+            "-f",
+            "mp4",
+            "source.media",
+        ]);
+        assert!(
+            operation
+                .run(
+                    &tools.ffmpeg,
+                    &generate,
+                    &work,
+                    None,
+                    Duration::from_secs(600),
+                    || Ok(())
+                )
+                .unwrap()
+        );
+        let media = provider::Media {
+            title: "Tono largo".into(),
+            duration: seconds as f64,
+            input_format: "mov",
+            input_codecs: "aac",
+            size: None,
+            url: String::new(),
+        };
+        let started = Instant::now();
+        let mut fractions = Vec::new();
+        let encoded = convert(&operation, &work, &tools, &media, |fraction| {
+            fractions.push(fraction)
+        })
+        .unwrap();
+        eprintln!("Conversión de {seconds} s en {:?}", started.elapsed());
+        let started = Instant::now();
+        verify(&operation, &work, &tools, &encoded, &media).unwrap();
+        eprintln!("Validación en {:?}", started.elapsed());
+        assert!(fractions.len() > 50, "{fractions:?}");
+        assert!(fractions.windows(2).all(|pair| pair[0] < pair[1]));
+        let listed = library::mp3_duration(&encoded).unwrap();
+        assert!(listed.abs_diff(seconds * 1000) < 1000, "{listed} ms");
+    }
+
+    #[test]
+    #[ignore = "uses the public YouTube link set in SONIDOS_IMPORT_TEST_URL and the tools in SONIDOS_IMPORT_TEST_TOOLS"]
+    fn cancels_the_download_and_the_conversion_of_a_long_video() {
+        let _isolation = TestIsolation::from_environment();
+        let url = std::env::var("SONIDOS_IMPORT_TEST_URL").unwrap();
+        let cache = PathBuf::from(std::env::var_os("SONIDOS_IMPORT_TEST_TOOLS").unwrap())
+            .canonicalize()
+            .unwrap();
+        let job = tempfile::tempdir().unwrap();
+        let work = job.path().canonicalize().unwrap();
+        let cancel_after =
+            |operation: &Operation, delay: Duration, step: &dyn Fn() -> Result<()>| {
+                std::thread::scope(|scope| {
+                    scope.spawn(|| {
+                        std::thread::sleep(delay);
+                        operation.cancelled.store(true, Ordering::Release);
+                    });
+                    let error = step().unwrap_err();
+                    let cancelled = Instant::now();
+                    assert!(error.to_string().contains("cancelada"), "{error}");
+                    cancelled
+                })
+            };
+        let operation = operation();
+        let (yt_dlp, _executable) =
+            prepare_yt_dlp(&operation, &cache, &work, None, &mut |_, _| {}).unwrap();
+        let tools = Tools::prepare(&operation, &cache, &work, None, &mut |_, _| {}).unwrap();
+        let id = network::parse_youtube_id(&url).unwrap();
+        let media = provider::youtube(&id, &operation, &work, &yt_dlp).unwrap();
+        let started = Instant::now();
+        let ended = cancel_after(&operation, Duration::from_secs(2), &|| {
+            download_audio(&operation, &work, &media, &|_| {})
+        });
+        let received = fs::metadata(work.join("source.media")).map_or(0, |m| m.len());
+        eprintln!(
+            "Descarga cancelada con {received} de {} bytes, {:?} después de pedirlo",
+            media.download_size(),
+            ended - started - Duration::from_secs(2)
+        );
+        assert!(received < media.download_size());
+        assert!(ended - started < Duration::from_secs(4));
+
+        // A complete source of the same length, to cancel its conversion.
+        let operation = Operation::without_time_limit();
+        let seconds = media.duration.round();
+        let sine = format!("sine=frequency=440:duration={seconds}");
+        let generate = arguments(&[
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            &sine,
+            "-c:a",
+            "aac",
+            "-b:a",
+            "32k",
+            "-f",
+            "mp4",
+            "source.media",
+        ]);
+        assert!(
+            operation
+                .run(&tools.ffmpeg, &generate, &work, None, NO_TIMEOUT, || Ok(()))
+                .unwrap()
+        );
+        let source = provider::Media {
+            input_format: "mov",
+            input_codecs: "aac",
+            ..media
+        };
+        let started = Instant::now();
+        let ended = cancel_after(&operation, Duration::from_secs(2), &|| {
+            convert(&operation, &work, &tools, &source, |_| {}).map(drop)
+        });
+        eprintln!(
+            "Conversión cancelada {:?} después de pedirlo",
+            ended - started - Duration::from_secs(2)
+        );
+        assert!(ended - started < Duration::from_secs(4));
+        // The tools ended, so nothing keeps the job's files open.
+        drop(tools);
+        drop(_executable);
+        job.close().unwrap();
     }
 
     #[test]
@@ -974,10 +1217,40 @@ mod tests {
         let media = provider::youtube(&id, &operation, &work, &yt_dlp).unwrap();
         assert!(media.duration > 0.0);
         if std::env::var_os("SONIDOS_IMPORT_TEST_YOUTUBE_DOWNLOAD").is_some() {
+            let started = Instant::now();
             download_audio(&operation, &work, &media, &|_| {}).unwrap();
+            eprintln!(
+                "{:.0} s de audio, {} bytes descargados en {:?}",
+                media.duration,
+                media.download_size(),
+                started.elapsed()
+            );
             let tools = Tools::prepare(&operation, &cache, &work, None, &mut |_, _| {}).unwrap();
+            let started = Instant::now();
             let encoded = convert(&operation, &work, &tools, &media, |_| {}).unwrap();
+            eprintln!("Conversión en {:?}", started.elapsed());
+            let started = Instant::now();
             verify(&operation, &work, &tools, &encoded, &media).unwrap();
+            eprintln!("Validación en {:?}", started.elapsed());
+            let listed = library::mp3_duration(&encoded).unwrap();
+            assert!((listed as f64 / 1000.0 - media.duration).abs() <= 6.0);
+            // Saves the MP3 like an import, in a folder of a test library.
+            if let Some(folder) = std::env::var_os("SONIDOS_IMPORT_TEST_LIBRARY") {
+                let root = PathBuf::from(folder).canonicalize().unwrap();
+                let destination = Directory::destination(&root, "").unwrap();
+                let staged = storage::stage(
+                    &operation,
+                    &destination,
+                    &encoded,
+                    encoded_size(&media),
+                    &work,
+                    &root,
+                    "",
+                )
+                .unwrap();
+                let name = storage::publish(&destination, &media.title, staged).unwrap();
+                eprintln!("Guardado como «{name}», {listed} ms");
+            }
         }
         if std::env::var_os("SONIDOS_IMPORT_TEST_CDN_HEAD").is_some() {
             let proxy = Proxy::start(Network::Download, operation.deadline).unwrap();

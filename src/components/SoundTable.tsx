@@ -354,7 +354,10 @@ function RowMenu({ sound, onRename, onMove, onShortcut, onTrash, onTrim }: Pick<
   );
 }
 
+/** Shows m:ss, or h:mm:ss from one hour on. */
 export function formatTime(ms: number) {
   const total = Math.max(0, Math.floor(ms / 1000));
-  return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, "0")}`;
+  const seconds = String(total % 60).padStart(2, "0");
+  if (total < 3600) return `${Math.floor(total / 60)}:${seconds}`;
+  return `${Math.floor(total / 3600)}:${String(Math.floor(total / 60) % 60).padStart(2, "0")}:${seconds}`;
 }

@@ -5,7 +5,7 @@ use std::{
     net::{IpAddr, Shutdown, TcpListener, TcpStream, ToSocketAddrs},
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -16,7 +16,6 @@ use uuid::Uuid;
 pub(super) const MAX_URL: usize = 2048;
 const MAX_CONNECT_HEADER: usize = 8192;
 const MAX_CONNECTIONS: usize = 12;
-const NETWORK_BUDGET: u64 = 240 * 1024 * 1024;
 
 const YOUTUBE: &[&str] = &[
     "youtube.com",
@@ -197,17 +196,14 @@ impl Proxy {
         let listener = thread::Builder::new()
             .name("import-https".to_owned())
             .spawn(move || {
-                let bytes = Arc::new(AtomicU64::new(0));
                 let mut connections: Vec<JoinHandle<()>> = Vec::new();
                 while !listener_stop.load(Ordering::Acquire) && Instant::now() < deadline {
                     connections.retain(|connection| !connection.is_finished());
                     match listener.accept() {
                         Ok((socket, _)) if connections.len() < MAX_CONNECTIONS => {
-                            let (stop, bytes, expected) =
-                                (listener_stop.clone(), bytes.clone(), expected.clone());
+                            let (stop, expected) = (listener_stop.clone(), expected.clone());
                             if let Ok(thread) = thread::Builder::new().spawn(move || {
-                                let _ =
-                                    connect(socket, network, &expected, &stop, &bytes, deadline);
+                                let _ = connect(socket, network, &expected, &stop, deadline);
                             }) {
                                 connections.push(thread);
                             }
@@ -242,7 +238,6 @@ fn connect(
     network: Network,
     expected: &str,
     stop: &AtomicBool,
-    bytes: &AtomicU64,
     deadline: Instant,
 ) -> Result<()> {
     client.set_read_timeout(Some(Duration::from_millis(500)))?;
@@ -295,8 +290,8 @@ fn connect(
     let mut from_remote = remote.try_clone()?;
     let mut to_client = client.try_clone()?;
     thread::scope(|scope| {
-        scope.spawn(|| relay(&mut client, &mut remote, stop, bytes, deadline));
-        relay(&mut from_remote, &mut to_client, stop, bytes, deadline);
+        scope.spawn(|| relay(&mut client, &mut remote, stop, deadline));
+        relay(&mut from_remote, &mut to_client, stop, deadline);
     });
     Ok(())
 }
@@ -320,24 +315,15 @@ fn connect_authority(line: &str) -> Option<String> {
     Some(host.to_ascii_lowercase())
 }
 
-fn relay(
-    from: &mut TcpStream,
-    to: &mut TcpStream,
-    stop: &AtomicBool,
-    bytes: &AtomicU64,
-    deadline: Instant,
-) {
+/// Copies one direction of a connection. There is no byte budget: a long
+/// audio needs more data, and each download has its own size limit.
+fn relay(from: &mut TcpStream, to: &mut TcpStream, stop: &AtomicBool, deadline: Instant) {
     let mut buf = [0_u8; 32 * 1024];
-    while !stop.load(Ordering::Acquire)
-        && Instant::now() < deadline
-        && bytes.load(Ordering::Relaxed) < NETWORK_BUDGET
-    {
+    while !stop.load(Ordering::Acquire) && Instant::now() < deadline {
         match from.read(&mut buf) {
             Ok(0) => break,
             Ok(size) => {
-                if bytes.fetch_add(size as u64, Ordering::Relaxed) + size as u64 > NETWORK_BUDGET
-                    || !forward(to, &buf[..size], stop, deadline)
-                {
+                if !forward(to, &buf[..size], stop, deadline) {
                     break;
                 }
             }

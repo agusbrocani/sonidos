@@ -2,10 +2,14 @@ use crate::library::{is_reparse_point, safe_relative, validate_name};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
-    os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawHandle},
+    os::windows::{
+        ffi::{OsStrExt, OsStringExt},
+        fs::OpenOptionsExt,
+        io::AsRawHandle,
+    },
     path::{Component, Path, PathBuf},
     ptr::null_mut,
 };
@@ -14,6 +18,7 @@ use uuid::Uuid;
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
     FILE_READ_ATTRIBUTES, FILE_SHARE_READ, GetDiskFreeSpaceExW, GetFileInformationByHandle,
+    GetVolumePathNameW,
 };
 
 use super::process::Operation;
@@ -95,17 +100,67 @@ impl Directory {
     }
 }
 
-pub(super) fn ensure_space(path: &Path, needed: u64) -> Result<()> {
+/// Checks that each disk has room for the bytes that the import writes in
+/// those folders. Folders on the same disk add up. The message says how much
+/// space is missing.
+pub(super) fn ensure_space(needs: &[(&Path, u64)]) -> Result<()> {
+    let mut disks: Vec<(String, &Path, u64)> = Vec::new();
+    for &(path, bytes) in needs {
+        let disk = disk_name(path)?;
+        match disks
+            .iter_mut()
+            .find(|(known, ..)| known.eq_ignore_ascii_case(&disk))
+        {
+            Some((.., total)) => *total = total.saturating_add(bytes),
+            None => disks.push((disk, path, bytes)),
+        }
+    }
+    for (disk, path, needed) in disks {
+        let available = free_space(path)?;
+        ensure!(
+            available >= needed,
+            "No hay espacio suficiente en el disco {disk}. Liberá {} y volvé a intentar.",
+            format_size(needed - available)
+        );
+    }
+    Ok(())
+}
+
+fn free_space(path: &Path) -> Result<u64> {
     let path: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
     let mut available = 0;
     if unsafe { GetDiskFreeSpaceExW(path.as_ptr(), &mut available, null_mut(), null_mut()) } == 0 {
         bail!("No se pudo comprobar el espacio disponible en disco.");
     }
-    ensure!(
-        available >= needed,
-        "No hay espacio suficiente en disco para importar el audio."
-    );
-    Ok(())
+    Ok(available)
+}
+
+/// The disk or mount point that holds `path`, such as `C:`.
+fn disk_name(path: &Path) -> Result<String> {
+    let wide: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+    // The mount point is part of the path, plus a final backslash.
+    let mut buffer = vec![0_u16; wide.len() + 1];
+    if unsafe { GetVolumePathNameW(wide.as_ptr(), buffer.as_mut_ptr(), buffer.len() as u32) } == 0 {
+        bail!("No se pudo identificar el disco de la carpeta.");
+    }
+    let length = buffer.iter().position(|&unit| unit == 0).unwrap_or(0);
+    let name = OsString::from_wide(&buffer[..length])
+        .to_string_lossy()
+        .into_owned();
+    Ok(name
+        .trim_start_matches(r"\\?\")
+        .trim_end_matches('\\')
+        .to_owned())
+}
+
+/// Rounds up, so the space to free is never understated.
+fn format_size(bytes: u64) -> String {
+    let mib = bytes as f64 / (1024.0 * 1024.0);
+    if mib < 1024.0 {
+        format!("{} MB", mib.ceil().max(1.0))
+    } else {
+        format!("{:.1} GB", (mib / 1024.0 * 10.0).ceil() / 10.0)
+    }
 }
 
 pub(super) fn file_size(path: &Path, maximum: u64) -> Result<u64> {
@@ -187,7 +242,7 @@ pub(super) fn stage(
 ) -> Result<NamedTempFile> {
     let size = file_size(source, max)?;
     ensure!(size != 0, "El MP3 está vacío.");
-    ensure_space(&directory.path, size + 8 * 1024 * 1024)?;
+    ensure_space(&[(&directory.path, size + 8 * 1024 * 1024)])?;
     let id = Uuid::new_v4();
     let journal = Staging {
         id,
@@ -305,7 +360,35 @@ mod tests {
                 "accepted {path}"
             );
         }
-        assert!(ensure_space(&root, u64::MAX).is_err());
+        assert!(ensure_space(&[(&root, u64::MAX)]).is_err());
+    }
+
+    #[test]
+    fn space_on_the_same_disk_adds_up_and_reports_what_is_missing() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let work = tempfile::tempdir().unwrap();
+        let library = tempfile::tempdir().unwrap();
+        let canonical = work.path().canonicalize().unwrap();
+        let drive = canonical.to_string_lossy()[4..6].to_owned();
+        assert_eq!(disk_name(work.path()).unwrap(), drive);
+        assert_eq!(disk_name(&canonical).unwrap(), drive);
+        let half = free_space(work.path()).unwrap() / 2 + GIB;
+        ensure_space(&[(work.path(), half)]).unwrap();
+        ensure_space(&[(library.path(), half)]).unwrap();
+        // Both folders are on the same disk, so together they need two more gigabytes.
+        let error = ensure_space(&[(work.path(), half), (library.path(), half)])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.starts_with(&format!(
+                "No hay espacio suficiente en el disco {drive}. Liberá 2."
+            )) && error.ends_with(" GB y volvé a intentar."),
+            "{error}"
+        );
+        assert_eq!(format_size(10), "1 MB");
+        assert_eq!(format_size(5 * 1024 * 1024 + 1), "6 MB");
+        assert_eq!(format_size(1536 * 1024 * 1024), "1.5 GB");
+        assert_eq!(format_size(1536 * 1024 * 1024 + 1), "1.6 GB");
     }
 
     #[test]

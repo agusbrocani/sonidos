@@ -1,10 +1,18 @@
 import { fireEvent, render, screen } from "@testing-library/react";
 import { useState } from "react";
 import { expect, test, vi } from "vitest";
-import { SoundTable } from "../src/components/SoundTable";
+import { SoundTable, formatTime } from "../src/components/SoundTable";
 import type { SoundSort } from "../src/libraryDisplay";
 import { defaultTableLayout } from "../src/tableLayout";
 import { playback, sound } from "./fixtures";
+
+test("muestra las duraciones de más de una hora como h:mm:ss", () => {
+  expect(formatTime(7_000)).toBe("0:07");
+  expect(formatTime(3_599_999)).toBe("59:59");
+  expect(formatTime(3_600_000)).toBe("1:00:00");
+  expect(formatTime(11_307_000)).toBe("3:08:27");
+  expect(formatTime(-5)).toBe("0:00");
+});
 
 test("reordena columnas con el teclado y refleja la dirección de orden", () => {
   const changeSort = vi.fn();

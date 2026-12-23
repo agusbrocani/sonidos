@@ -75,6 +75,8 @@ Cuando el archivo multicanal declara la posición de los parlantes, Sonidos comb
 
 Abrí **Importar audio** en la barra lateral, pegá el enlace de un video de YouTube, un Short o una canción de YouTube Music y elegí **Importar**. Si el enlace viene de una lista o de la radio, Sonidos descarga el video individual. Podés cambiar el destino antes de iniciar la descarga. Con **Seguir en segundo plano** podés cerrar el panel y poner otro enlace en espera. El progreso y los avisos aparecen encima de **Importar audio** en la barra lateral. Durante la descarga se ven el porcentaje, los megabytes recibidos y la velocidad, por ejemplo `42 % · 1.8 MB de 4.3 MB · 2.1 MB/s`. La descarga de las herramientas en el primer uso muestra el mismo detalle. Los avisos de éxito y error duran seis segundos y se pueden cerrar antes. El reproductor sigue en el estado en el que estaba. Si ya existe un archivo con ese nombre, el nuevo recibe un número al final.
 
+Podés importar videos y Shorts de cualquier duración. Antes de descargar, Sonidos comprueba que haya espacio para la descarga, los archivos temporales y el MP3, y si no alcanza te dice cuánto falta liberar. Un video largo tarda más, y podés cancelarlo en cualquier momento. Las duraciones de una hora o más se muestran como h:mm:ss.
+
 En el primer uso, Sonidos descarga y verifica las herramientas de importación automáticamente. [Detalles, dependencias y limitaciones de la importación](docs/importar-audio.md)
 
 ## Desarrollo en Windows

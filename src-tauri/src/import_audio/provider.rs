@@ -5,11 +5,14 @@ use std::{path::Path, time::Duration};
 use super::{
     network::{Network, Proxy, check_media_url, youtube_id, youtube_url},
     process::Operation,
-    tools::{MAX_DURATION, MAX_INPUT, MIB, arguments, capture},
+    tools::{MIB, arguments, capture},
 };
 
 const METADATA_LIMIT: u64 = 2 * MIB;
 const MAX_TEXT: usize = 400;
+/// Assumed for audio of unknown size: 512 kb/s, several times the bit rate of
+/// the formats that Sonidos requests, so the estimate does not fall short.
+const MAX_SOURCE_BYTES_PER_SECOND: f64 = 64_000.0;
 
 #[derive(Debug, Deserialize)]
 struct Video {
@@ -33,6 +36,16 @@ pub(super) struct Media {
     pub input_codecs: &'static str,
     pub size: Option<u64>,
     pub url: String,
+}
+
+impl Media {
+    /// Bytes to download: the size that YouTube informs or, when it is
+    /// unknown, an upper estimate from the duration.
+    pub fn download_size(&self) -> u64 {
+        self.size
+            .or_else(|| declared_length(&self.url))
+            .unwrap_or((self.duration * MAX_SOURCE_BYTES_PER_SECOND) as u64 + MIB)
+    }
 }
 
 pub(super) fn youtube(
@@ -100,7 +113,7 @@ pub(super) fn declared_length(url: &str) -> Option<u64> {
         .1
         .parse()
         .ok()
-        .filter(|length| *length > 0 && *length <= MAX_INPUT)
+        .filter(|length| *length > 0)
 }
 
 impl Video {
@@ -129,12 +142,11 @@ impl Video {
         );
         let duration = self
             .duration
-            .filter(|value| *value > 0.0 && *value <= MAX_DURATION)
-            .context("La duración debe ser conocida y de hasta 30 minutos.")?;
+            .filter(|value| value.is_finite() && *value > 0.0)
+            .context("YouTube no informó la duración del video.")?;
         ensure!(
-            self.filesize
-                .is_none_or(|size| size > 0 && size <= MAX_INPUT),
-            "El audio supera el tamaño máximo permitido."
+            self.filesize.is_none_or(|size| size > 0),
+            "YouTube informó un tamaño de audio inválido."
         );
         let (input_format, input_codecs) = match self.ext.as_deref() {
             Some("m4a") => ("mov", "aac"),
@@ -162,7 +174,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rejects_live_drm_and_oversized_media_before_downloading() {
+    fn rejects_live_drm_and_unknown_media_before_downloading() {
         let fixture = serde_json::json!({
             "id": "AbCdEf01234", "title": "Demo", "duration": 100,
             "availability": "public", "ext": "m4a",
@@ -171,8 +183,9 @@ mod tests {
         for (key, value) in [
             ("is_live", true.into()),
             ("has_drm", true.into()),
-            ("duration", 2000.into()),
-            ("filesize", (MAX_INPUT + 1).into()),
+            ("duration", 0.into()),
+            ("duration", serde_json::Value::Null),
+            ("filesize", 0.into()),
             ("availability", "private".into()),
         ] {
             let mut video = fixture.clone();
@@ -185,6 +198,45 @@ mod tests {
     }
 
     #[test]
+    fn accepts_media_of_any_duration_and_size() {
+        // A Short, the old limit of 30 minutes, more than two hours and a whole day.
+        for (duration, size) in [
+            (14, 232_215_u64),
+            (1801, 47 * MIB),
+            (11_307, 183 * MIB),
+            (86_400, 1400 * MIB),
+        ] {
+            let video: Video = serde_json::from_value(serde_json::json!({
+                "id": "AbCdEf01234", "title": "Demo", "duration": duration,
+                "availability": "public", "ext": "m4a", "filesize": size,
+                "url": "https://rr1---sn-test.googlevideo.com/videoplayback"
+            }))
+            .unwrap();
+            let media = video.into_media("AbCdEf01234").unwrap();
+            assert_eq!(media.duration, duration as f64);
+            assert_eq!(media.download_size(), size);
+        }
+    }
+
+    #[test]
+    fn estimates_the_download_when_youtube_omits_its_size() {
+        let mut media = Media {
+            title: "Demo".into(),
+            duration: 2.0 * 60.0 * 60.0,
+            input_format: "mov",
+            input_codecs: "aac",
+            size: None,
+            url: "https://rr1---sn-test.googlevideo.com/videoplayback?itag=140".into(),
+        };
+        // Two hours at 512 kb/s, more than any audio format that Sonidos requests.
+        assert_eq!(media.download_size(), 460_800_000 + MIB);
+        media.url.push_str("&clen=115200000");
+        assert_eq!(media.download_size(), 115_200_000);
+        media.size = Some(115_000_000);
+        assert_eq!(media.download_size(), 115_000_000);
+    }
+
+    #[test]
     fn reads_the_declared_media_length() {
         let base = "https://rr1---sn-test.googlevideo.com/videoplayback?itag=140";
         assert_eq!(
@@ -194,8 +246,8 @@ mod tests {
         assert_eq!(declared_length(base), None);
         assert_eq!(declared_length(&format!("{base}&clen=0")), None);
         assert_eq!(
-            declared_length(&format!("{base}&clen={}", MAX_INPUT + 1)),
-            None
+            declared_length(&format!("{base}&clen=1468006400")),
+            Some(1_468_006_400)
         );
     }
 }

@@ -11,24 +11,21 @@ use std::{
 use super::{
     manifest::{Asset, Manifest},
     network::{Network, Proxy},
-    process::{Operation, ProcessTimeout, system_tool},
+    process::{NO_TIMEOUT, Operation, ProcessTimeout, Stall, system_tool},
     sandbox,
     storage::{file_size, lock_file, read_limited},
 };
 
 pub(super) const MIB: u64 = 1024 * 1024;
-pub(super) const MAX_INPUT: u64 = 80 * MIB;
-pub(super) const MAX_OUTPUT: u64 = 50 * MIB;
-pub(super) const MAX_DURATION: f64 = 30.0 * 60.0;
-pub(super) const MEDIA_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(4 * 60);
 /// Upper limit for each tool package. A stalled transfer stops much earlier,
-/// after `TRANSFER_IDLE_TIMEOUT`, so this only has to allow slow connections.
+/// after `Stall::LIMIT`, so this only has to allow slow connections.
 pub(super) const TOOL_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 /// The range size used by yt-dlp for YouTube. Larger requests are throttled.
 pub(super) const DOWNLOAD_CHUNK: u64 = 10 * MIB;
 const MAX_CHUNK_RETRIES: u32 = 2;
 const CHUNK_RETRY_PAUSE: Duration = Duration::from_millis(500);
-const TRANSFER_IDLE_TIMEOUT: Duration = Duration::from_secs(35);
+const STALLED_TRANSFER: &str =
+    "La transferencia dejó de recibir datos durante 35 segundos. Podés volver a intentarlo.";
 const MAX_BINARY: u64 = 180 * MIB;
 
 struct Release<'a> {
@@ -342,8 +339,8 @@ pub(super) fn fetch(
 /// Downloads `url` with consecutive HTTP range requests of at most
 /// `DOWNLOAD_CHUNK` bytes. YouTube's media servers throttle a single request
 /// for the whole file to roughly real-time speed, while bounded ranges are
-/// served at the connection's full speed.
-#[allow(clippy::too_many_arguments)]
+/// served at the connection's full speed. There is no total time limit: a long
+/// audio takes long, and a transfer stops when it receives no data.
 pub(super) fn fetch_chunked(
     operation: &Operation,
     proxy: &Proxy,
@@ -351,7 +348,6 @@ pub(super) fn fetch_chunked(
     output: &Path,
     total: Option<u64>,
     maximum: u64,
-    deadline: Instant,
     mut observed: impl FnMut(u64),
 ) -> Result<bool> {
     ensure!(!output.exists(), "El archivo temporal ya existe.");
@@ -377,7 +373,7 @@ pub(super) fn fetch_chunked(
             url,
             &part,
             maximum - received,
-            deadline.saturating_duration_since(Instant::now()),
+            NO_TIMEOUT,
             Some((received, last)),
             |size| observed(received + size),
         );
@@ -490,7 +486,7 @@ fn transfer(
         "--".into(),
         url.into(),
     ]);
-    let mut transfer = TransferProgress::new(Instant::now());
+    let mut transfer = Stall::new(Instant::now(), STALLED_TRANSFER);
     let response = tempfile::Builder::new().prefix("http-").tempfile_in(work)?;
     let status = operation
         .run_status(
@@ -523,9 +519,7 @@ fn transfer(
             .and_then(|value| value.parse().ok()))
     };
     match status {
-        18 | 56 if matches!(http_status()?, Some(200 | 206)) && file_size(output, maximum)? > 0 => {
-            return Err(InterruptedTransfer.into());
-        }
+        18 | 56 if connection_cut(http_status()?) => return Err(InterruptedTransfer.into()),
         22 => match http_status()? {
             Some(code @ (401 | 403)) => return Err(AccessDenied(code).into()),
             Some(code @ (404 | 410)) => {
@@ -547,6 +541,13 @@ fn transfer(
         _ => {}
     }
     Ok((status, http_status()?))
+}
+
+/// Whether curl's error 18 or 56 means that the connection was cut, and not
+/// that the server refused the file. A long audio needs many ranges, so a cut
+/// before the answer is retried like a cut in the middle of the data.
+fn connection_cut(http: Option<u16>) -> bool {
+    !matches!(http, Some(400..))
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -591,32 +592,6 @@ impl RateMeter {
     }
 }
 
-struct TransferProgress {
-    bytes_received: u64,
-    last_progress: Instant,
-}
-
-impl TransferProgress {
-    fn new(started: Instant) -> Self {
-        Self {
-            bytes_received: 0,
-            last_progress: started,
-        }
-    }
-
-    fn observe(&mut self, size: u64, now: Instant) -> Result<()> {
-        if size > self.bytes_received {
-            self.bytes_received = size;
-            self.last_progress = now;
-        }
-        ensure!(
-            now.duration_since(self.last_progress) < TRANSFER_IDLE_TIMEOUT,
-            "La transferencia dejó de recibir datos durante 35 segundos. Podés volver a intentarlo."
-        );
-        Ok(())
-    }
-}
-
 pub(super) fn arguments(values: &[&str]) -> Vec<OsString> {
     values.iter().map(OsString::from).collect()
 }
@@ -654,26 +629,6 @@ mod tests {
     use std::sync::atomic::AtomicBool;
 
     #[test]
-    fn allows_a_slow_transfer_beyond_the_old_ninety_second_limit() {
-        let started = Instant::now();
-        let mut transfer = TransferProgress::new(started);
-        let total = 3_086_676_u64;
-        let speed = 32 * 1024_u64;
-        let finish = Duration::from_secs(total.div_ceil(speed));
-        assert!(finish > Duration::from_secs(90));
-        assert!(finish < MEDIA_DOWNLOAD_TIMEOUT);
-        for second in 0..=finish.as_secs() {
-            transfer
-                .observe(
-                    (speed * second).min(total),
-                    started + Duration::from_secs(second),
-                )
-                .unwrap();
-        }
-        assert_eq!(transfer.bytes_received, total);
-    }
-
-    #[test]
     fn a_two_megabit_connection_can_download_every_tool() {
         let speed = 2_000_000 / 8;
         for tool in [&YTDLP, &FFMPEG] {
@@ -683,26 +638,14 @@ mod tests {
     }
 
     #[test]
-    fn stops_an_idle_transfer_and_resets_the_timer_after_progress() {
-        let started = Instant::now();
-        let mut transfer = TransferProgress::new(started);
-        let progress_at = started + TRANSFER_IDLE_TIMEOUT - Duration::from_secs(1);
-        transfer.observe(128, progress_at).unwrap();
-        transfer
-            .observe(
-                128,
-                progress_at + TRANSFER_IDLE_TIMEOUT - Duration::from_secs(1),
-            )
-            .unwrap();
-        let error = transfer
-            .observe(128, progress_at + TRANSFER_IDLE_TIMEOUT)
-            .unwrap_err();
-        assert!(error.to_string().contains("dejó de recibir datos"));
-        assert!(
-            TransferProgress::new(started)
-                .observe(0, started + TRANSFER_IDLE_TIMEOUT)
-                .is_err()
-        );
+    fn retries_a_range_whose_connection_was_cut_before_the_answer() {
+        // Cut before the server answered, or while it sent the range.
+        assert!(connection_cut(None));
+        assert!(connection_cut(Some(200)));
+        assert!(connection_cut(Some(206)));
+        // The server refused the file.
+        assert!(!connection_cut(Some(403)));
+        assert!(!connection_cut(Some(500)));
     }
 
     #[test]

@@ -46,7 +46,20 @@ pub(super) struct Operation {
 #[error("Una herramienta excedió el tiempo permitido.")]
 pub(super) struct ProcessTimeout;
 
+/// For a step that has no time limit of its own, because it takes longer with
+/// longer audio. A `Stall` stops it when it stops advancing.
+pub(super) const NO_TIMEOUT: Duration = Duration::MAX;
+
 impl Operation {
+    /// An operation without a total time limit. An import of long audio takes
+    /// long, so it ends when it finishes, fails, is cancelled or stalls.
+    pub fn without_time_limit() -> Self {
+        Self {
+            cancelled: AtomicBool::new(false),
+            deadline: Instant::now() + Duration::from_secs(100 * 365 * 24 * 60 * 60),
+        }
+    }
+
     pub fn check(&self) -> Result<()> {
         ensure!(
             !self.cancelled.load(Ordering::Acquire),
@@ -82,7 +95,9 @@ impl Operation {
         mut check_output: impl FnMut() -> Result<()>,
     ) -> Result<u32> {
         self.check()?;
-        let deadline = self.deadline.min(Instant::now() + timeout);
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .map_or(self.deadline, |limit| limit.min(self.deadline));
         let mut child = Child::spawn(executable, args, work, stdout)
             .context("No se pudo iniciar una herramienta de importación")?;
         loop {
@@ -95,6 +110,40 @@ impl Operation {
                 return Ok(code);
             }
         }
+    }
+}
+
+/// Stops a step that stops advancing, such as a download that receives no data
+/// or a conversion whose position does not move. A slow step that keeps
+/// advancing is never stopped.
+pub(super) struct Stall {
+    position: u64,
+    since: Instant,
+    message: &'static str,
+}
+
+impl Stall {
+    pub const LIMIT: Duration = Duration::from_secs(35);
+
+    pub fn new(started: Instant, message: &'static str) -> Self {
+        Self {
+            position: 0,
+            since: started,
+            message,
+        }
+    }
+
+    pub fn observe(&mut self, position: u64, now: Instant) -> Result<()> {
+        if position > self.position {
+            self.position = position;
+            self.since = now;
+        }
+        ensure!(
+            now.duration_since(self.since) < Self::LIMIT,
+            "{}",
+            self.message
+        );
+        Ok(())
     }
 }
 
@@ -605,6 +654,53 @@ mod tests {
                     || Ok(())
                 )
                 .unwrap()
+        );
+    }
+
+    #[test]
+    fn a_step_without_time_limit_runs_until_it_ends() {
+        let work = tempfile::tempdir().unwrap();
+        let operation = Operation::without_time_limit();
+        assert!(operation.deadline > Instant::now() + Duration::from_secs(365 * 24 * 60 * 60));
+        let ping = system_tool("PING.EXE").unwrap();
+        let args = ["-n".into(), "1".into(), "127.0.0.1".into()];
+        assert!(
+            operation
+                .run(&ping, &args, work.path(), None, NO_TIMEOUT, || Ok(()))
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn a_slow_step_that_keeps_advancing_is_not_stopped() {
+        let started = Instant::now();
+        let mut stall = Stall::new(started, "sin avance");
+        // Three hours of audio reported every few seconds, far beyond any fixed limit.
+        for second in (0..=3 * 60 * 60).step_by(5) {
+            stall
+                .observe(second + 1, started + Duration::from_secs(second))
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn stops_a_stalled_step_and_resets_the_timer_after_progress() {
+        let started = Instant::now();
+        let mut stall = Stall::new(started, "sin avance");
+        let progress_at = started + Stall::LIMIT - Duration::from_secs(1);
+        stall.observe(128, progress_at).unwrap();
+        stall
+            .observe(128, progress_at + Stall::LIMIT - Duration::from_secs(1))
+            .unwrap();
+        stall
+            .observe(64, progress_at + Stall::LIMIT - Duration::from_millis(500))
+            .unwrap();
+        let error = stall.observe(128, progress_at + Stall::LIMIT).unwrap_err();
+        assert_eq!(error.to_string(), "sin avance");
+        assert!(
+            Stall::new(started, "sin avance")
+                .observe(0, started + Stall::LIMIT)
+                .is_err()
         );
     }
 
