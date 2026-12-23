@@ -26,7 +26,8 @@ export interface ImportProgress {
   speed?: number | null;
 }
 
-type ImportOutcome = { status: "completed"; filename: string } | { status: "cancelled" };
+type ImportOutcome = { status: "completed"; filename: string } | { status: "cancelled" }
+  | { status: "blocked"; message: string };
 
 export const api = {
   bootstrap: () => invoke<BootstrapData>("bootstrap"),

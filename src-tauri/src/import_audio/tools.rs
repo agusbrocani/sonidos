@@ -641,7 +641,7 @@ pub(super) fn capture(
     work: &Path,
     timeout: Duration,
     maximum: u64,
-    failure: impl FnOnce(&str) -> &'static str,
+    failure: impl FnOnce(&str) -> anyhow::Error,
 ) -> Result<Vec<u8>> {
     const ERRORS_READ: u64 = 64 * 1024;
     let output = tempfile::Builder::new()
@@ -668,7 +668,7 @@ pub(super) fn capture(
         File::open(errors.path())?
             .take(ERRORS_READ)
             .read_to_end(&mut start)?;
-        anyhow::bail!("{}", failure(&String::from_utf8_lossy(&start)));
+        return Err(failure(&String::from_utf8_lossy(&start)));
     }
     read_limited(output.path(), maximum)
 }

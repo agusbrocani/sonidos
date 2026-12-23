@@ -9,6 +9,10 @@ import { ConfirmDialog } from "./LibraryDialogs";
 import { Modal } from "./Modal";
 
 const noticeDuration = 6000;
+/** A random pause of 5 to 10 seconds before each import that was waiting, so
+ * YouTube does not receive a burst of requests from the same connection. */
+const queuePause = { minimum: 5000, spread: 5000 };
+const pauseLabel = "Esperando para la próxima descarga…";
 
 const progressLabels: Record<ImportProgress["stage"], string> = {
   validating: "Validando enlace y destino…",
@@ -94,11 +98,14 @@ export function ImportAudio({ library, selected, trashOpen, toolUpdatesAvailable
   const [waiting, setWaiting] = useState(0);
   const [progress, setProgress] = useState<ImportProgress>();
   const [cancelling, setCancelling] = useState(false);
+  const [pausing, setPausing] = useState(false);
+  const [held, setHeld] = useState(0);
   const [confirmCancel, setConfirmCancel] = useState<ImportRequest>();
   const [notices, setNotices] = useState<{ id: number; notice: Notice; dismiss: () => void }[]>([]);
   const queue = useRef<ImportRequest[]>([]);
   const running = useRef<ImportRequest | undefined>(undefined);
   const cancellation = useRef<Promise<void> | undefined>(undefined);
+  const skipPause = useRef<(() => void) | undefined>(undefined);
   const nextNoticeId = useRef(0);
   const locked = form?.request;
   const root = locked?.root ?? library.root;
@@ -108,8 +115,9 @@ export function ImportAudio({ library, selected, trashOpen, toolUpdatesAvailable
   const error = form?.url.trim() && validation ? validation
     : categoryMissing ? "La carpeta elegida ya no está disponible." : undefined;
   const destination = root ? displayPath(category ? `${root}${root.endsWith("\\") || root.endsWith("/") ? "" : "/"}${category}` : root) : "";
-  const canCancel = Boolean(progress && progress.stage !== "saving" && !cancelling);
-  const status = cancelling ? "Cancelando…" : progress ? progressLabels[progress.stage] : progressLabels.validating;
+  const canCancel = pausing || Boolean(progress && progress.stage !== "saving" && !cancelling);
+  const status = cancelling ? "Cancelando…" : pausing ? pauseLabel
+    : progress ? progressLabels[progress.stage] : progressLabels.validating;
   const detail = cancelling ? undefined : transferDetail(progress);
 
   function notify(notice: Notice) {
@@ -118,20 +126,49 @@ export function ImportAudio({ library, selected, trashOpen, toolUpdatesAvailable
     setNotices((items) => [{ id, notice, dismiss }, ...items]);
   }
 
+  /** Waits before an import that was waiting. Resolves false if it is cancelled. */
+  function pauseBeforeNext() {
+    setPausing(true);
+    return new Promise<boolean>((resolve) => {
+      const timer = window.setTimeout(() => resolve(true), queuePause.minimum + Math.random() * queuePause.spread);
+      skipPause.current = () => {
+        window.clearTimeout(timer);
+        resolve(false);
+      };
+    }).finally(() => {
+      skipPause.current = undefined;
+      setPausing(false);
+    });
+  }
+
   async function downloadQueue() {
-    for (let request = queue.current.shift(); request; request = queue.current.shift()) {
+    for (let first = true; ; first = false) {
+      const request = queue.current.shift();
+      if (!request) break;
       running.current = request;
       setActive(request);
       setWaiting(queue.current.length);
       setProgress(undefined);
       let lastStage: ImportProgress["stage"] | undefined;
       try {
+        if (!first && !await pauseBeforeNext()) {
+          notify({ kind: "cancelled", message: "Importación cancelada." });
+          continue;
+        }
         // A failed lookup keeps the verified tools already installed, so the retry still runs.
         if (request.refreshTools) await api.refreshImportTools().catch(() => {});
         const outcome = await api.importAudio(request.url, request.root, request.category, (value) => {
           lastStage = value.stage;
           if (running.current === request) setProgress(value);
         });
+        if (outcome.status === "blocked") {
+          // Asking again would extend the block: keep this link and the
+          // waiting ones until the user resumes.
+          queue.current.unshift(request);
+          setHeld(queue.current.length);
+          notify({ kind: "error", message: outcome.message });
+          break;
+        }
         if (outcome.status === "completed") {
           notify({ kind: "success", message: `Descarga completada. Se guardó ${outcome.filename} en tu biblioteca.` });
         } else {
@@ -158,7 +195,20 @@ export function ImportAudio({ library, selected, trashOpen, toolUpdatesAvailable
   function enqueue(request: ImportRequest) {
     queue.current.push(request);
     setWaiting(queue.current.length);
-    if (!running.current) void downloadQueue();
+    if (!running.current) resume();
+  }
+
+  /** Starts the queue again, with the links that a block stopped. */
+  function resume() {
+    setHeld(0);
+    void downloadQueue();
+  }
+
+  function discard() {
+    queue.current = [];
+    setHeld(0);
+    // Without an active import, a locked form belongs to a discarded link.
+    setForm((current) => current?.request ? undefined : current);
   }
 
   function submit(event: FormEvent<HTMLFormElement>) {
@@ -185,7 +235,12 @@ export function ImportAudio({ library, selected, trashOpen, toolUpdatesAvailable
     if (running.current !== request) {
       queue.current = queue.current.filter((item) => item !== request);
       setWaiting(queue.current.length);
+      if (!running.current) setHeld(queue.current.length);
       setForm((current) => current?.request === request ? undefined : current);
+      return;
+    }
+    if (skipPause.current) {
+      skipPause.current();
       return;
     }
     if (cancellation.current) return;
@@ -215,6 +270,13 @@ export function ImportAudio({ library, selected, trashOpen, toolUpdatesAvailable
               value={cancelling ? undefined : progress?.fraction ?? undefined} />
             <button type="button" className="text-button"
               onClick={() => setForm({ url: active.url, category: active.category, request: active })}>Ver descarga</button>
+          </div>
+        </div>}
+        {!active && held > 0 && <div className="import-active">
+          <span role="status">Descargas detenidas · {held} en espera</span>
+          <div className="import-active-controls">
+            <button type="button" className="text-button" onClick={resume}>Reanudar</button>
+            <button type="button" className="text-button" onClick={discard}>Descartar</button>
           </div>
         </div>}
         <button type="button" className="import-button" disabled={trashOpen || !library.root}

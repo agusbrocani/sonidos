@@ -222,3 +222,122 @@ test("reintenta con las herramientas actuales si no se pueden buscar actualizaci
   expect(calls.filter(({ command }) => command === "start_audio_import")).toHaveLength(2);
   expect(calls.some(({ command }) => command === "refresh_import_tools")).toBe(true);
 });
+
+const blocked = "YouTube bloqueó por un tiempo las descargas desde esta conexión. Probá de nuevo en unas horas.";
+const links = ["a", "b", "c"].map((id) => `https://www.youtube.com/watch?v=${id.repeat(11)}`);
+type QueuedOutcome = { status: "completed"; filename: string } | { status: "cancelled" }
+  | { status: "blocked"; message: string };
+
+/** Queues links in the background and ends each import on demand. The timers
+ * are fake, so the pauses between imports take no real time. */
+function queuedImports() {
+  const finish: ((outcome: QueuedOutcome) => void)[] = [];
+  const calls = mockBackend({
+    start_audio_import: () => new Promise<QueuedOutcome>((resolve) => finish.push(resolve)),
+  });
+  render(<ImportAudio library={library({ categories: [category("Voces")] })} selected="Voces" trashOpen={false} />);
+  return {
+    calls,
+    started: () => calls.filter(({ command }) => command === "start_audio_import")
+      .map(({ args }) => (args as { url: string }).url),
+    async queue(url: string) {
+      fireEvent.click(importButton());
+      fireEvent.change(urlInput(), { target: { value: url } });
+      await act(async () => { fireEvent.click(within(dialog()).getByRole("button", { name: "Importar" })); });
+      fireEvent.click(screen.getByRole("button", { name: "Seguir en segundo plano" }));
+    },
+    async end(index: number, outcome: QueuedOutcome) {
+      await act(async () => finish[index](outcome));
+    },
+    async wait(milliseconds: number) {
+      await act(async () => { vi.advanceTimersByTime(milliseconds); });
+    },
+  };
+}
+
+async function withFakeTimers(random: number, body: (setRandom: (value: number) => void) => Promise<void>) {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  const spy = vi.spyOn(Math, "random").mockReturnValue(random);
+  try {
+    await body((value) => spy.mockReturnValue(value));
+  } finally {
+    spy.mockRestore();
+    vi.useRealTimers();
+  }
+}
+
+test("espera de 5 a 10 segundos al azar antes de cada importación en espera", () => withFakeTimers(0, async (setRandom) => {
+  const imports = queuedImports();
+  for (const url of links) await imports.queue(url);
+  // The first one starts without a pause.
+  expect(imports.started()).toEqual([links[0]]);
+  await imports.end(0, { status: "completed", filename: "a.mp3" });
+  expect(screen.getByText("Esperando para la próxima descarga… · 1 en espera")).toBeVisible();
+  await imports.wait(4999);
+  expect(imports.started()).toEqual([links[0]]);
+  await imports.wait(1);
+  expect(imports.started()).toEqual(links.slice(0, 2));
+  setRandom(0.999);
+  await imports.end(1, { status: "completed", filename: "b.mp3" });
+  await imports.wait(9994);
+  expect(imports.started()).toEqual(links.slice(0, 2));
+  await imports.wait(1);
+  expect(imports.started()).toEqual(links);
+}));
+
+test("cancelar durante la pausa saltea esa importación y sigue con la próxima", () => withFakeTimers(0.5, async () => {
+  const imports = queuedImports();
+  for (const url of links) await imports.queue(url);
+  await imports.end(0, { status: "completed", filename: "a.mp3" });
+  fireEvent.click(screen.getByRole("button", { name: "Ver descarga" }));
+  expect(within(dialog()).getByText("Esperando para la próxima descarga…")).toBeVisible();
+  fireEvent.click(within(dialog()).getByRole("button", { name: "Cancelar descarga" }));
+  await act(async () => {
+    fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Cancelar importación" }));
+  });
+  expect(screen.getByText("Importación cancelada.")).toBeVisible();
+  // The skipped link never reached the backend, and the next one waits its own pause.
+  await imports.wait(7499);
+  expect(imports.started()).toEqual([links[0]]);
+  await imports.wait(1);
+  expect(imports.started()).toEqual([links[0], links[2]]);
+}));
+
+test("el bloqueo de YouTube frena la fila, conserva los enlaces y ofrece reanudar", () => withFakeTimers(0, async () => {
+  const imports = queuedImports();
+  for (const url of links) await imports.queue(url);
+  await imports.end(0, { status: "blocked", message: blocked });
+  expect(screen.getByRole("alert")).toHaveTextContent(blocked);
+  expect(screen.queryByRole("button", { name: "Reintentar" })).not.toBeInTheDocument();
+  expect(screen.getByText("Descargas detenidas · 3 en espera")).toBeVisible();
+  await imports.wait(60 * 60_000);
+  expect(imports.started()).toEqual([links[0]]);
+  // Resuming starts again with the blocked link, without a pause.
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Reanudar" })); });
+  expect(imports.started()).toEqual([links[0], links[0]]);
+  expect(screen.queryByText(/Descargas detenidas/)).not.toBeInTheDocument();
+  await imports.end(1, { status: "completed", filename: "a.mp3" });
+  await imports.wait(5000);
+  expect(imports.started()).toEqual([links[0], links[0], links[1]]);
+}));
+
+test("se pueden descartar los enlaces detenidos, o reanudarlos al importar otro", () => withFakeTimers(0, async () => {
+  const imports = queuedImports();
+  await imports.queue(links[0]);
+  await imports.queue(links[1]);
+  await imports.end(0, { status: "blocked", message: blocked });
+  fireEvent.click(screen.getByRole("button", { name: "Descartar" }));
+  expect(screen.queryByText(/Descargas detenidas/)).not.toBeInTheDocument();
+  await imports.wait(60 * 60_000);
+  expect(imports.started()).toEqual([links[0]]);
+
+  // Blocked again: importing another link resumes the stopped ones first.
+  await imports.queue(links[1]);
+  await imports.end(1, { status: "blocked", message: blocked });
+  expect(screen.getByText("Descargas detenidas · 1 en espera")).toBeVisible();
+  await imports.queue(links[2]);
+  expect(imports.started()).toEqual([links[0], links[1], links[1]]);
+  await imports.end(2, { status: "completed", filename: "b.mp3" });
+  await imports.wait(5000);
+  expect(imports.started()).toEqual([links[0], links[1], links[1], links[2]]);
+}));

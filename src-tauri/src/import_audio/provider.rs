@@ -9,7 +9,6 @@ use super::{
 };
 
 const METADATA_LIMIT: u64 = 2 * MIB;
-pub(super) const BLOCKED: &str = "YouTube bloqueó por un tiempo las descargas desde esta conexión. Probá de nuevo en unas horas.";
 const MAX_TEXT: usize = 400;
 /// Assumed for audio of unknown size: 512 kb/s, several times the bit rate of
 /// the formats that Sonidos requests, so the estimate does not fall short.
@@ -198,13 +197,22 @@ impl Video {
     }
 }
 
+/// YouTube limits the requests of this connection for some hours, so the
+/// imports that are waiting stop instead of asking again.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "YouTube bloqueó por un tiempo las descargas desde esta conexión. Probá de nuevo en unas horas."
+)]
+pub(super) struct Blocked;
+
 /// Explains from the error output of yt-dlp why the video was not read.
-/// Importing again would not help a blocked connection for some hours.
-fn metadata_failure(errors: &str) -> &'static str {
+fn metadata_failure(errors: &str) -> anyhow::Error {
     if errors.contains("confirm you") && errors.contains("not a bot") {
-        BLOCKED
+        Blocked.into()
     } else {
-        "YouTube no ofreció audio descargable para ese enlace. Puede estar restringido, no disponible o requerir inicio de sesión."
+        anyhow::anyhow!(
+            "YouTube no ofreció audio descargable para ese enlace. Puede estar restringido, no disponible o requerir inicio de sesión."
+        )
     }
 }
 
@@ -218,12 +226,16 @@ mod tests {
 
     #[test]
     fn says_when_youtube_blocks_the_connection() {
+        let blocked = metadata_failure(BOT_CHECK);
+        assert!(blocked.is::<Blocked>());
         assert_eq!(
-            metadata_failure(BOT_CHECK),
+            blocked.to_string(),
             "YouTube bloqueó por un tiempo las descargas desde esta conexión. Probá de nuevo en unas horas."
         );
         for other in ["ERROR: [youtube] UXqq0ZvbOnk: Video unavailable", ""] {
-            assert!(metadata_failure(other).starts_with("YouTube no ofreció audio"));
+            let error = metadata_failure(other);
+            assert!(!error.is::<Blocked>());
+            assert!(error.to_string().starts_with("YouTube no ofreció audio"));
         }
     }
 
@@ -246,7 +258,7 @@ mod tests {
             metadata_failure,
         )
         .unwrap_err();
-        assert_eq!(error.to_string(), BLOCKED);
+        assert!(error.is::<Blocked>(), "{error}");
     }
 
     #[test]

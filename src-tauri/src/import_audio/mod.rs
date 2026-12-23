@@ -191,8 +191,26 @@ impl<'a> TransferReport<'a> {
     rename_all_fields = "camelCase"
 )]
 pub(crate) enum Outcome {
-    Completed { filename: String },
+    Completed {
+        filename: String,
+    },
     Cancelled,
+    /// YouTube blocked the connection: the imports that wait should stop.
+    Blocked {
+        message: String,
+    },
+}
+
+/// What the interface receives when an import ends.
+fn finish(result: Result<Outcome>, cancelled: bool, stage: Stage) -> Result<Outcome, String> {
+    match result {
+        Ok(outcome) => Ok(outcome),
+        Err(_) if cancelled => Ok(Outcome::Cancelled),
+        Err(error) if error.is::<provider::Blocked>() => Ok(Outcome::Blocked {
+            message: error.to_string(),
+        }),
+        Err(error) => Err(format!("{} {error}", stage.failure())),
+    }
 }
 
 #[tauri::command]
@@ -231,11 +249,12 @@ pub(crate) async fn start_audio_import(
             // UI updates are best-effort and never hold up the download worker.
             let _ = updates.try_send(progress);
         };
-        match run(&app, &operation, &url, &root, &category, &report) {
-            Ok(outcome) => Ok(outcome),
-            Err(_) if operation.cancelled.load(Ordering::Acquire) => Ok(Outcome::Cancelled),
-            Err(error) => Err(format!("{} {error}", current_stage.get().failure())),
-        }
+        let result = run(&app, &operation, &url, &root, &category, &report);
+        finish(
+            result,
+            operation.cancelled.load(Ordering::Acquire),
+            current_stage.get(),
+        )
     })
     .await
     .map_err(|_| "La importación se interrumpió inesperadamente.".to_owned())?
@@ -785,7 +804,7 @@ fn verify(
         work,
         Duration::from_secs(15),
         64 * 1024,
-        |_| invalid,
+        |_| anyhow::anyhow!(invalid),
     )?;
     let data: serde_json::Value =
         serde_json::from_slice(&json).map_err(|_| anyhow::anyhow!(invalid))?;
@@ -985,12 +1004,39 @@ mod tests {
             },
             || {
                 renewed += 1;
-                anyhow::bail!(provider::BLOCKED)
+                Err(provider::Blocked.into())
             },
         )
         .unwrap_err();
-        assert_eq!(error.to_string(), provider::BLOCKED);
+        assert!(error.is::<provider::Blocked>());
         assert_eq!((downloads, renewed), (1, 1));
+    }
+
+    #[test]
+    fn a_blocked_connection_ends_as_its_own_outcome_so_the_queue_stops() {
+        let blocked = finish(Err(provider::Blocked.into()), false, Stage::Information).unwrap();
+        assert_eq!(
+            serde_json::to_value(blocked).unwrap(),
+            serde_json::json!({
+                "status": "blocked",
+                "message": "YouTube bloqueó por un tiempo las descargas desde esta conexión. Probá de nuevo en unas horas."
+            })
+        );
+        // Other errors keep the stage that failed.
+        let failed = finish(
+            Err(anyhow::anyhow!("Sin audio.")),
+            false,
+            Stage::Information,
+        );
+        assert_eq!(
+            failed.err().unwrap(),
+            "Falló la consulta de información del enlace. Sin audio."
+        );
+        let cancelled = finish(Err(provider::Blocked.into()), true, Stage::Connecting).unwrap();
+        assert_eq!(
+            serde_json::to_value(cancelled).unwrap(),
+            serde_json::json!({ "status": "cancelled" })
+        );
     }
 
     #[test]
@@ -1394,7 +1440,7 @@ mod tests {
             &work,
             Duration::from_secs(10),
             1024,
-            |_| "yt-dlp version check failed",
+            |_| anyhow::anyhow!("yt-dlp version check failed"),
         )
         .unwrap();
         assert_eq!(std::str::from_utf8(&version).unwrap().trim(), "2026.12.12");
@@ -1487,7 +1533,7 @@ mod tests {
                 &work,
                 Duration::from_secs(30),
                 1024,
-                |_| "El CDN no respondió a la solicitud de cabeceras.",
+                |_| anyhow::anyhow!("El CDN no respondió a la solicitud de cabeceras."),
             )
             .unwrap();
             let headers = String::from_utf8(result).unwrap();
