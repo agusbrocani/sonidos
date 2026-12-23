@@ -17,7 +17,9 @@ export function importUrlError(input: string): string | undefined {
   if (!youtubeHosts.has(url.hostname)) return "Solo se admiten enlaces de YouTube.";
   const ids = url.hostname === "youtu.be" ? [url.pathname.slice(1)]
     : url.pathname === "/watch" ? url.searchParams.getAll("v")
-    : url.pathname.startsWith("/shorts/") ? [url.pathname.slice(8)] : [];
+    : url.pathname.startsWith("/shorts/") ? [url.pathname.slice(8)]
+    // A stream that already ended is shared as /live/ID.
+    : url.pathname.startsWith("/live/") ? [url.pathname.slice(6)] : [];
   return ids.length === 1 && /^[a-zA-Z0-9_-]{11}$/.test(ids[0])
     ? undefined : "Pegá el enlace de un video, Short o canción individual de YouTube.";
 }

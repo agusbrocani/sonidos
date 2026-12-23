@@ -83,8 +83,10 @@ pub(super) fn parse_youtube_id(input: &str) -> Result<String> {
         );
         id.into_owned()
     } else {
+        // A stream that already ended is shared as /live/ID.
         raw_path
             .strip_prefix("/shorts/")
+            .or_else(|| raw_path.strip_prefix("/live/"))
             .context("Pegá el enlace de un video, Short o canción individual de YouTube.")?
             .to_owned()
     };
@@ -379,6 +381,7 @@ mod tests {
             "https://m.youtube.com:443/watch?v=c8zq4kAn_O0",
             "https://music.youtube.com/watch?v=c8zq4kAn_O0&si=test",
             "https://www.youtube.com/shorts/c8zq4kAn_O0",
+            "https://www.youtube.com/live/c8zq4kAn_O0?si=test",
             "https://youtu.be/c8zq4kAn_O0?t=1",
         ] {
             assert_eq!(parse_youtube_id(url).unwrap(), id);
@@ -413,7 +416,8 @@ mod tests {
             "file:///C:/c8zq4kAn_O0",
             "https://www.youtube.com/playlist?list=PL001",
             "https://www.youtube.com/@name",
-            "https://www.youtube.com/live/c8zq4kAn_O0",
+            "https://www.youtube.com/live/",
+            "https://www.youtube.com/live/c8zq4kAn_O0/extra",
             "https://www.youtube.com/x/../watch?v=c8zq4kAn_O0",
             "https://www.youtube.com\\watch?v=c8zq4kAn_O0",
             "https://www.youtube.com/watch?v=c8zq4kAn_O0&v=c8zq4kAn_O0",

@@ -8,6 +8,7 @@ test("acepta videos individuales junto con parámetros que solo identifican la l
     "https://m.youtube.com/watch?v=c8zq4kAn_O0",
     "https://music.youtube.com/watch?v=c8zq4kAn_O0",
     "https://www.youtube.com/shorts/eel1OyIfxHM",
+    "https://www.youtube.com/live/c8zq4kAn_O0?si=test",
     "https://youtu.be/c8zq4kAn_O0",
   ];
   for (const link of links) expect(importUrlError(link), link).toBeUndefined();
@@ -17,7 +18,8 @@ test("rechaza colecciones, suplantación de proveedor y enlaces ambiguos", () =>
   const links = [
     "https://www.youtube.com/playlist?list=RDc8zq4kAn_O0",
     "https://www.youtube.com/@channel",
-    "https://www.youtube.com/live/c8zq4kAn_O0",
+    "https://www.youtube.com/live/",
+    "https://www.youtube.com/live/c8zq4kAn_O0/extra",
     "https://example.org/watch?v=c8zq4kAn_O0",
     "https://www.youtube.com/watch?v=c8zq4kAn_O0&v=12345678901",
     "https://www.youtube.com/watch?v=--exec%3Ddir",

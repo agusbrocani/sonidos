@@ -21,7 +21,6 @@ struct Video {
     duration: Option<f64>,
     live_status: Option<String>,
     is_live: Option<bool>,
-    was_live: Option<bool>,
     availability: Option<String>,
     has_drm: Option<bool>,
     url: Option<String>,
@@ -85,7 +84,7 @@ pub(super) fn youtube(
         "--format",
         "bestaudio[protocol=https][ext=m4a][acodec^=mp4a]/bestaudio[protocol=https][ext=webm][acodec=opus]",
         "--print",
-        "%(.{id,title,duration,live_status,is_live,was_live,availability,has_drm,url,ext,filesize})j",
+        "%(.{id,title,duration,live_status,is_live,availability,has_drm,url,ext,filesize})j",
         "--",
         &youtube_url(id),
     ]);
@@ -117,13 +116,23 @@ pub(super) fn declared_length(url: &str) -> Option<u64> {
 }
 
 impl Video {
-    fn live(&self) -> bool {
-        self.is_live == Some(true)
-            || self.was_live == Some(true)
-            || matches!(
-                self.live_status.as_deref(),
-                Some("is_live" | "is_upcoming" | "was_live" | "post_live")
-            )
+    /// Rejects a stream that cannot be downloaded yet, saying why. A stream
+    /// that already ended (`was_live`) downloads like any other video.
+    fn check_live(&self) -> Result<()> {
+        let status = self.live_status.as_deref();
+        ensure!(
+            self.is_live != Some(true) && status != Some("is_live"),
+            "El video es una transmisión que todavía está en vivo. Podés importarlo cuando termine."
+        );
+        ensure!(
+            status != Some("is_upcoming"),
+            "El video es una transmisión programada que todavía no empezó."
+        );
+        ensure!(
+            status != Some("post_live"),
+            "La transmisión terminó, pero YouTube todavía la está procesando. Probá de nuevo más tarde."
+        );
+        Ok(())
     }
 
     fn into_media(self, expected: &str) -> Result<Media> {
@@ -131,10 +140,7 @@ impl Video {
             self.id == expected && youtube_id(&self.id),
             "YouTube devolvió un video distinto al solicitado."
         );
-        ensure!(
-            !self.live(),
-            "No se admiten transmisiones en vivo ni sus retransmisiones."
-        );
+        self.check_live()?;
         ensure!(
             matches!(self.availability.as_deref(), Some("public" | "unlisted"))
                 && self.has_drm != Some(true),
@@ -195,6 +201,38 @@ mod tests {
         }
         let video: Video = serde_json::from_value(fixture).unwrap();
         assert!(video.into_media("AbCdEf01234").is_ok());
+    }
+
+    #[test]
+    fn accepts_a_live_stream_that_already_ended() {
+        let video: Video = serde_json::from_value(serde_json::json!({
+            "id": "AbCdEf01234", "title": "Directo", "duration": 5400,
+            "live_status": "was_live", "is_live": false, "was_live": true,
+            "availability": "public", "ext": "m4a",
+            "url": "https://rr1---sn-test.googlevideo.com/videoplayback"
+        }))
+        .unwrap();
+        assert_eq!(video.into_media("AbCdEf01234").unwrap().duration, 5400.0);
+    }
+
+    #[test]
+    fn rejects_live_scheduled_and_processing_streams_saying_which() {
+        for (status, is_live, message) in [
+            (Some("is_live"), Some(true), "está en vivo"),
+            (None, Some(true), "está en vivo"),
+            (Some("is_upcoming"), Some(false), "todavía no empezó"),
+            (Some("post_live"), Some(false), "todavía la está procesando"),
+        ] {
+            let video: Video = serde_json::from_value(serde_json::json!({
+                "id": "AbCdEf01234", "title": "Directo", "duration": null,
+                "live_status": status, "is_live": is_live,
+                "availability": "public", "ext": "m4a",
+                "url": "https://rr1---sn-test.googlevideo.com/videoplayback"
+            }))
+            .unwrap();
+            let error = video.into_media("AbCdEf01234").err().unwrap().to_string();
+            assert!(error.contains(message), "{status:?}: {error}");
+        }
     }
 
     #[test]
