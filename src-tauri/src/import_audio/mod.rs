@@ -785,7 +785,7 @@ fn verify(
         work,
         Duration::from_secs(15),
         64 * 1024,
-        invalid,
+        |_| invalid,
     )?;
     let data: serde_json::Value =
         serde_json::from_slice(&json).map_err(|_| anyhow::anyhow!(invalid))?;
@@ -968,6 +968,29 @@ mod tests {
         .unwrap_err();
         assert!(error.to_string().contains("404"));
         assert_eq!(renewed, 0);
+    }
+
+    #[test]
+    fn a_blocked_connection_is_reported_without_asking_again() {
+        let mut downloads = 0;
+        let mut renewed = 0;
+        let mut current = media("primera", None);
+        let error = download_media(
+            &mut current,
+            &|_| Ok(()),
+            &|| NOW,
+            |_| {
+                downloads += 1;
+                Err(tools::FirstRangeDenied(403).into())
+            },
+            || {
+                renewed += 1;
+                anyhow::bail!(provider::BLOCKED)
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), provider::BLOCKED);
+        assert_eq!((downloads, renewed), (1, 1));
     }
 
     #[test]
@@ -1371,7 +1394,7 @@ mod tests {
             &work,
             Duration::from_secs(10),
             1024,
-            "yt-dlp version check failed",
+            |_| "yt-dlp version check failed",
         )
         .unwrap();
         assert_eq!(std::str::from_utf8(&version).unwrap().trim(), "2026.12.12");
@@ -1464,7 +1487,7 @@ mod tests {
                 &work,
                 Duration::from_secs(30),
                 1024,
-                "El CDN no respondió a la solicitud de cabeceras.",
+                |_| "El CDN no respondió a la solicitud de cabeceras.",
             )
             .unwrap();
             let headers = String::from_utf8(result).unwrap();

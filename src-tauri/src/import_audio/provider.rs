@@ -9,6 +9,7 @@ use super::{
 };
 
 const METADATA_LIMIT: u64 = 2 * MIB;
+pub(super) const BLOCKED: &str = "YouTube bloqueó por un tiempo las descargas desde esta conexión. Probá de nuevo en unas horas.";
 const MAX_TEXT: usize = 400;
 /// Assumed for audio of unknown size: 512 kb/s, several times the bit rate of
 /// the formats that Sonidos requests, so the estimate does not fall short.
@@ -116,7 +117,7 @@ pub(super) fn youtube(
         work,
         Duration::from_secs(45),
         METADATA_LIMIT,
-        "YouTube no ofreció audio descargable para ese enlace. Puede estar restringido, no disponible o requerir inicio de sesión.",
+        metadata_failure,
     )?;
     let video: Video = serde_json::from_slice(&output)
         .map_err(|_| anyhow::anyhow!("YouTube no devolvió información de un video individual."))?;
@@ -197,9 +198,56 @@ impl Video {
     }
 }
 
+/// Explains from the error output of yt-dlp why the video was not read.
+/// Importing again would not help a blocked connection for some hours.
+fn metadata_failure(errors: &str) -> &'static str {
+    if errors.contains("confirm you") && errors.contains("not a bot") {
+        BLOCKED
+    } else {
+        "YouTube no ofreció audio descargable para ese enlace. Puede estar restringido, no disponible o requerir inicio de sesión."
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::import_audio::process::system_tool;
+
+    /// What yt-dlp prints when YouTube limits the requests of a connection.
+    const BOT_CHECK: &str = "ERROR: [youtube] UXqq0ZvbOnk: Sign in to confirm you’re not a bot. This helps protect our community. Use --cookies-from-browser or --cookies for the authentication.";
+
+    #[test]
+    fn says_when_youtube_blocks_the_connection() {
+        assert_eq!(
+            metadata_failure(BOT_CHECK),
+            "YouTube bloqueó por un tiempo las descargas desde esta conexión. Probá de nuevo en unas horas."
+        );
+        for other in ["ERROR: [youtube] UXqq0ZvbOnk: Video unavailable", ""] {
+            assert!(metadata_failure(other).starts_with("YouTube no ofreció audio"));
+        }
+    }
+
+    #[test]
+    fn reads_the_block_from_the_error_output_of_yt_dlp() {
+        // A tool that answers like yt-dlp: the error, only in its error output.
+        let work = tempfile::tempdir().unwrap();
+        let cmd = system_tool("cmd.exe").unwrap();
+        // One argument, because cmd reads its own command line: the closing
+        // quote that Sonidos adds falls on the final rem.
+        let answer = format!("/D /C 1>&2 echo {BOT_CHECK} & exit 1 & rem");
+        let args = arguments(&[&answer]);
+        let error = capture(
+            &Operation::without_time_limit(),
+            &cmd,
+            &args,
+            work.path(),
+            Duration::from_secs(15),
+            METADATA_LIMIT,
+            metadata_failure,
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), BLOCKED);
+    }
 
     #[test]
     fn rejects_live_drm_and_unknown_media_before_downloading() {

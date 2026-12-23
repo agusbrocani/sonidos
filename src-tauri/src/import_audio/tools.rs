@@ -529,6 +529,7 @@ fn transfer(
             &args,
             work,
             Some(response.as_file()),
+            None,
             timeout,
             || {
                 let size = file_size(output, maximum)?;
@@ -631,6 +632,8 @@ pub(super) fn arguments(values: &[&str]) -> Vec<OsString> {
     values.iter().map(OsString::from).collect()
 }
 
+/// Runs a tool and returns its output. If the tool fails, `failure` explains
+/// why from the start of its error output.
 pub(super) fn capture(
     operation: &Operation,
     executable: &Path,
@@ -638,23 +641,35 @@ pub(super) fn capture(
     work: &Path,
     timeout: Duration,
     maximum: u64,
-    failure: &'static str,
+    failure: impl FnOnce(&str) -> &'static str,
 ) -> Result<Vec<u8>> {
+    const ERRORS_READ: u64 = 64 * 1024;
     let output = tempfile::Builder::new()
         .prefix("capture-")
         .tempfile_in(work)?;
-    let ok = operation.run(
+    let errors = tempfile::Builder::new()
+        .prefix("capture-")
+        .tempfile_in(work)?;
+    let status = operation.run_status(
         executable,
         args,
         work,
         Some(output.as_file()),
+        Some(errors.as_file()),
         timeout,
         || {
             file_size(output.path(), maximum)?;
+            file_size(errors.path(), maximum)?;
             Ok(())
         },
     )?;
-    ensure!(ok, "{failure}");
+    if status != 0 {
+        let mut start = Vec::new();
+        File::open(errors.path())?
+            .take(ERRORS_READ)
+            .read_to_end(&mut start)?;
+        anyhow::bail!("{}", failure(&String::from_utf8_lossy(&start)));
+    }
     read_limited(output.path(), maximum)
 }
 

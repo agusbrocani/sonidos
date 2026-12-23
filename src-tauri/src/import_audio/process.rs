@@ -94,16 +94,18 @@ impl Operation {
         timeout: Duration,
         check_output: impl FnMut() -> Result<()>,
     ) -> Result<bool> {
-        self.run_status(executable, args, work, stdout, timeout, check_output)
+        self.run_status(executable, args, work, stdout, None, timeout, check_output)
             .map(|code| code == 0)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn run_status(
         &self,
         executable: &Path,
         args: &[OsString],
         work: &Path,
         stdout: Option<&File>,
+        stderr: Option<&File>,
         timeout: Duration,
         mut check_output: impl FnMut() -> Result<()>,
     ) -> Result<u32> {
@@ -111,7 +113,7 @@ impl Operation {
         let deadline = Instant::now()
             .checked_add(timeout)
             .map_or(self.deadline, |limit| limit.min(self.deadline));
-        let mut child = Child::spawn(executable, args, work, stdout)
+        let mut child = Child::spawn(executable, args, work, stdout, stderr)
             .context("No se pudo iniciar una herramienta de importación")?;
         loop {
             self.check()?;
@@ -307,10 +309,11 @@ impl Child {
         args: &[OsString],
         work: &Path,
         stdout: Option<&File>,
+        stderr: Option<&File>,
     ) -> Result<Self> {
         if let Some(kind) = sandbox::for_tool(executable) {
             match Sandbox::prepare(kind, work).and_then(|sandbox| {
-                Self::spawn_once(executable, args, work, stdout, Some(&sandbox))
+                Self::spawn_once(executable, args, work, stdout, stderr, Some(&sandbox))
             }) {
                 Ok(child) => return Ok(child),
                 #[cfg(test)]
@@ -323,7 +326,7 @@ impl Child {
                 ),
             }
         }
-        Self::spawn_once(executable, args, work, stdout, None)
+        Self::spawn_once(executable, args, work, stdout, stderr, None)
     }
 
     fn spawn_once(
@@ -331,12 +334,13 @@ impl Child {
         args: &[OsString],
         work: &Path,
         stdout: Option<&File>,
+        stderr: Option<&File>,
         sandbox: Option<&Sandbox>,
     ) -> Result<Self> {
         let null_file = OpenOptions::new().read(true).write(true).open(r"\\.\NUL")?;
         let input = inheritable(&null_file)?;
         let output = inheritable(stdout.unwrap_or(&null_file))?;
-        let error = inheritable(&null_file)?;
+        let error = inheritable(stderr.unwrap_or(&null_file))?;
         // The unnamed and non-inheritable job is assigned by Windows at process creation.
         let job = unsafe {
             let handle = CreateJobObjectW(null(), null());
@@ -639,7 +643,7 @@ mod tests {
         let sandbox = Sandbox::prepare(kind, &work).unwrap();
         let log = File::create(work.join("fixture.log")).unwrap();
         let mut child =
-            Child::spawn_once(&executable, &args, &work, Some(&log), Some(&sandbox)).unwrap();
+            Child::spawn_once(&executable, &args, &work, Some(&log), None, Some(&sandbox)).unwrap();
         assert_eq!(
             child.wait(10_000).unwrap(),
             Some(0),

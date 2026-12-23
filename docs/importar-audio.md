@@ -46,7 +46,7 @@ El dueño puede generar su par localmente con `minisign -G`, incorporar a Sonido
 - La protección antimalware depende de la configuración local de Windows. La validación multimedia se ejecuta en el equipo. Los mensajes del importador muestran el estado y el error de fase, sin incluir respuestas de las herramientas ni URLs firmadas.
 - La versión fijada de FFmpeg tiene avisos publicados para componentes fuera del flujo de conversión, como el filtro `drawgraph`. Los demultiplexores y decodificadores habilitados siguen procesando datos externos. Revisá los avisos al actualizar y mantené acotados los formatos de entrada. [CVE-2026-151019](https://nvd.nist.gov/vuln/detail/CVE-2026-151019)
 
-Un enlace bien formado puede quedar sin un formato directo disponible, por ejemplo por restricciones de YouTube, fallas de red o cambios en el servicio. El módulo deja deshabilitados los componentes remotos, los runtimes externos de JavaScript y el uso de cookies o cuentas. El audio se convierte localmente.
+Un enlace bien formado puede quedar sin un formato directo disponible, por ejemplo por restricciones de YouTube, fallas de red o cambios en el servicio. Si YouTube pide confirmar que no sos un bot, bloqueó por un tiempo las consultas desde esa conexión. Sonidos lo reconoce al leer el comienzo de la salida de errores de yt-dlp, avisa «YouTube bloqueó por un tiempo las descargas desde esta conexión. Probá de nuevo en unas horas.» y no reintenta solo ni pide otra dirección. El módulo deja deshabilitados los componentes remotos, los runtimes externos de JavaScript y el uso de cookies o cuentas. El audio se convierte localmente.
 
 ## Verificaciones
 
