@@ -1,7 +1,7 @@
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { Channel } from "@tauri-apps/api/core";
-import { expect, test } from "vitest";
+import { expect, test, vi } from "vitest";
 import type { ImportProgress } from "../src/api/tauri";
 import { ImportAudio } from "../src/components/ImportAudio";
 import { transferDetail } from "../src/importProgress";
@@ -94,7 +94,89 @@ test("conserva el mensaje de etapa y ofrece reintentar si la transferencia falla
   await act(async () => pending.reject("No se pudo iniciar la descarga del audio. El servidor rechazó el acceso al archivo (HTTP 403)."));
   expect(screen.getByRole("alert")).toHaveTextContent(/iniciar la descarga.*HTTP 403/);
   await user.click(screen.getByRole("button", { name: "Reintentar" }));
+  // The retry imports again in the background, without opening the form.
+  expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  const imports = pending.calls.filter(({ command }) => command === "start_audio_import");
+  expect(imports).toHaveLength(2);
+  expect({ ...imports[1].args, progress: undefined }).toEqual({ ...imports[0].args, progress: undefined });
+});
+
+test("el aviso de error queda hasta que lo cerrás y el de éxito se cierra solo", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  try {
+    const { pending, user } = await start();
+    await act(async () => pending.reject("Falló la descarga del audio. El servidor rechazó el acceso al archivo (HTTP 403)."));
+    await act(async () => { vi.advanceTimersByTime(10 * 60_000); });
+    expect(screen.getByRole("alert")).toHaveTextContent("HTTP 403");
+    await user.click(screen.getByRole("button", { name: "Cerrar aviso" }));
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+    await user.click(importButton());
+    fireEvent.change(urlInput(), { target: { value: link } });
+    mockBackend({ start_audio_import: () => ({ status: "completed", filename: "Tema.mp3" }) });
+    await user.click(within(dialog()).getByRole("button", { name: "Importar" }));
+    expect(await screen.findByText(/Descarga completada/)).toBeVisible();
+    await act(async () => { vi.advanceTimersByTime(6000); });
+    expect(screen.queryByText(/Descarga completada/)).not.toBeInTheDocument();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("reintenta en segundo plano con el mismo enlace y la misma carpeta", async () => {
+  let attempts = 0;
+  const calls = mockBackend({
+    start_audio_import: () => {
+      attempts += 1;
+      return attempts === 1 ? Promise.reject("Falló la descarga del audio. El servidor rechazó el acceso al archivo (HTTP 403).")
+        : { status: "completed", filename: "Tema.mp3" };
+    },
+  });
+  const user = userEvent.setup();
+  render(<ImportAudio library={library({ categories: [category("Voces")] })} selected="" trashOpen={false} />);
+  await user.click(importButton());
+  fireEvent.change(urlInput(), { target: { value: link } });
+  fireEvent.change(screen.getByLabelText("Carpeta de destino"), { target: { value: "Voces" } });
+  await user.click(within(dialog()).getByRole("button", { name: "Importar" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("HTTP 403");
+  await user.click(screen.getByRole("button", { name: "Reintentar" }));
+  expect(await screen.findByText(/Descarga completada/)).toBeVisible();
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  const imports = calls.filter(({ command }) => command === "start_audio_import");
+  expect(imports.map(({ args }) => ({ ...args, progress: undefined }))).toEqual([
+    { url: link, root, category: "Voces", progress: undefined },
+    { url: link, root, category: "Voces", progress: undefined },
+  ]);
+});
+
+test("Reintentar abre el formulario si la carpeta ya no existe o cambió la biblioteca", async () => {
+  const calls = mockBackend({ start_audio_import: () => Promise.reject("Falló la descarga del audio.") });
+  const user = userEvent.setup();
+  const view = render(<ImportAudio library={library({ categories: [category("Voces")] })} selected="Voces" trashOpen={false} />);
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    await user.click(importButton());
+    fireEvent.change(urlInput(), { target: { value: link } });
+    await user.click(within(dialog()).getByRole("button", { name: "Importar" }));
+  }
+  await vi.waitFor(() => expect(screen.getAllByRole("alert")).toHaveLength(2));
+  const started = () => calls.filter(({ command }) => command === "start_audio_import").length;
+  expect(started()).toBe(2);
+
+  // The folder was removed from the library.
+  view.rerender(<ImportAudio library={library({ categories: [] })} selected="" trashOpen={false} />);
+  await user.click(screen.getAllByRole("button", { name: "Reintentar" })[0]);
   expect(urlInput()).toHaveValue(link);
+  expect(screen.getByLabelText("Carpeta de destino")).toHaveValue("Voces");
+  expect(screen.getByText("La carpeta elegida ya no está disponible.")).toBeVisible();
+  await user.click(within(dialog()).getByRole("button", { name: "Cancelar" }));
+
+  // The library is another folder now: the form proposes the current category.
+  view.rerender(<ImportAudio library={library({ root: "D:\\Otra", categories: [category("Voces")] })} selected="" trashOpen={false} />);
+  await user.click(screen.getByRole("button", { name: "Reintentar" }));
+  expect(urlInput()).toHaveValue(link);
+  expect(screen.getByLabelText("Carpeta de destino")).toHaveValue("");
+  expect(started()).toBe(2);
 });
 
 test("muestra el porcentaje, los megabytes y la velocidad de la descarga", async () => {

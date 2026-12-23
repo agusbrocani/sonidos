@@ -32,6 +32,7 @@ interface ImportForm {
   url: string;
   category: string;
   request?: ImportRequest;
+  refreshTools?: boolean;
 }
 
 type Notice = { kind: "success" | "cancelled"; message: string }
@@ -48,14 +49,16 @@ function ImportNotice({ notice, paused, dismiss, retry }: {
   const remaining = useRef(noticeDuration);
   const retryRequest = notice.kind === "error" ? notice.request : undefined;
   useEffect(() => {
-    if (paused || hovered || focused) return;
+    // An error stays until it is closed or retried, so it is not missed while
+    // the import runs in the background.
+    if (notice.kind === "error" || paused || hovered || focused) return;
     const startedAt = performance.now();
     const timer = window.setTimeout(dismiss, remaining.current);
     return () => {
       window.clearTimeout(timer);
       remaining.current = Math.max(0, remaining.current - (performance.now() - startedAt));
     };
-  }, [dismiss, focused, hovered, paused]);
+  }, [dismiss, focused, hovered, notice.kind, paused]);
 
   return (
     <div className={`import-notice import-notice-${notice.kind}`}
@@ -152,14 +155,30 @@ export function ImportAudio({ library, selected, trashOpen, toolUpdatesAvailable
     setProgress(undefined);
   }
 
-  function submit(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    if (!form || locked || validation || !library.root || categoryMissing) return;
-    const request = { url: form.url.trim(), root: library.root, category };
-    setForm({ ...form, url: request.url, request });
+  function enqueue(request: ImportRequest) {
     queue.current.push(request);
     setWaiting(queue.current.length);
     if (!running.current) void downloadQueue();
+  }
+
+  function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!form || locked || validation || !library.root || categoryMissing) return;
+    const request = { url: form.url.trim(), root: library.root, category, refreshTools: form.refreshTools };
+    setForm({ ...form, url: request.url, request });
+    enqueue(request);
+  }
+
+  /** Imports the same link into the same folder again, in the background. If
+   * the library changed or the folder is gone, the form lets the user choose. */
+  function retry(request: ImportRequest, refreshTools?: boolean) {
+    const sameLibrary = Boolean(library.root) && request.root === library.root;
+    const folderExists = !request.category || library.categories.some((item) => item.relativePath === request.category);
+    if (sameLibrary && folderExists) {
+      enqueue({ url: request.url, root: request.root, category: request.category, refreshTools });
+    } else {
+      setForm({ url: request.url, category: sameLibrary ? request.category : selected, refreshTools });
+    }
   }
 
   async function cancel(request: ImportRequest) {
@@ -186,17 +205,7 @@ export function ImportAudio({ library, selected, trashOpen, toolUpdatesAvailable
       <section className="sidebar-import" aria-label="Descargas de audio">
         {notices.length > 0 && <div className="import-notice-list">
           {notices.map(({ id, notice, dismiss }) => <ImportNotice key={id} notice={notice}
-            paused={Boolean(form || confirmCancel)} dismiss={dismiss}
-            retry={(request, refreshTools) => {
-              const category = request.root === library.root ? request.category : selected;
-              if (refreshTools && library.root) {
-                queue.current.push({ url: request.url, category, root: library.root, refreshTools: true });
-                setWaiting(queue.current.length);
-                if (!running.current) void downloadQueue();
-              } else {
-                setForm({ url: request.url, category });
-              }
-            }} />)}
+            paused={Boolean(form || confirmCancel)} dismiss={dismiss} retry={retry} />)}
         </div>}
         {active && <div className="import-active">
           <span role="status">{status}{waiting > 0 && ` · ${waiting} en espera`}</span>
