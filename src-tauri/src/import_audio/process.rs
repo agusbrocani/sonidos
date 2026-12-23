@@ -72,6 +72,19 @@ impl Operation {
         Ok(())
     }
 
+    /// Waits, but ends as soon as the import is cancelled.
+    pub fn pause(&self, duration: Duration) -> Result<()> {
+        let end = Instant::now() + duration;
+        loop {
+            self.check()?;
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Ok(());
+            }
+            std::thread::sleep(left.min(Duration::from_millis(50)));
+        }
+    }
+
     pub fn run(
         &self,
         executable: &Path,
@@ -494,6 +507,26 @@ mod tests {
     use super::*;
     use std::{fs, process::Command};
     use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE};
+
+    #[test]
+    fn a_pause_ends_as_soon_as_the_import_is_cancelled() {
+        let operation = Operation::without_time_limit();
+        operation.pause(Duration::from_millis(30)).unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(50));
+                operation.cancelled.store(true, Ordering::Release);
+            });
+            let started = Instant::now();
+            let error = operation.pause(Duration::from_secs(120)).unwrap_err();
+            assert!(error.to_string().contains("cancelada"), "{error}");
+            assert!(started.elapsed() < Duration::from_secs(1));
+        });
+        // Already cancelled: it does not wait at all.
+        let started = Instant::now();
+        assert!(operation.pause(Duration::from_secs(120)).is_err());
+        assert!(started.elapsed() < Duration::from_millis(100));
+    }
 
     #[test]
     fn subprocess_fixture() {

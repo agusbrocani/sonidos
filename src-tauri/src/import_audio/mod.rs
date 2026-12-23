@@ -409,6 +409,8 @@ fn run(
         (&jobs, TOOLS_SPACE + media.download_size() + mp3),
         (&destination_path, mp3 + 8 * MIB),
     ])?;
+    // YouTube serves the audio after the ads that would play first.
+    operation.pause(media.wait_before_download(unix_now()))?;
     // Start using the temporary media URL before preparing the conversion tools.
     download_audio(operation, working, &media, report)?;
 
@@ -577,6 +579,12 @@ pub(crate) fn remove_obsolete_archives(cache: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn unix_now() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0.0, |elapsed| elapsed.as_secs_f64())
 }
 
 /// Upper size of the MP3, with a margin over the duration that `verify` accepts.
@@ -847,6 +855,7 @@ mod tests {
             input_codecs: "aac",
             size: None,
             url: String::new(),
+            available_at: None,
         };
         // 192 kb/s for three hours and ten seconds of margin, plus one MiB.
         assert_eq!(encoded_size(&media(3.0 * 60.0 * 60.0)), 259_440_000 + MIB);
@@ -938,6 +947,7 @@ mod tests {
             input_codecs: "aac",
             size: None,
             url: String::new(),
+            available_at: None,
         };
         let encoded = convert(&operation, &work, &tools, &media, |_| {}).unwrap();
         verify(&operation, &work, &tools, &encoded, &media).unwrap();
@@ -1066,6 +1076,7 @@ mod tests {
             input_codecs: "aac",
             size: None,
             url: String::new(),
+            available_at: None,
         };
         let started = Instant::now();
         let mut fractions = Vec::new();

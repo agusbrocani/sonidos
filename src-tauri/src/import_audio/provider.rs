@@ -13,6 +13,10 @@ const MAX_TEXT: usize = 400;
 /// Assumed for audio of unknown size: 512 kb/s, several times the bit rate of
 /// the formats that Sonidos requests, so the estimate does not fall short.
 const MAX_SOURCE_BYTES_PER_SECOND: f64 = 64_000.0;
+/// Margin after `available_at`, so the first request does not arrive early.
+const AVAILABILITY_MARGIN: f64 = 1.0;
+/// The longest wait for the audio. A longer announcement is not waited for.
+const MAX_AVAILABILITY_WAIT: f64 = 120.0;
 
 #[derive(Debug, Deserialize)]
 struct Video {
@@ -26,6 +30,7 @@ struct Video {
     url: Option<String>,
     ext: Option<String>,
     filesize: Option<u64>,
+    available_at: Option<f64>,
 }
 
 pub(super) struct Media {
@@ -35,6 +40,9 @@ pub(super) struct Media {
     pub input_codecs: &'static str,
     pub size: Option<u64>,
     pub url: String,
+    /// Unix time from which YouTube serves the audio, after the ads that
+    /// would play before the video. yt-dlp informs it.
+    pub available_at: Option<f64>,
 }
 
 impl Media {
@@ -44,6 +52,19 @@ impl Media {
         self.size
             .or_else(|| declared_length(&self.url))
             .unwrap_or((self.duration * MAX_SOURCE_BYTES_PER_SECOND) as u64 + MIB)
+    }
+
+    /// How long to wait before the first request, given the current Unix
+    /// time. YouTube refuses the audio until `available_at`, like the player
+    /// that shows the ads first, and yt-dlp's own downloader waits for it.
+    /// Nothing is waited when it is missing or already past.
+    pub fn wait_before_download(&self, now: f64) -> Duration {
+        match self.available_at {
+            Some(at) if at > now => {
+                Duration::from_secs_f64((at + AVAILABILITY_MARGIN - now).min(MAX_AVAILABILITY_WAIT))
+            }
+            _ => Duration::ZERO,
+        }
     }
 }
 
@@ -84,7 +105,7 @@ pub(super) fn youtube(
         "--format",
         "bestaudio[protocol=https][ext=m4a][acodec^=mp4a]/bestaudio[protocol=https][ext=webm][acodec=opus]",
         "--print",
-        "%(.{id,title,duration,live_status,is_live,availability,has_drm,url,ext,filesize})j",
+        "%(.{id,title,duration,live_status,is_live,availability,has_drm,url,ext,filesize,available_at})j",
         "--",
         &youtube_url(id),
     ]);
@@ -171,6 +192,7 @@ impl Video {
             input_codecs,
             url,
             size: self.filesize,
+            available_at: self.available_at,
         })
     }
 }
@@ -201,6 +223,62 @@ mod tests {
         }
         let video: Video = serde_json::from_value(fixture).unwrap();
         assert!(video.into_media("AbCdEf01234").is_ok());
+    }
+
+    #[test]
+    fn reads_when_youtube_makes_the_audio_available() {
+        let fixture = serde_json::json!({
+            "id": "AbCdEf01234", "title": "Demo", "duration": 100,
+            "availability": "public", "ext": "m4a",
+            "url": "https://rr1---sn-test.googlevideo.com/videoplayback"
+        });
+        let video: Video = serde_json::from_value(fixture.clone()).unwrap();
+        assert_eq!(
+            video.into_media("AbCdEf01234").ok().unwrap().available_at,
+            None
+        );
+        let mut announced = fixture;
+        announced["available_at"] = 1_797_990_015.into();
+        let video: Video = serde_json::from_value(announced).unwrap();
+        assert_eq!(
+            video.into_media("AbCdEf01234").ok().unwrap().available_at,
+            Some(1_797_990_015.0)
+        );
+    }
+
+    #[test]
+    fn waits_until_the_audio_is_available_plus_a_second_and_two_minutes_at_most() {
+        let now = 1_797_990_000.0;
+        let media = |available_at| Media {
+            title: "Demo".into(),
+            duration: 100.0,
+            input_format: "mov",
+            input_codecs: "aac",
+            size: None,
+            url: String::new(),
+            available_at,
+        };
+        // Missing, or already past: no wait.
+        assert_eq!(media(None).wait_before_download(now), Duration::ZERO);
+        assert_eq!(
+            media(Some(now - 5.0)).wait_before_download(now),
+            Duration::ZERO
+        );
+        assert_eq!(media(Some(now)).wait_before_download(now), Duration::ZERO);
+        // Fifteen seconds of ads, plus a second of margin.
+        assert_eq!(
+            media(Some(now + 15.0)).wait_before_download(now),
+            Duration::from_secs(16)
+        );
+        assert_eq!(
+            media(Some(now + 0.5)).wait_before_download(now),
+            Duration::from_millis(1500)
+        );
+        // Never more than two minutes.
+        assert_eq!(
+            media(Some(now + 600.0)).wait_before_download(now),
+            Duration::from_secs(120)
+        );
     }
 
     #[test]
@@ -265,6 +343,7 @@ mod tests {
             input_codecs: "aac",
             size: None,
             url: "https://rr1---sn-test.googlevideo.com/videoplayback?itag=140".into(),
+            available_at: None,
         };
         // Two hours at 512 kb/s, more than any audio format that Sonidos requests.
         assert_eq!(media.download_size(), 460_800_000 + MIB);
