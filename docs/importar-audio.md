@@ -11,7 +11,7 @@ La preparación inicial necesita conexión y usa unos 137 MiB en herramientas ve
 
 ## Descarga y conversión
 
-- **YouTube** se consulta con yt-dlp en modo de metadatos. Solo se aceptan formatos directos HTTPS de audio AAC en M4A u Opus en WebM, en el CDN de YouTube. Los enlaces de Shorts, transmisiones terminadas y YouTube Music se normalizan a la URL del video individual.
+- **YouTube** se consulta con yt-dlp en modo de metadatos. Solo se aceptan formatos directos HTTPS de audio AAC en M4A u Opus en WebM, en el CDN de YouTube. Si el video sólo ofrece otros protocolos, como una transmisión en curso, yt-dlp igual informa su estado para que Sonidos diga por qué lo rechaza; ese formato nunca se descarga. Los enlaces de Shorts, transmisiones terminadas y YouTube Music se normalizan a la URL del video individual.
 - **FFmpeg** convierte el audio a MP3 estéreo de 192 kb/s. FFprobe comprueba que haya una única pista MP3 con la duración esperada, FFmpeg decodifica el resultado completo y el lector de la biblioteca prueba su compatibilidad con Sonidos. Después de guardar, Sonidos actualiza la biblioteca.
 
 ## Dependencias y actualizaciones

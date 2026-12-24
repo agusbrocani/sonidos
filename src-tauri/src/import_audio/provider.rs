@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
-use std::{path::Path, time::Duration};
+use std::{ffi::OsString, path::Path, time::Duration};
 
 use super::{
     network::{Network, Proxy, check_media_url, youtube_id, youtube_url},
@@ -17,6 +17,11 @@ const MAX_SOURCE_BYTES_PER_SECOND: f64 = 64_000.0;
 const AVAILABILITY_MARGIN: f64 = 1.0;
 /// The longest wait for the audio. A longer announcement is not waited for.
 const MAX_AVAILABILITY_WAIT: f64 = 120.0;
+/// Direct HTTPS audio in M4A or WebM. The last choice is never downloaded: it
+/// lets yt-dlp describe a stream that only offers other protocols, such as a
+/// live one, so Sonidos can say why it refuses it.
+const FORMAT: &str = "bestaudio[protocol=https][ext=m4a][acodec^=mp4a]/bestaudio[protocol=https][ext=webm][acodec=opus]/best*[protocol!=https]";
+const UPCOMING: &str = "El video es una transmisión programada que todavía no empezó.";
 
 #[derive(Debug, Deserialize)]
 struct Video {
@@ -29,6 +34,7 @@ struct Video {
     has_drm: Option<bool>,
     url: Option<String>,
     ext: Option<String>,
+    protocol: Option<String>,
     filesize: Option<u64>,
     available_at: Option<f64>,
 }
@@ -76,7 +82,22 @@ pub(super) fn youtube(
 ) -> Result<Media> {
     ensure!(youtube_id(id), "El identificador del video es inválido.");
     let proxy = Proxy::start(Network::YoutubeMetadata, operation.deadline)?;
-    let args = arguments(&[
+    let output = capture(
+        operation,
+        yt_dlp,
+        &metadata_arguments(id, &proxy.url),
+        work,
+        Duration::from_secs(45),
+        METADATA_LIMIT,
+        metadata_failure,
+    )?;
+    let video: Video = serde_json::from_slice(&output)
+        .map_err(|_| anyhow::anyhow!("YouTube no devolvió información de un video individual."))?;
+    video.into_media(id)
+}
+
+fn metadata_arguments(id: &str, proxy: &str) -> Vec<OsString> {
+    arguments(&[
         "--ignore-config",
         "--no-plugin-dirs",
         "--no-js-runtimes",
@@ -96,31 +117,19 @@ pub(super) fn youtube(
         "--extractor-retries",
         "0",
         "--proxy",
-        &proxy.url,
+        proxy,
         "--use-extractors",
         "youtube",
         "--default-search",
         "error",
         "--no-playlist",
         "--format",
-        "bestaudio[protocol=https][ext=m4a][acodec^=mp4a]/bestaudio[protocol=https][ext=webm][acodec=opus]",
+        FORMAT,
         "--print",
-        "%(.{id,title,duration,live_status,is_live,availability,has_drm,url,ext,filesize,available_at})j",
+        "%(.{id,title,duration,live_status,is_live,availability,has_drm,url,ext,protocol,filesize,available_at})j",
         "--",
         &youtube_url(id),
-    ]);
-    let output = capture(
-        operation,
-        yt_dlp,
-        &args,
-        work,
-        Duration::from_secs(45),
-        METADATA_LIMIT,
-        metadata_failure,
-    )?;
-    let video: Video = serde_json::from_slice(&output)
-        .map_err(|_| anyhow::anyhow!("YouTube no devolvió información de un video individual."))?;
-    video.into_media(id)
+    ])
 }
 
 /// The media servers declare the exact length of the file in the `clen`
@@ -145,10 +154,7 @@ impl Video {
             self.is_live != Some(true) && status != Some("is_live"),
             "El video es una transmisión que todavía está en vivo. Podés importarlo cuando termine."
         );
-        ensure!(
-            status != Some("is_upcoming"),
-            "El video es una transmisión programada que todavía no empezó."
-        );
+        ensure!(status != Some("is_upcoming"), UPCOMING);
         ensure!(
             status != Some("post_live"),
             "La transmisión terminó, pero YouTube todavía la está procesando. Probá de nuevo más tarde."
@@ -175,9 +181,9 @@ impl Video {
             self.filesize.is_none_or(|size| size > 0),
             "YouTube informó un tamaño de audio inválido."
         );
-        let (input_format, input_codecs) = match self.ext.as_deref() {
-            Some("m4a") => ("mov", "aac"),
-            Some("webm") => ("matroska", "opus"),
+        let (input_format, input_codecs) = match (self.protocol.as_deref(), self.ext.as_deref()) {
+            (Some("https"), Some("m4a")) => ("mov", "aac"),
+            (Some("https"), Some("webm")) => ("matroska", "opus"),
             _ => bail!("YouTube no ofreció un formato de audio admitido."),
         };
         let url = self
@@ -205,13 +211,17 @@ impl Video {
 )]
 pub(super) struct Blocked;
 
-/// Explains from the error output of yt-dlp why the video was not read.
+/// Explains from the error output of yt-dlp why the video was not read. A
+/// scheduled stream or premiere has no formats yet, so yt-dlp stops with
+/// YouTube's reason instead of describing it.
 fn metadata_failure(errors: &str) -> anyhow::Error {
     if errors.contains("confirm you") && errors.contains("not a bot") {
         Blocked.into()
+    } else if errors.contains("live event will begin") || errors.contains("Premieres in") {
+        anyhow::anyhow!(UPCOMING)
     } else {
         anyhow::anyhow!(
-            "YouTube no ofreció audio descargable para ese enlace. Puede estar restringido, no disponible o requerir inicio de sesión."
+            "YouTube no ofreció audio descargable para ese enlace. Puede estar restringido o no disponible."
         )
     }
 }
@@ -236,6 +246,69 @@ mod tests {
             let error = metadata_failure(other);
             assert!(!error.is::<Blocked>());
             assert!(error.to_string().starts_with("YouTube no ofreció audio"));
+        }
+    }
+
+    #[test]
+    fn says_when_the_stream_is_scheduled_and_never_asks_to_sign_in() {
+        for scheduled in [
+            "ERROR: [youtube] AbCdEf01234: This live event will begin in 5 hours.",
+            "ERROR: [youtube] AbCdEf01234: Premieres in 23 hours",
+        ] {
+            assert_eq!(metadata_failure(scheduled).to_string(), UPCOMING);
+        }
+        // Sonidos has no sign-in, so the message does not suggest one.
+        let other = metadata_failure("ERROR: [youtube] AbCdEf01234: Video unavailable");
+        assert_eq!(
+            other.to_string(),
+            "YouTube no ofreció audio descargable para ese enlace. Puede estar restringido o no disponible."
+        );
+    }
+
+    #[test]
+    fn asks_yt_dlp_for_https_audio_and_to_describe_any_other_stream() {
+        let args = metadata_arguments("AbCdEf01234", "http://127.0.0.1:1");
+        let value = |flag: &str| {
+            let index = args.iter().position(|arg| arg == flag).unwrap();
+            args[index + 1].to_str().unwrap().to_owned()
+        };
+        let format = value("--format");
+        let (audio, last) = format.rsplit_once('/').unwrap();
+        assert!(
+            audio
+                .split('/')
+                .all(|choice| choice.contains("[protocol=https]"))
+        );
+        assert_eq!(last, "best*[protocol!=https]");
+        assert!(value("--print").contains("protocol"));
+        // Without formats, yt-dlp still fails, so a block stays an error.
+        assert!(!args.iter().any(|arg| arg == "--ignore-no-formats-error"));
+    }
+
+    #[test]
+    fn refuses_a_stream_in_progress_that_yt_dlp_describes_with_another_protocol() {
+        // What yt-dlp printed for a stream in progress, whose only formats are HLS.
+        let live: Video = serde_json::from_value(serde_json::json!({
+            "id": "AbCdEf01234", "title": "En vivo", "duration": null,
+            "live_status": "is_live", "is_live": true, "availability": "public",
+            "ext": "mp4", "protocol": "m3u8_native",
+            "url": "https://manifest.googlevideo.com/api/manifest/hls_playlist/index.m3u8"
+        }))
+        .unwrap();
+        let error = live.into_media("AbCdEf01234").err().unwrap().to_string();
+        assert!(error.contains("todavía está en vivo"), "{error}");
+        // A video that only offers other protocols is not downloaded.
+        for (protocol, ext) in [("m3u8_native", "m4a"), ("http_dash_segments", "webm")] {
+            let video: Video = serde_json::from_value(serde_json::json!({
+                "id": "AbCdEf01234", "title": "Demo", "duration": 100,
+                "availability": "public", "ext": ext, "protocol": protocol,
+                "url": "https://rr1---sn-test.googlevideo.com/videoplayback"
+            }))
+            .unwrap();
+            assert_eq!(
+                video.into_media("AbCdEf01234").err().unwrap().to_string(),
+                "YouTube no ofreció un formato de audio admitido."
+            );
         }
     }
 
@@ -265,7 +338,7 @@ mod tests {
     fn rejects_live_drm_and_unknown_media_before_downloading() {
         let fixture = serde_json::json!({
             "id": "AbCdEf01234", "title": "Demo", "duration": 100,
-            "availability": "public", "ext": "m4a",
+            "availability": "public", "ext": "m4a", "protocol": "https",
             "url": "https://rr1---sn-test.googlevideo.com/videoplayback"
         });
         for (key, value) in [
@@ -289,7 +362,7 @@ mod tests {
     fn reads_when_youtube_makes_the_audio_available() {
         let fixture = serde_json::json!({
             "id": "AbCdEf01234", "title": "Demo", "duration": 100,
-            "availability": "public", "ext": "m4a",
+            "availability": "public", "ext": "m4a", "protocol": "https",
             "url": "https://rr1---sn-test.googlevideo.com/videoplayback"
         });
         let video: Video = serde_json::from_value(fixture.clone()).unwrap();
@@ -346,7 +419,7 @@ mod tests {
         let video: Video = serde_json::from_value(serde_json::json!({
             "id": "AbCdEf01234", "title": "Directo", "duration": 5400,
             "live_status": "was_live", "is_live": false, "was_live": true,
-            "availability": "public", "ext": "m4a",
+            "availability": "public", "ext": "m4a", "protocol": "https",
             "url": "https://rr1---sn-test.googlevideo.com/videoplayback"
         }))
         .unwrap();
@@ -364,7 +437,7 @@ mod tests {
             let video: Video = serde_json::from_value(serde_json::json!({
                 "id": "AbCdEf01234", "title": "Directo", "duration": null,
                 "live_status": status, "is_live": is_live,
-                "availability": "public", "ext": "m4a",
+                "availability": "public", "ext": "m4a", "protocol": "https",
                 "url": "https://rr1---sn-test.googlevideo.com/videoplayback"
             }))
             .unwrap();
@@ -384,7 +457,7 @@ mod tests {
         ] {
             let video: Video = serde_json::from_value(serde_json::json!({
                 "id": "AbCdEf01234", "title": "Demo", "duration": duration,
-                "availability": "public", "ext": "m4a", "filesize": size,
+                "availability": "public", "ext": "m4a", "protocol": "https", "filesize": size,
                 "url": "https://rr1---sn-test.googlevideo.com/videoplayback"
             }))
             .unwrap();
