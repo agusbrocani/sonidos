@@ -110,7 +110,7 @@ npm.cmd run lint:rust -- --all-targets -- -D warnings
 npm run test:rust
 ```
 
-Las pruebas normales no cambian la entrada de Windows. Hay 13 pruebas marcadas como ignoradas. Cuatro requieren VB-CABLE, y dos de ellas, la del guardián y la de la entrada predeterminada, cambian temporalmente la entrada de Windows y comprueban su restauración. Las demás miden el rendimiento o necesitan archivos, herramientas, conexión o permisos de Windows que no vienen con el repositorio.
+Las pruebas normales no cambian la entrada de Windows. Hay 16 pruebas marcadas como ignoradas. Cuatro requieren VB-CABLE, y dos de ellas, la del guardián y la de la entrada predeterminada, cambian temporalmente la entrada de Windows y comprueban su restauración. Tres miden el rendimiento. Las otras nueve necesitan conexión, un segundo disco, permisos de Windows para aislar procesos, o archivos de audio o herramientas de importación que no vienen con el repositorio.
 
 En PowerShell, `npm` suele abrirse con su script `npm.ps1`, que descarta el primer `--` de la línea, así que npm se queda con las opciones que siguen. Por eso los comandos que pasan opciones después de `--`, como Clippy, la cobertura, el instalador o las pruebas con `--ignored`, usan `npm.cmd`.
 
