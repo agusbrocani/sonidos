@@ -1,0 +1,17 @@
+#!/bin/sh
+# Rechaza el commit si tiene atribución automática a Claude o Anthropic.
+. "$(dirname "$0")/atribucion-ia.sh"
+
+hallado=$(
+  {
+    printf 'author %s\n' "$(git var GIT_AUTHOR_IDENT)"
+    printf 'committer %s\n\n' "$(git var GIT_COMMITTER_IDENT)"
+    cat "$1"
+  } | buscar_atribucion
+)
+
+if [ -n "$hallado" ]; then
+  printf 'Commit rechazado: tiene atribución automática a Claude o Anthropic.\n%s\n' "$hallado" >&2
+  printf 'Quitá esas líneas del mensaje o corregí la identidad y volvé a intentar.\n' >&2
+  exit 1
+fi

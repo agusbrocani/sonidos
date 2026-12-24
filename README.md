@@ -116,6 +116,8 @@ En PowerShell, `npm` suele abrirse con su script `npm.ps1`, que descarta el prim
 
 `npm test` ejecuta las pruebas del frontend con el backend de Tauri simulado. Usá `npm run test:watch` para repetirlas al editar o `npm.cmd test -- --coverage` para ver la cobertura.
 
+Los hooks de `.githooks/` rechazan los commits con atribución automática a Claude o Anthropic, al crearlos y antes de subirlos. Activalos una vez en cada clon con `git config core.hooksPath .githooks` y probalos desde Git Bash con `sh scripts/probar-hooks.sh`. `.claude/settings.json` le indica a Claude Code que no agregue esa atribución.
+
 La referencia de rendimiento y los comandos de medición están en [docs/rendimiento.md](docs/rendimiento.md).
 
 Para verificar la integración con Windows, abrí en el Explorador el directorio de sonidos y cambiá su orden mientras Sonidos usa el orden del directorio. Probá también activar **Iniciar minimizada**, cerrar Sonidos y volver a abrirlo para usar un atajo de reproducción.

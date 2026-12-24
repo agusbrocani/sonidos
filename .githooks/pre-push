@@ -1,0 +1,26 @@
+#!/bin/sh
+# Rechaza el push si algún commit nuevo tiene atribución automática a
+# Claude o Anthropic, también si se creó con `git commit --no-verify`.
+. "$(dirname "$0")/atribucion-ia.sh"
+
+remoto=$1
+estado=0
+
+while read -r ref_local sha_local ref_remota sha_remota; do
+  # Borrar una referencia remota no sube commits.
+  case $sha_local in *[!0]*) ;; *) continue ;; esac
+
+  for commit in $(git rev-list "$sha_local" --not --remotes="$remoto" </dev/null); do
+    hallado=$(git cat-file commit "$commit" </dev/null | buscar_atribucion)
+    if [ -n "$hallado" ]; then
+      printf 'El commit %s de %s tiene atribución automática a Claude o Anthropic.\n%s\n' \
+        "$(git rev-parse --short "$commit" </dev/null)" "$ref_local" "$hallado" >&2
+      estado=1
+    fi
+  done
+done
+
+if [ "$estado" -ne 0 ]; then
+  printf 'Push rechazado: corregí esos commits antes de subirlos.\n' >&2
+fi
+exit "$estado"
