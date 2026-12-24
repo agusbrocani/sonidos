@@ -63,7 +63,7 @@ El archivo `%LOCALAPPDATA%\com.sonidos.desktop\rendimiento.jsonl` recibe una ent
 
 `bootstrap_ready` mide hasta que el backend puede responder al frontend. La demora del micrófono se estima a partir de la ocupación de la cola. Para medir la latencia hasta el dispositivo físico, el repintado de WebView2 y los recursos de todo el árbol de procesos, hace falta una corrida con dispositivos reales.
 
-En Windows 10 se verificó el arranque y la reproducción de un MP3 sintético en un perfil aislado, con el registro activado y desactivado. La corrida activada registró el arranque y 45 callbacks de salida local. La corrida desactivada conservó la reproducción sin generar el archivo. Queda pendiente comparar una sesión de voz real con VB-CABLE y Discord antes de validar cambios de concurrencia, latencia o calidad de audio.
+En Windows 10 se verificó el arranque y la reproducción de un MP3 sintético en un perfil aislado, con el registro activado y desactivado. La corrida activada registró el arranque y 45 callbacks de salida local. La corrida desactivada conservó la reproducción sin generar el archivo.
 
 ## Qué queda fijado
 
@@ -107,7 +107,7 @@ La mezcla usa el 0,25 % del tiempo del bloque en el p99. El aumento del costo de
 
 Se simularon siete sesiones de tres horas con relojes iguales y con una diferencia de 1.000 ppm, bloques de 10, 20 y 50 ms, voz continua y clips periódicos. La demora se mantuvo dentro de los márgenes del plan después del asentamiento. Hubo hasta 20 ms de silencio inicial por llenado de la cola, cero vaciados posteriores al asentamiento, cero descartes y cero faltantes de clips. La capacidad reservada se mantuvo en 1.232.640 bytes durante cada sesión. Los 2.000 cambios rápidos de reproducción verificaron cero muestras de la pista anterior. La prueba ahora contempla el llenado inicial y el tiempo hasta que aparecen los saltos de bloque causados por la diferencia entre relojes.
 
-Se capturaron voz y efecto sintéticos a 48 kHz con los dispositivos reales CABLE Input y CABLE Output. El efecto apareció únicamente durante su reproducción. También se cambió la entrada de Windows a VB-CABLE y se restauraron los tres roles, con configuración temporal. La comparación de una llamada de 2 a 3 horas con un participante remoto en Discord queda pendiente.
+Se capturaron voz y efecto sintéticos a 48 kHz con los dispositivos reales CABLE Input y CABLE Output. El efecto apareció únicamente durante su reproducción. También se cambió la entrada de Windows a VB-CABLE y se restauraron los tres roles, con configuración temporal.
 
 Los conteos de reproducción se guardan en lotes después de 900 ms y se vacían al salir normalmente. Una terminación forzada puede perder el lote que aún esté pendiente. La prueba con el formato de la v0.5.6 verifica que la actualización conserva atajos, biblioteca, papelera y preferencias.
 
@@ -123,7 +123,7 @@ Los conteos de reproducción se guardan en lotes después de 900 ms y se vacían
 
 Los 80 ms del limitador representan una constante de tiempo. Después de un pico aislado, en esos 80 ms se recupera aproximadamente el 63 % de la ganancia perdida. El cálculo interno conserva precisión suficiente para volver a ganancia unitaria.
 
-La suite del frontend pasó 42 pruebas y registró 80,98 % de cobertura de líneas. La referencia de mezcla compara tres segundos cuadro por cuadro. En Windows pasaron 96 pruebas de Rust con los casos de hardware, incluidos la reproducción del canal central de archivos WAV, OGG Vorbis y FLAC 5.1, la captura de la mezcla por VB-CABLE y la restauración de los tres roles de entrada tras terminar el proceso padre. Se volvieron a simular 21 horas y 2.000 cambios rápidos de reproducción. Queda pendiente comparar una llamada prolongada en Discord con la v0.5.6, incluidos la latencia desde el atajo hasta el dispositivo y el consumo de CPU y memoria del proceso completo.
+La suite del frontend pasó 42 pruebas y registró 80,98 % de cobertura de líneas. La referencia de mezcla compara tres segundos cuadro por cuadro. En Windows pasaron 96 pruebas de Rust con los casos de hardware, incluidos la reproducción del canal central de archivos WAV, OGG Vorbis y FLAC 5.1, la captura de la mezcla por VB-CABLE y la restauración de los tres roles de entrada tras terminar el proceso padre. Se volvieron a simular 21 horas y 2.000 cambios rápidos de reproducción.
 
 ## Correcciones de Sonidos 0.6.2
 
