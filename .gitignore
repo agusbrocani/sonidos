@@ -8,6 +8,7 @@ dist/
 # Contexto local de planificación y herramientas
 /.context/
 /.tools/
+/.claude/
 
 # Bibliotecas de audio, datos de usuario e instaladores locales
 *.mp3
